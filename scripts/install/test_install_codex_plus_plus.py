@@ -1,16 +1,20 @@
 #!/usr/bin/env python3
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 import os
 from pathlib import Path
+from queue import Empty, SimpleQueue
 import shutil
 import subprocess
 import tempfile
-import time
+from threading import Thread
 import unittest
 
 
 INSTALL_SCRIPT = Path(__file__).with_name("install-codex-plus-plus.ps1")
 SHELL_INSTALL_SCRIPT = Path(__file__).with_name("install-codex-plus-plus.sh")
+SHIM_WATCHDOG_SECONDS = 10
 
 
 @unittest.skipUnless(os.name == "nt", "Windows installer test")
@@ -227,41 +231,20 @@ class InstallCodexPlusPlusTest(unittest.TestCase):
             )
             self.assertEqual(launched.returncode, 0, launched.stderr)
 
-            active = subprocess.Popen(
+            with running_shim(
                 [
                     str(shim_dir / "codex.cmd"),
                     "/d",
                     "/q",
                     "/c",
-                    "pause >nul",
-                ],
-                stdin=subprocess.PIPE,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            try:
-                lease_dir = shim_dir / ".codex-plus-plus-leases" / first_release.name
-                deadline = time.monotonic() + 5
-                while not list(lease_dir.glob("cmd.*.lease")):
-                    if time.monotonic() >= deadline:
-                        self.fail(
-                            "CMD shim did not acquire its generation lease: "
-                            f"process={active.poll()}, "
-                            f"leases={lease_debug(shim_dir)}"
-                        )
-                    time.sleep(0.05)
+                    "(echo ready& pause >nul)",
+                ]
+            ):
                 run_installer(package_dir, shim_dir, codex_home)
                 run_installer(package_dir, shim_dir, codex_home)
                 releases = release_dirs(codex_home)
                 self.assertEqual(len(releases), 3)
                 self.assertIn(first_release, releases)
-            finally:
-                if active.stdin is not None:
-                    active.stdin.write(b"\n")
-                    active.stdin.flush()
-                active.wait(timeout=5)
-                if active.stdin is not None:
-                    active.stdin.close()
 
             stale_lease = (
                 shim_dir
@@ -422,29 +405,13 @@ class InstallCodexPlusPlusShellTest(unittest.TestCase):
             self.assertEqual(launched.returncode, 0, launched.stderr)
             self.assertEqual(launched.stdout, "hello\n")
 
-            active = subprocess.Popen(
-                [str(shim_dir / "codex"), "wait"],
-                stdin=subprocess.PIPE,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                text=True,
-            )
-            try:
-                with self.assertRaises(subprocess.TimeoutExpired):
-                    active.wait(timeout=0.25)
+            with running_shim([str(shim_dir / "codex"), "wait"]):
                 run_shell_installer(package_dir, shim_dir, codex_home)
                 run_shell_installer(package_dir, shim_dir, codex_home)
                 releases = release_dirs(codex_home)
                 self.assertEqual(len(releases), 3)
                 self.assertIn(first_release, releases)
                 self.assertFalse(abandoned_staging.exists())
-            finally:
-                if active.stdin is not None:
-                    active.stdin.write("\n")
-                    active.stdin.flush()
-                active.wait(timeout=5)
-                if active.stdin is not None:
-                    active.stdin.close()
 
             first_lease_dir = shim_dir / ".codex-plus-plus-leases" / first_release.name
             (first_lease_dir / ".pruning").write_bytes(b"")
@@ -456,6 +423,40 @@ class InstallCodexPlusPlusShellTest(unittest.TestCase):
             releases = release_dirs(codex_home)
             self.assertEqual(len(releases), 2)
             self.assertNotIn(first_release, releases)
+
+
+@contextmanager
+def running_shim(command: list[str]) -> Iterator[None]:
+    with subprocess.Popen(
+        command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0
+    ) as process:
+        assert process.stdin is not None and process.stdout is not None
+        stdout = process.stdout
+        ready: SimpleQueue[bytes] = SimpleQueue()
+        # A reader thread also supports Windows anonymous pipes.
+        Thread(target=lambda: ready.put(stdout.readline()), daemon=True).start()
+        try:
+            try:
+                line = ready.get(timeout=SHIM_WATCHDOG_SECONDS)
+            except Empty as exc:
+                raise AssertionError("shim child did not report readiness") from exc
+            if line.rstrip(b"\r\n") != b"ready":
+                raise AssertionError(f"unexpected shim child output: {line!r}")
+            yield
+        finally:
+            try:
+                process.stdin.write(b"\n")
+            except BrokenPipeError:
+                pass
+            finally:
+                process.stdin.close()
+            try:
+                process.wait(timeout=SHIM_WATCHDOG_SECONDS)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                raise
+        if process.returncode != 0:
+            raise AssertionError(f"shim exited with status {process.returncode}")
 
 
 def create_package(package_dir: Path) -> Path:
@@ -475,7 +476,11 @@ def create_posix_package(package_dir: Path) -> Path:
         '  printf \'%s\\n\' "$CODEX_PLUS_PLUS_SHIM_DIR" "${2-}"\n'
         '  exit "${3-}"\n'
         "fi\n"
-        'if [ "${1-}" = wait ]; then IFS= read -r line; exit 0; fi\n'
+        'if [ "${1-}" = wait ]; then\n'
+        "  printf 'ready\\n'\n"
+        "  IFS= read -r line\n"
+        "  exit $?\n"
+        "fi\n"
         "printf '%s\\n' \"${1-}\"\n",
         encoding="utf-8",
     )
@@ -592,14 +597,6 @@ def release_dirs(codex_home: Path) -> list[Path]:
         for path in releases_dir.iterdir()
         if not path.name.startswith(".")
     )
-
-
-def lease_debug(shim_dir: Path) -> list[tuple[Path, bytes | None]]:
-    leases_root = shim_dir / ".codex-plus-plus-leases"
-    return [
-        (path, path.read_bytes() if path.is_file() else None)
-        for path in leases_root.rglob("*")
-    ]
 
 
 def only_release(codex_home: Path) -> Path:

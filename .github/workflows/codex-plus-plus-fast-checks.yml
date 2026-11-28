@@ -1,0 +1,120 @@
+name: Codex++ fast checks
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/codex-plus-plus-fast-checks.yml'
+      - '.github/scripts/setup-dev-drive.ps1'
+      - 'scripts/install/install-codex-plus-plus*.sh'
+      - 'scripts/install/install-codex-plus-plus*.ps1'
+      - 'scripts/install/test_install_codex_plus_plus*.py'
+      - 'scripts/codex_package/__init__.py'
+      - 'scripts/codex_package/codex_plus_plus/install.py'
+      - 'codex-cli/bin/launcher.js'
+      - 'codex-cli/bin/codex_plus_plus/windows_upstream_launcher.js'
+      - 'codex-cli/package.json'
+      - 'codex-cli/tests/codex_plus_plus/launcher.test.js'
+      - 'codex-cli/tests/codex_plus_plus/windows_upstream_launcher.test.js'
+      - 'codex-rs/install-context/Cargo.toml'
+      - 'codex-rs/install-context/src/**'
+      - 'codex-rs/utils/absolute-path/Cargo.toml'
+      - 'codex-rs/utils/absolute-path/src/**'
+      - 'codex-rs/utils/home-dir/Cargo.toml'
+      - 'codex-rs/utils/home-dir/src/**'
+      - 'codex-rs/Cargo.toml'
+      - 'codex-rs/Cargo.lock'
+      - 'codex-rs/.cargo/config.toml'
+      - 'codex-rs/rust-toolchain.toml'
+      - 'justfile'
+      - 'scripts/just-shell.py'
+  workflow_dispatch:
+    inputs:
+      macos:
+        description: Run macOS instead of Linux and Windows
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: ${{ matrix.suite }} (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: ${{ fromJSON(inputs.macos && '["macos-15"]' || '["ubuntu-24.04", "windows-2025"]') }}
+        suite: [Installer, npm launchers, Rust install context]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+
+      - name: Report the commit under test
+        run: git rev-parse HEAD
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        if: matrix.suite != 'npm launchers'
+        with:
+          python-version: '3.12'
+
+      - name: Provide a Windows installer temp directory without 8.3 aliases
+        if: matrix.suite == 'Installer' && runner.os == 'Windows'
+        run: ./.github/scripts/setup-dev-drive.ps1
+
+      - name: Test the Windows installer and release acquisition
+        if: matrix.suite == 'Installer' && runner.os == 'Windows'
+        # cmd keeps the native tar and PowerShell 5.1 module search paths.
+        shell: cmd
+        run: |
+          set "TEMP=%CI_BUILD_ROOT%\codex-installer-fixtures"
+          set "TMP=%TEMP%"
+          if not exist "%TEMP%" mkdir "%TEMP%" || exit /b 1
+          python -m unittest discover -v -s scripts/install -p "test_install_codex_plus_plus*.py"
+
+      - name: Test the Unix installer and release acquisition
+        if: matrix.suite == 'Installer' && runner.os != 'Windows'
+        run: python -m unittest discover -v -s scripts/install -p "test_install_codex_plus_plus*.py"
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        if: matrix.suite == 'npm launchers'
+        with:
+          node-version: '26.12.1'
+          package-manager-cache: false
+
+      - name: Test npm launchers
+        if: matrix.suite == 'npm launchers'
+        run: node --test codex-cli/tests/codex_plus_plus/launcher.test.js codex-cli/tests/codex_plus_plus/windows_upstream_launcher.test.js
+
+      - uses: dtolnay/rust-toolchain@d124f86f28ff42855784ff3319f48ac182c248f8 # 1.99.1
+        if: matrix.suite == 'Rust install context'
+      - uses: taiki-e/install-action@44c6d64aa62cd779e873306675c7a58e86d6d532 # v2.62.49
+        if: matrix.suite == 'Rust install context'
+        with:
+          tool: just@1.51.0,nextest@0.9.103
+
+      - name: Test fork install and update policy
+        if: matrix.suite == 'Rust install context'
+        working-directory: codex-rs
+        shell: bash
+        env:
+          CARGO_PROFILE_CI_TEST_DEBUG: '0'
+        run: |
+          workspace=target/fork-install-context
+          mkdir -p "$workspace/utils"
+          cp -R install-context "$workspace/"
+          cp -R utils/{absolute-path,home-dir} "$workspace/utils/"
+          cp Cargo.lock "$workspace/"
+          # Cargo resolves the full workspace and its git patches even for a selected crate.
+          # Reuse the real manifests and locked versions with just the build's members.
+          {
+            printf '[workspace]\nmembers = ["install-context"]\n'
+            sed -n -e '/^resolver = /p' -e '/^\[workspace\.package\]/,/^\[patch\./{ /^\[patch\./d; p; }' Cargo.toml
+          } > "$workspace/Cargo.toml"
+          cargo update --workspace --quiet --manifest-path "$workspace/Cargo.toml"
+          just test --locked --manifest-path "$workspace/Cargo.toml" --cargo-profile ci-test \
+            --profile default --test-threads 4 --no-tests fail --lib -p codex-install-context \
+            -E 'test(codex_plus_plus::)'
