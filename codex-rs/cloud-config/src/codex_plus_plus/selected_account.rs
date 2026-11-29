@@ -29,7 +29,7 @@ pub async fn cloud_config_bundle_loader_for_selected_account(
     let chatgpt_base_url = config
         .chatgpt_base_url
         .clone()
-        .ok_or_else(|| std::io::Error::other("ChatGPT base URL is unavailable"))?;
+        .unwrap_or_else(|| "https://chatgpt.com/backend-api/".to_string());
     let codex_home = config.codex_home.clone();
     let Some(auth_manager) =
         AuthManager::new_from_imported_account_file(config, selected_account_id).await?

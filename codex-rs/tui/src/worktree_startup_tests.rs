@@ -2,6 +2,11 @@
 use super::*;
 use clap::Parser;
 use pretty_assertions::assert_eq;
+use wiremock::Mock;
+use wiremock::ResponseTemplate;
+use wiremock::matchers::header;
+use wiremock::matchers::method;
+use wiremock::matchers::path;
 
 #[test]
 fn recovery_message_names_checkout_and_safe_manual_action() {
@@ -66,7 +71,8 @@ async fn latest_directory_uses_turn_context_and_preserves_fallback() -> anyhow::
 }
 
 #[tokio::test]
-async fn refreshed_bundle_rechecks_source_during_config_reload() -> anyhow::Result<()> {
+async fn refreshed_picker_account_bundle_rechecks_source_during_config_reload() -> anyhow::Result<()>
+{
     let dir = tempfile::tempdir()?;
     let source = dir.path().join("source");
     let nested = source.join(".codex");
@@ -111,13 +117,73 @@ async fn refreshed_bundle_rechecks_source_during_config_reload() -> anyhow::Resu
         Some(&worktree),
     )
     .await?;
-    let refreshed =
-        codex_config::test_support::CloudConfigBundleFixture::loader_with_enterprise_config(
-            format!(
-                "[projects.{}]\ntrust_level = \"untrusted\"\n",
-                serde_json::to_string(&codex_config::loader::project_trust_key(&nested))?
-            ),
+    let server = core_test_support::responses::start_mock_server().await;
+    let store = codex_login::AccountStore::new(dir.path().to_path_buf());
+    let import = |label: &str| -> anyhow::Result<codex_login::AccountProfile> {
+        let id_token = concat!(
+            "eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0.",
+            "eyJodHRwczovL2FwaS5vcGVuYWkuY29tL2F1dGgiOnsiY2hhdGdwdF9wbGFuX3R5cGUiOiJlbnRlcnByaXNlIiwiY2hhdGdwdF9hY2NvdW50X2lkIjoid29ya3NwYWNlIn19.",
+            "c2lnbmF0dXJl",
         );
+        std::fs::write(
+            dir.path().join("auth.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "auth_mode": "chatgpt",
+                "tokens": {"id_token": id_token, "access_token": label,
+                           "refresh_token": "synthetic", "account_id": label},
+                "last_refresh": "2099-01-01T00:00:00Z",
+            }))?,
+        )?;
+        Ok(store.import_current(
+            Some(label.to_string()),
+            codex_login::AuthCredentialsStoreMode::File,
+            codex_login::AuthKeyringBackendKind::default(),
+        )?)
+    };
+    let picked = import("picked")?;
+    import("root")?;
+    Mock::given(method("GET"))
+        .and(path("/backend-api/wham/config/bundle"))
+        .and(header("authorization", "Bearer picked"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "config_toml": {"enterprise_managed": [{
+                "id": "source-policy", "name": "Source policy",
+                "contents": format!(
+                    "[projects.{}]\ntrust_level = \"untrusted\"\n",
+                    serde_json::to_string(&codex_config::loader::project_trust_key(&nested))?
+                ),
+            }]},
+        })))
+        .mount(&server)
+        .await;
+    let codex_home = AbsolutePathBuf::from_absolute_path(dir.path())?;
+    let cli_overrides = vec![
+        ("cli_auth_credentials_store".to_string(), "file".into()),
+        (
+            "chatgpt_base_url".to_string(),
+            format!("{}/backend-api", server.uri()).into(),
+        ),
+    ];
+    let bootstrap = load_config_toml_with_layer_stack(
+        &codex_home,
+        /*cwd*/ None,
+        cli_overrides,
+        codex_config::ConfigLoadOptions {
+            loader_overrides: loader_overrides.clone(),
+            strict_config: false,
+            cloud_config_bundle: CloudConfigBundleLoader::default(),
+        },
+    )
+    .await?;
+    let policy = codex_app_server_client::EmbeddedNetworkPolicy::load(&loader_overrides).await;
+    let refreshed = cloud_config_bundle_for_app_server_target(
+        &AppServerTarget::Embedded,
+        &bootstrap,
+        &codex_home,
+        &policy,
+        Some(&picked.id),
+    )
+    .await?;
     let err = crate::load_config_with_worktree_source_policy(
         Vec::new(),
         overrides,
