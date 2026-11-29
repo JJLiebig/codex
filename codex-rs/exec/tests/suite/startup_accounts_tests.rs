@@ -276,7 +276,7 @@ async fn exec_blocks_failover_if_the_replacement_accounts_policy_denies_or_fails
         ),
         ("model_provider = 'ollama'", "your organization requires"),
         (
-            "[model_providers.openai]\nname = 'OpenAI'\nmodel_catalog_url = 'https://chatgpt.com/backend-api/codex/other-models'",
+            "[model_providers.openai]\nmodel_catalog_url = 'https://chatgpt.com/backend-api/codex/other-models'",
             "model provider settings no longer match",
         ),
     ] {
@@ -304,7 +304,7 @@ async fn exec_blocks_failover_if_the_replacement_accounts_policy_denies_or_fails
         assert!(!output.status.success(), "{output:?}");
         assert!(
             String::from_utf8_lossy(&output.stdout).contains(error),
-            "{output:?}"
+            "policy fixture {policy:?} expected {error:?}: {output:?}"
         );
         let requests = server.received_requests().await.expect("request logging");
         assert_eq!(
