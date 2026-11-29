@@ -109,19 +109,9 @@ pub(super) async fn configure(
     initial_account_id: Option<&str>,
 ) -> IoResult<(Arc<AuthManager>, Option<ConfigWarningNotification>)> {
     let caller_auth = config.auth_config();
-    let (initial_account, account_warning) =
-        startup_account::resolve_initial_account(config, initial_account_id);
-    if account_warning.is_some() {
-        config_manager.clear_chatgpt_config_loader();
-    }
-    let startup_cwd = Some(config.cwd.to_path_buf());
-    let policy_config = if initial_account.is_some() {
-        // The caller supplied this account's policy loader. Keep its requirements
-        // through activation, including when they rule out the selection.
-        config_manager.load_latest_config(startup_cwd).await?
-    } else {
+    let load_default_policy = async {
         let bootstrap_config = config_manager
-            .load_startup_config(startup_cwd.clone())
+            .load_startup_config(Some(config.cwd.to_path_buf()))
             .await?
             .config;
         let bootstrap_auth = codex_login::AuthConfig {
@@ -146,10 +136,17 @@ pub(super) async fn configure(
             .update_managed_config_loader(bootstrap_auth_manager, &bootstrap_config)
             .await;
         config_manager
-            .load_startup_config(startup_cwd)
-            .await?
-            .config
+            .load_startup_config(Some(config.cwd.to_path_buf()))
+            .await
+            .map(|startup| startup.config)
     };
+    let (policy_config, initial_account, account_warning) = startup_account::load_startup_policy(
+        config_manager,
+        config,
+        initial_account_id,
+        load_default_policy,
+    )
+    .await?;
     config.validate_windows_mxc_requirement_from(&policy_config)?;
     let auth_config = codex_login::AuthConfig {
         chatgpt_base_url: Some(policy_config.chatgpt_base_url.clone()),
@@ -169,18 +166,13 @@ pub(super) async fn configure(
     )
     .await
     .map_err(IoError::other)?;
-    if let Some(account_id) = &initial_account {
-        policy_auth_manager
-            .activate_imported_account(account_id)
-            .await?;
-    }
-    let auth_manager = if enable_codex_api_key_env && initial_account.is_none() {
-        AuthManager::shared_from_auth_config(auth_config, /*enable_codex_api_key_env*/ true)
-            .await
-            .map_err(IoError::other)?
-    } else {
-        policy_auth_manager.clone()
-    };
+    let auth_manager = startup_account::serving_auth_manager(
+        &policy_auth_manager,
+        auth_config,
+        initial_account.as_ref(),
+        enable_codex_api_key_env,
+    )
+    .await?;
     let config = Arc::make_mut(config);
     config.chatgpt_base_url = policy_config.chatgpt_base_url;
     config.chatgpt_base_url_is_explicit = policy_config.chatgpt_base_url_is_explicit;
