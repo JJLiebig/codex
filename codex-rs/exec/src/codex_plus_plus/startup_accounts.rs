@@ -3,6 +3,7 @@
 use std::future::Future;
 use std::io;
 
+use crate::ManagedExecWorktree;
 use codex_app_server_client::EmbeddedNetworkPolicy;
 use codex_app_server_client::InProcessAppServerClient;
 use codex_app_server_client::InProcessClientStartArgs;
@@ -12,8 +13,10 @@ use codex_cloud_config::startup_accounts::load_startup_accounts;
 use codex_cloud_config::startup_accounts::recommended_automatic_index;
 use codex_cloud_config::stop_cloud_config_refresh_before_account_picker;
 use codex_config::CloudConfigBundleLoader;
+use codex_config::LoaderOverrides;
 use codex_config::types::AutomaticAccountSelection;
 use codex_core::config::Config;
+use codex_core::config::ConfigBuilder;
 use codex_login::AccountId;
 use codex_login::AccountStore;
 use codex_login::is_workload_identity_selected;
@@ -102,4 +105,33 @@ pub(super) async fn start_client(
         }
         None => InProcessAppServerClient::start(args).await,
     }
+}
+
+pub(super) async fn check_worktree_source_policy(
+    worktree: &ManagedExecWorktree,
+    codex_home: &std::path::Path,
+    cli_overrides: &[(String, codex_config::TomlValue)],
+    loader_overrides: &LoaderOverrides,
+    cloud_config_bundle: CloudConfigBundleLoader,
+    strict_config: bool,
+) -> anyhow::Result<()> {
+    let source_config = ConfigBuilder::default()
+        .codex_home(codex_home.to_path_buf())
+        .cli_overrides(cli_overrides.to_vec())
+        .loader_overrides(LoaderOverrides {
+            ignore_project_config: true,
+            ..loader_overrides.clone()
+        })
+        .fallback_cwd(Some(worktree.source_cwd.clone()))
+        .strict_config(strict_config)
+        .cloud_config_bundle(cloud_config_bundle)
+        .build()
+        .await?;
+    if source_config.active_project.is_untrusted() {
+        anyhow::bail!(
+            "--worktree requires a source that is not explicitly untrusted; unused checkout at {} remains. Remove it manually with `git worktree remove` when safe",
+            worktree.checkout.display()
+        );
+    }
+    Ok(())
 }

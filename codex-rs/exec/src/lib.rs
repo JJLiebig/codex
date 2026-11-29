@@ -545,24 +545,15 @@ pub async fn run_main(cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Result
     .await?;
     if let Some(worktree) = managed_worktree.as_ref() {
         // Destination auth can fetch source policy that the host bootstrap could not.
-        let source_config = ConfigBuilder::default()
-            .codex_home(codex_home.to_path_buf())
-            .cli_overrides(cli_kv_overrides.clone())
-            .loader_overrides(LoaderOverrides {
-                ignore_project_config: true,
-                ..loader_overrides.clone()
-            })
-            .fallback_cwd(Some(worktree.source_cwd.clone()))
-            .strict_config(strict_config)
-            .cloud_config_bundle(cloud_config_bundle.clone())
-            .build()
-            .await?;
-        if source_config.active_project.is_untrusted() {
-            anyhow::bail!(
-                "--worktree requires a source that is not explicitly untrusted; unused checkout at {} remains. Remove it manually with `git worktree remove` when safe",
-                worktree.checkout.display()
-            );
-        }
+        startup_accounts::check_worktree_source_policy(
+            worktree,
+            codex_home.as_path(),
+            &cli_kv_overrides,
+            &loader_overrides,
+            cloud_config_bundle.clone(),
+            strict_config,
+        )
+        .await?;
     }
     if trust {
         // Honor the caller's project discovery settings while checking saved trust.
@@ -699,6 +690,19 @@ pub async fn run_main(cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Result
         },
     )
     .await?;
+    if initial_account_id.is_some()
+        && let Some(worktree) = &managed_worktree
+    {
+        startup_accounts::check_worktree_source_policy(
+            worktree,
+            codex_home.as_path(),
+            &cli_kv_overrides,
+            &loader_overrides,
+            cloud_config_bundle.clone(),
+            strict_config,
+        )
+        .await?;
+    }
     #[allow(clippy::print_stderr)]
     if config
         .config_layer_stack

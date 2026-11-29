@@ -18,6 +18,8 @@ use wiremock::matchers::header;
 use wiremock::matchers::method;
 use wiremock::matchers::path;
 
+use super::worktree::git;
+
 const USAGE: &str = "/backend-api/wham/usage";
 const POLICY: &str = "/backend-api/wham/config/bundle";
 
@@ -81,15 +83,20 @@ async fn imported_accounts(
     Ok((test, server, store))
 }
 
-fn review_command(test: &TestCodexExecBuilder, server: &MockServer) -> assert_cmd::Command {
+fn exec_command(test: &TestCodexExecBuilder, server: &MockServer) -> assert_cmd::Command {
     let mut cmd = test.cmd_with_server(server);
     cmd.env_remove("CODEX_ACCESS_TOKEN")
         .env_remove("CODEX_API_KEY")
-        .arg("--ignore-user-config")
         .args(["-c", "cli_auth_credentials_store='file'"])
         .arg("-c")
         .arg(format!("chatgpt_base_url='{}/backend-api'", server.uri()))
         .args(["--skip-git-repo-check", "--json"]);
+    cmd
+}
+
+fn review_command(test: &TestCodexExecBuilder, server: &MockServer) -> assert_cmd::Command {
+    let mut cmd = exec_command(test, server);
+    cmd.arg("--ignore-user-config");
     cmd
 }
 
@@ -193,6 +200,47 @@ async fn exec_enforces_selected_workspace_network_policy() -> anyhow::Result<()>
     assert!(response.requests().is_empty());
     let requests = server.received_requests().await.expect("request logging");
     assert!(request_accounts(&requests).contains(&(POLICY, Some("Bearer included"))));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exec_worktree_rechecks_source_policy_for_the_selected_account() -> anyhow::Result<()> {
+    let (test, server, _store) = imported_accounts(Some(2), /*credits_available*/ true).await?;
+    let source = test.cwd_path().canonicalize()?;
+    git(&source, &["init", "--quiet"])?;
+    git(
+        &source,
+        &[
+            "commit",
+            "--quiet",
+            "--no-gpg-sign",
+            "--allow-empty",
+            "-m",
+            "initial",
+        ],
+    )?;
+    let trust_key = codex_config::loader::project_trust_key(&source);
+    Mock::given(method("GET"))
+        .and(path(POLICY))
+        .and(header("authorization", "Bearer included"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "config_toml": {"enterprise_managed": [{
+                "id": "source-trust", "name": "Source trust",
+                "contents": format!("[projects.{}]\ntrust_level='untrusted'", serde_json::to_string(&trust_key)?),
+            }]}
+        })))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    let response = responses::mount_sse_once(&server, completed_response()).await;
+    exec_command(&test, &server)
+        .args(["--worktree", "-c", "features.worktrees=true", "hello"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains(
+            "explicitly untrusted; unused checkout",
+        ));
+    assert!(response.requests().is_empty());
     Ok(())
 }
 
