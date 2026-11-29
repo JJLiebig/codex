@@ -119,6 +119,15 @@ pub async fn load_startup_accounts(
             selectable_accounts.push((current_account.id, account_home.to_path_buf()));
         }
     }
+    if mode == StartupAccountMode::Headless && !selectable_accounts.is_empty() {
+        let automated_ids: HashSet<_> = store
+            .list()?
+            .into_iter()
+            .filter(|account| account.automation_enabled)
+            .map(|account| account.id)
+            .collect();
+        selectable_accounts.retain(|(account_id, _)| automated_ids.contains(account_id));
+    }
     if let Some(workspaces) = config.effective_chatgpt_workspaces() {
         let mut allowed = Vec::with_capacity(selectable_accounts.len());
         for (account_id, account_home) in selectable_accounts {

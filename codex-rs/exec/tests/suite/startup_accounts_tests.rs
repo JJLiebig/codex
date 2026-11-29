@@ -269,6 +269,31 @@ async fn exec_preserves_fallback_account_metadata_when_usage_is_unusable() -> an
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exec_skips_usage_for_an_account_excluded_from_automation() -> anyhow::Result<()> {
+    let (test, server, store) = imported_accounts(Some(2), /*credits_available*/ true).await?;
+    let opted_out = store
+        .list()?
+        .into_iter()
+        .find(|profile| profile.label == "included")
+        .expect("included quota profile");
+    assert!(store.set_automation_enabled(&opted_out.id, /*automation_enabled*/ false)?);
+
+    let response = responses::mount_sse_once(&server, completed_response()).await;
+    review_command(&test, &server)
+        .arg("hello")
+        .assert()
+        .success();
+
+    let requests = server.received_requests().await.expect("request logging");
+    assert!(!request_accounts(&requests).contains(&(USAGE, Some("Bearer included"))));
+    assert_eq!(
+        response.single_request().header("authorization"),
+        Some("Bearer credits".to_string())
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn exec_skips_imported_quota_for_opt_out_and_explicit_credentials() -> anyhow::Result<()> {
     for expected in ["current", "env-key", "provider-bearer"] {
         let (test, server, _store) = imported_accounts(Some(2), /*credits_available*/ true).await?;
