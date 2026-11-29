@@ -131,6 +131,7 @@ pub(super) async fn prepare(
     arg0_paths: &Arg0DispatchPaths,
     source_bundle: CloudConfigBundleLoader,
     embedded_network_policy: &codex_app_server_client::EmbeddedNetworkPolicy,
+    initial_account_id: Option<&codex_login::AccountId>,
 ) -> color_eyre::Result<(Config, CloudConfigBundleLoader, ManagedTuiWorktree)> {
     if let Some(id_or_name) = cli.fork_session_id.as_deref() {
         let prepared = if should_load_configured_environments(&loader_overrides, target) {
@@ -164,7 +165,7 @@ pub(super) async fn prepare(
             /*log_db*/ None,
             state,
             Arc::new(environment),
-            /*initial_account_id*/ None,
+            initial_account_id.map(ToString::to_string),
             embedded_network_policy.clone(),
         )
         .await?;
@@ -208,6 +209,7 @@ pub(super) async fn prepare(
                 &bootstrap,
                 &source.codex_home,
                 embedded_network_policy,
+                initial_account_id,
             )
             .await?;
             overrides.cwd = Some(cwd.into_path_buf());
@@ -280,6 +282,7 @@ pub(super) async fn prepare(
         &bootstrap,
         &source.codex_home,
         embedded_network_policy,
+        initial_account_id,
     )
     .await?;
     managed

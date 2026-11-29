@@ -12,6 +12,8 @@ mod event_processor_with_human_output;
 pub(crate) mod event_processor_with_jsonl_output;
 pub(crate) mod exec_events;
 mod remote;
+#[path = "codex_plus_plus/startup_accounts.rs"]
+mod startup_accounts;
 mod worktree;
 
 pub use cli::Cli;
@@ -230,6 +232,7 @@ impl RequestIdSequencer {
 
 struct ExecRunArgs {
     in_process_start_args: InProcessClientStartArgs,
+    initial_account_id: Option<codex_login::AccountId>,
     state_db: Option<StateDbHandle>,
     command: Option<ExecCommand>,
     config: Config,
@@ -542,24 +545,15 @@ pub async fn run_main(cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Result
     .await?;
     if let Some(worktree) = managed_worktree.as_ref() {
         // Destination auth can fetch source policy that the host bootstrap could not.
-        let source_config = ConfigBuilder::default()
-            .codex_home(codex_home.to_path_buf())
-            .cli_overrides(cli_kv_overrides.clone())
-            .loader_overrides(LoaderOverrides {
-                ignore_project_config: true,
-                ..loader_overrides.clone()
-            })
-            .fallback_cwd(Some(worktree.source_cwd.clone()))
-            .strict_config(strict_config)
-            .cloud_config_bundle(cloud_config_bundle.clone())
-            .build()
-            .await?;
-        if source_config.active_project.is_untrusted() {
-            anyhow::bail!(
-                "--worktree requires a source that is not explicitly untrusted; unused checkout at {} remains. Remove it manually with `git worktree remove` when safe",
-                worktree.checkout.display()
-            );
-        }
+        startup_accounts::check_worktree_source_policy(
+            worktree,
+            codex_home.as_path(),
+            &cli_kv_overrides,
+            &loader_overrides,
+            cloud_config_bundle.clone(),
+            strict_config,
+        )
+        .await?;
     }
     if trust {
         // Honor the caller's project discovery settings while checking saved trust.
@@ -667,23 +661,48 @@ pub async fn run_main(cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Result
         additional_writable_roots: add_dir,
     };
 
-    let build_config = |overrides| {
+    let build_config = |overrides, cloud_config_bundle| {
         ConfigBuilder::default()
             .codex_home(codex_home.to_path_buf())
             .cli_overrides(cli_kv_overrides.clone())
             .harness_overrides(overrides)
             .loader_overrides(loader_overrides.clone())
             .strict_config(strict_config)
-            .cloud_config_bundle(cloud_config_bundle.clone())
+            .cloud_config_bundle(cloud_config_bundle)
             .build()
     };
-    let mut config = build_exec_config(
+    let config = build_exec_config(
         overrides.clone(),
         dangerously_bypass_approvals_and_sandbox,
-        build_config,
+        |overrides| build_config(overrides, cloud_config_bundle.clone()),
     )
     .await?;
-    embedded_network_policy.activate(&mut config);
+    let (config, cloud_config_bundle, initial_account_id) = startup_accounts::prepare(
+        config,
+        cloud_config_bundle,
+        &embedded_network_policy,
+        |bundle| {
+            build_exec_config(
+                overrides.clone(),
+                dangerously_bypass_approvals_and_sandbox,
+                move |overrides| build_config(overrides, bundle.clone()),
+            )
+        },
+    )
+    .await?;
+    if initial_account_id.is_some()
+        && let Some(worktree) = &managed_worktree
+    {
+        startup_accounts::check_worktree_source_policy(
+            worktree,
+            codex_home.as_path(),
+            &cli_kv_overrides,
+            &loader_overrides,
+            cloud_config_bundle.clone(),
+            strict_config,
+        )
+        .await?;
+    }
     #[allow(clippy::print_stderr)]
     if config
         .config_layer_stack
@@ -720,7 +739,10 @@ pub async fn run_main(cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Result
 
     set_default_client_residency_requirement(config.enforce_residency.value());
 
-    if !is_workload_identity_selected()
+    // A locally selected account is checked by AuthManager against the effective
+    // policy during activation. This preflight only checks persistent root auth.
+    if initial_account_id.is_none()
+        && !is_workload_identity_selected()
         && let Err(err) = enforce_login_restrictions(&config.auth_config()).await
     {
         eprintln!("{err}");
@@ -830,6 +852,7 @@ pub async fn run_main(cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Result
     };
     run_exec_session(ExecRunArgs {
         in_process_start_args,
+        initial_account_id,
         state_db,
         command,
         config,
@@ -933,6 +956,7 @@ async fn load_bootstrap_config_or_exit(
 async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<()> {
     let ExecRunArgs {
         in_process_start_args,
+        initial_account_id,
         state_db,
         command,
         config,
@@ -1110,7 +1134,7 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<()> {
 
     let mut request_ids = RequestIdSequencer::new();
     let client = AppServerClient::InProcess(
-        InProcessAppServerClient::start(in_process_start_args)
+        startup_accounts::start_client(in_process_start_args, initial_account_id)
             .await
             .map_err(|err| {
                 anyhow::anyhow!("failed to initialize in-process app-server client: {err}")

@@ -17,7 +17,7 @@ use std::process::Output;
 use std::sync::Arc;
 use std::sync::Mutex;
 
-fn git(cwd: &Path, args: &[&str]) -> anyhow::Result<()> {
+pub(super) fn git(cwd: &Path, args: &[&str]) -> anyhow::Result<()> {
     let output = Command::new("git")
         .current_dir(cwd)
         .args([

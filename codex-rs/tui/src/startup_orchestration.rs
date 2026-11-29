@@ -186,6 +186,7 @@ pub(super) async fn run_main_inner(
                 &validation_bootstrap,
                 &codex_home,
                 &embedded_network_policy,
+                /*initial_account_id*/ None,
             )
             .await?
         } else {
@@ -418,6 +419,7 @@ pub(super) async fn run_main_inner(
             &bootstrap_config,
             &codex_home,
             &embedded_network_policy,
+            /*initial_account_id*/ None,
         ))
         .await??;
     let bootstrap_config_toml = &bootstrap_config.config_toml;
@@ -577,7 +579,7 @@ pub(super) async fn run_main_inner(
     if reload_cloud_config {
         cloud_config_bundle = startup_draft
             .run_until(cloud_config_bundle_loader_for_selected_account(
-                &config,
+                config.auth_config(),
                 initial_account_id.as_ref(),
                 config.config_layer_stack.requirements_toml(),
             ))
@@ -619,6 +621,7 @@ pub(super) async fn run_main_inner(
                 &arg0_paths,
                 cloud_config_bundle.clone(),
                 &embedded_network_policy,
+                initial_account_id.as_ref(),
             ))
             .await?
             .map_err(|err| std::io::Error::other(err.to_string()))?;

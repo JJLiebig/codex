@@ -190,6 +190,7 @@ async fn startup_reloads_the_callers_selected_project() -> anyhow::Result<()> {
         &manager,
         &mut config,
         /*enable_codex_api_key_env*/ false,
+        /*initial_account_id*/ None,
     )
     .await?;
     assert_eq!(
@@ -211,6 +212,7 @@ async fn startup_reloads_the_callers_selected_project() -> anyhow::Result<()> {
             &manager,
             &mut config,
             /*enable_codex_api_key_env*/ false,
+            /*initial_account_id*/ None,
         )
         .await?;
         assert_eq!(config.chatgpt_backend_url().resolve(&marked), expected_url);
@@ -221,6 +223,7 @@ async fn startup_reloads_the_callers_selected_project() -> anyhow::Result<()> {
         &manager,
         &mut config,
         /*enable_codex_api_key_env*/ false,
+        /*initial_account_id*/ None,
     )
     .await
     .err()

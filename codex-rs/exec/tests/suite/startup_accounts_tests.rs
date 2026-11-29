@@ -1,0 +1,334 @@
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
+
+use codex_login::AccountStore;
+use codex_login::AuthCredentialsStoreMode;
+use codex_login::AuthKeyringBackendKind;
+use core_test_support::responses;
+use core_test_support::test_codex_exec::TestCodexExecBuilder;
+use core_test_support::test_codex_exec::test_codex_exec;
+use pretty_assertions::assert_eq;
+use serde_json::json;
+use wiremock::Mock;
+use wiremock::MockServer;
+use wiremock::Request;
+use wiremock::ResponseTemplate;
+use wiremock::matchers::header;
+use wiremock::matchers::method;
+use wiremock::matchers::path;
+
+use super::worktree::git;
+
+const USAGE: &str = "/backend-api/wham/usage";
+const POLICY: &str = "/backend-api/wham/config/bundle";
+
+async fn imported_accounts(
+    included_used: Option<u32>,
+    credits_available: bool,
+) -> anyhow::Result<(TestCodexExecBuilder, MockServer, AccountStore)> {
+    let id_token = concat!(
+        "eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0.",
+        "eyJodHRwczovL2FwaS5vcGVuYWkuY29tL2F1dGgiOnsiY2hhdGdwdF9wbGFuX3R5cGUiOiJlbnRlcnByaXNlIiwiY2hhdGdwdF9hY2NvdW50X2lkIjoid29ya3NwYWNlIn19.",
+        "c2lnbmF0dXJl",
+    );
+    let test = test_codex_exec();
+    let server = responses::start_sse_server().await;
+    let store = AccountStore::new(test.home_path().to_path_buf());
+    for (account, used, credits) in [
+        ("credits", Some(100), credits_available),
+        ("included", included_used, false),
+        ("current", Some(100), false),
+    ] {
+        std::fs::write(
+            test.home_path().join("auth.json"),
+            serde_json::to_vec(&json!({
+                "auth_mode": "chatgpt",
+                "tokens": {"id_token": id_token, "access_token": account,
+                           "refresh_token": "test-refresh", "account_id": account},
+                "last_refresh": "2099-01-01T00:00:00Z",
+            }))?,
+        )?;
+        store.import_current(
+            Some(account.to_string()),
+            AuthCredentialsStoreMode::File,
+            AuthKeyringBackendKind::default(),
+        )?;
+        let mut usage = json!({
+            "plan_type": "enterprise",
+            "credits": {"has_credits": credits, "unlimited": false},
+        });
+        if let Some(used) = used {
+            usage["rate_limit"] = json!({
+                "allowed": used < 100,
+                "limit_reached": used >= 100,
+                "primary_window": {
+                    "used_percent": used, "limit_window_seconds": 604_800,
+                    "reset_after_seconds": 86_400, "reset_at": i32::MAX,
+                }
+            });
+        }
+        Mock::given(method("GET"))
+            .and(path(USAGE))
+            .and(header("authorization", format!("Bearer {account}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(usage))
+            .mount(&server)
+            .await;
+    }
+    Mock::given(method("GET"))
+        .and(path(POLICY))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        .mount(&server)
+        .await;
+    Ok((test, server, store))
+}
+
+fn exec_command(test: &TestCodexExecBuilder, server: &MockServer) -> assert_cmd::Command {
+    let mut cmd = test.cmd_with_server(server);
+    cmd.env_remove("CODEX_ACCESS_TOKEN")
+        .env_remove("CODEX_API_KEY")
+        .args(["-c", "cli_auth_credentials_store='file'"])
+        .arg("-c")
+        .arg(format!("chatgpt_base_url='{}/backend-api'", server.uri()))
+        .args(["--skip-git-repo-check", "--json"]);
+    cmd
+}
+
+fn review_command(test: &TestCodexExecBuilder, server: &MockServer) -> assert_cmd::Command {
+    let mut cmd = exec_command(test, server);
+    cmd.arg("--ignore-user-config");
+    cmd
+}
+
+fn completed_response() -> String {
+    responses::sse(vec![responses::ev_completed("response")])
+}
+
+fn request_accounts(requests: &[Request]) -> Vec<(&str, Option<&str>)> {
+    requests
+        .iter()
+        .map(|request| {
+            (
+                request.url.path(),
+                request
+                    .headers
+                    .get("authorization")
+                    .and_then(|value| value.to_str().ok()),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exec_uses_included_quota_then_credits_with_the_selected_policy() -> anyhow::Result<()> {
+    for (included_used, expected) in [(2, "included"), (100, "credits")] {
+        let (test, server, store) =
+            imported_accounts(Some(included_used), /*credits_available*/ true).await?;
+        let selected = store
+            .list()?
+            .into_iter()
+            .find(|profile| profile.label == expected)
+            .expect("selected profile");
+        let root = test.home_path().join("auth.json");
+        let root_auth = std::fs::read(&root)?;
+        let saw_lease = Arc::new(AtomicBool::new(false));
+        let saw_lease_at_inference = Arc::clone(&saw_lease);
+        let response = responses::mount_sse_once_match(
+            &server,
+            move |_: &Request| {
+                saw_lease_at_inference.store(
+                    store.account_in_use(&selected.id).unwrap_or(false),
+                    Ordering::Relaxed,
+                );
+                true
+            },
+            completed_response(),
+        )
+        .await;
+        review_command(&test, &server)
+            .arg("hello")
+            .assert()
+            .success();
+        let authorization = format!("Bearer {expected}");
+        assert_eq!(
+            response.single_request().header("authorization"),
+            Some(authorization.clone())
+        );
+        assert!(saw_lease.load(Ordering::Relaxed));
+        assert_eq!(std::fs::read(&root)?, root_auth);
+        let requests = server.received_requests().await.expect("request logging");
+        let policy = requests
+            .iter()
+            .rfind(|request| request.url.path() == POLICY)
+            .expect("fetch selected workspace policy");
+        assert_eq!(
+            policy
+                .headers
+                .get("authorization")
+                .and_then(|value| value.to_str().ok()),
+            Some(authorization.as_str()),
+            "{:?}",
+            request_accounts(&requests),
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exec_enforces_selected_workspace_network_policy() -> anyhow::Result<()> {
+    let (test, server, _store) = imported_accounts(Some(2), /*credits_available*/ true).await?;
+    Mock::given(method("GET"))
+        .and(path(POLICY))
+        .and(header("authorization", "Bearer included"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "requirements_toml": {"enterprise_managed": [{
+                "id": "workspace-network", "name": "Workspace network",
+                "contents": "[application.network]\nenabled = true",
+            }]}
+        })))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    let response = responses::mount_sse_once(&server, completed_response()).await;
+    let output = review_command(&test, &server).arg("hello").output()?;
+    assert!(
+        !output.status.success(),
+        "{:?}\n{}",
+        request_accounts(&server.received_requests().await.expect("request logging")),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    assert!(response.requests().is_empty());
+    let requests = server.received_requests().await.expect("request logging");
+    assert!(request_accounts(&requests).contains(&(POLICY, Some("Bearer included"))));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exec_worktree_rechecks_source_policy_for_the_selected_account() -> anyhow::Result<()> {
+    let (test, server, _store) = imported_accounts(Some(2), /*credits_available*/ true).await?;
+    let source = test.cwd_path().canonicalize()?;
+    git(&source, &["init", "--quiet"])?;
+    git(
+        &source,
+        &[
+            "commit",
+            "--quiet",
+            "--no-gpg-sign",
+            "--allow-empty",
+            "-m",
+            "initial",
+        ],
+    )?;
+    let trust_key = codex_config::loader::project_trust_key(&source);
+    Mock::given(method("GET"))
+        .and(path(POLICY))
+        .and(header("authorization", "Bearer included"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "config_toml": {"enterprise_managed": [{
+                "id": "source-trust", "name": "Source trust",
+                "contents": format!("[projects.{}]\ntrust_level='untrusted'", serde_json::to_string(&trust_key)?),
+            }]}
+        })))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    let response = responses::mount_sse_once(&server, completed_response()).await;
+    exec_command(&test, &server)
+        .args(["--worktree", "-c", "features.worktrees=true", "hello"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains(
+            "explicitly untrusted; unused checkout",
+        ));
+    assert!(response.requests().is_empty());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exec_preserves_fallback_account_metadata_when_usage_is_unusable() -> anyhow::Result<()> {
+    let (test, server, store) = imported_accounts(
+        /*included_used*/ None, /*credits_available*/ false,
+    )
+    .await?;
+    let profiles = store.list()?;
+    let response = responses::mount_sse_once(&server, completed_response()).await;
+    review_command(&test, &server)
+        .arg("hello")
+        .assert()
+        .success();
+    assert_eq!(response.requests().len(), 1);
+    assert_eq!(store.list()?, profiles);
+    let requests = server.received_requests().await.expect("request logging");
+    let accounts = request_accounts(&requests);
+    assert_eq!(
+        accounts.iter().rfind(|(path, _)| *path == POLICY),
+        Some(&(POLICY, Some("Bearer current"))),
+        "{accounts:?}",
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exec_skips_usage_for_an_account_excluded_from_automation() -> anyhow::Result<()> {
+    let (test, server, store) = imported_accounts(Some(2), /*credits_available*/ true).await?;
+    let opted_out = store
+        .list()?
+        .into_iter()
+        .find(|profile| profile.label == "included")
+        .expect("included quota profile");
+    assert!(store.set_automation_enabled(&opted_out.id, /*automation_enabled*/ false)?);
+
+    let response = responses::mount_sse_once(&server, completed_response()).await;
+    review_command(&test, &server)
+        .arg("hello")
+        .assert()
+        .success();
+
+    let requests = server.received_requests().await.expect("request logging");
+    assert!(!request_accounts(&requests).contains(&(USAGE, Some("Bearer included"))));
+    assert_eq!(
+        response.single_request().header("authorization"),
+        Some("Bearer credits".to_string())
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exec_skips_imported_quota_for_opt_out_and_explicit_credentials() -> anyhow::Result<()> {
+    for expected in ["current", "env-key", "provider-bearer"] {
+        let (test, server, _store) = imported_accounts(Some(2), /*credits_available*/ true).await?;
+        let response = responses::mount_sse_once(&server, completed_response()).await;
+        let mut cmd = review_command(&test, &server);
+        match expected {
+            "current" => {
+                cmd.args(["-c", "automatic_account_selection='disabled'"]);
+            }
+            "env-key" => {
+                cmd.env("CODEX_API_KEY", expected);
+            }
+            _ => {
+                cmd.args(["-c", "model_provider='custom'"])
+                    .args(["-c", "model_providers.custom.name='Custom'"])
+                    .args(["-c", "model_providers.custom.wire_api='responses'"])
+                    .args(["-c", "model_providers.custom.requires_openai_auth=true"])
+                    .args([
+                        "-c",
+                        "model_providers.custom.experimental_bearer_token='provider-bearer'",
+                    ])
+                    .arg("-c")
+                    .arg(format!(
+                        "model_providers.custom.base_url='{}/v1'",
+                        server.uri()
+                    ));
+            }
+        }
+        cmd.arg("hello").assert().success();
+        assert_eq!(
+            response.single_request().header("authorization"),
+            Some(format!("Bearer {expected}"))
+        );
+        let requests = server.received_requests().await.expect("request logging");
+        assert!(requests.iter().all(|request| request.url.path() != USAGE));
+    }
+    Ok(())
+}

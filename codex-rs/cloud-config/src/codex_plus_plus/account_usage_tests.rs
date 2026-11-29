@@ -1,5 +1,5 @@
 use super::*;
-use crate::legacy_core::config::ConfigBuilder;
+use codex_core::config::ConfigBuilder;
 use codex_protocol::auth::RefreshTokenFailedError;
 use codex_protocol::protocol::CreditsSnapshot;
 use codex_protocol::protocol::RateLimitWindow;
@@ -20,7 +20,11 @@ async fn fetch_enforces_forced_workspace_before_network() {
         .unwrap();
     config.chatgpt_base_url = server.uri();
     config.forced_chatgpt_workspace_id = Some(vec!["other".to_string()]);
-    assert!(fetch(home.path().into(), config).await.is_err());
+    assert!(
+        fetch_read_only(home.path().into(), &config.auth_config())
+            .await
+            .is_err()
+    );
     assert!(server.received_requests().await.unwrap().is_empty());
 }
 
@@ -95,7 +99,7 @@ async fn refreshed_usage_reconciles_persisted_account_cooldown() {
             .mount(&server)
             .await;
         let loaded = load(
-            &config,
+            &config.auth_config(),
             &[(
                 profile.id.clone(),
                 home.path().join("accounts").join(profile.id.as_str()),

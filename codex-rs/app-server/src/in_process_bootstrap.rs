@@ -3,11 +3,15 @@
 //! Caller credential storage remains intact; initialization receives the effective URL and residency.
 
 use crate::config_manager::ConfigManager;
+use codex_app_server_protocol::ConfigWarningNotification;
 use codex_core::config::Config;
 use codex_login::AuthManager;
 use std::io::Error as IoError;
 use std::io::Result as IoResult;
 use std::sync::Arc;
+
+#[path = "codex_plus_plus/startup_account.rs"]
+mod startup_account;
 
 /// Policy shared by transports created before and owned by the embedded app-server.
 #[derive(Clone, Default)]
@@ -102,37 +106,47 @@ pub(super) async fn configure(
     config_manager: &ConfigManager,
     config: &mut Arc<Config>,
     enable_codex_api_key_env: bool,
-) -> IoResult<Arc<AuthManager>> {
-    let bootstrap_config = config_manager
-        .load_startup_config(Some(config.cwd.to_path_buf()))
-        .await?
-        .config;
+    initial_account_id: Option<&str>,
+) -> IoResult<(Arc<AuthManager>, Option<ConfigWarningNotification>)> {
     let caller_auth = config.auth_config();
-    let bootstrap_auth = codex_login::AuthConfig {
-        chatgpt_base_url: Some(bootstrap_config.chatgpt_base_url.clone()),
-        forced_login_method: bootstrap_config.forced_login_method,
-        forced_chatgpt_workspace_id: bootstrap_config.forced_chatgpt_workspace_id.clone(),
-        managed_auth_policy: bootstrap_config
-            .config_layer_stack
-            .requirements()
-            .managed_auth_policy(),
-        auth_route_config: bootstrap_config.auth_route_config(),
-        ..caller_auth.clone()
+    let load_default_policy = async {
+        let bootstrap_config = config_manager
+            .load_startup_config(Some(config.cwd.to_path_buf()))
+            .await?
+            .config;
+        let bootstrap_auth = codex_login::AuthConfig {
+            chatgpt_base_url: Some(bootstrap_config.chatgpt_base_url.clone()),
+            forced_login_method: bootstrap_config.forced_login_method,
+            forced_chatgpt_workspace_id: bootstrap_config.forced_chatgpt_workspace_id.clone(),
+            managed_auth_policy: bootstrap_config
+                .config_layer_stack
+                .requirements()
+                .managed_auth_policy(),
+            auth_route_config: bootstrap_config.auth_route_config(),
+            ..caller_auth.clone()
+        };
+        bootstrap_auth.validate()?;
+        let bootstrap_auth_manager = AuthManager::shared_from_auth_config(
+            bootstrap_auth,
+            /*enable_codex_api_key_env*/ false,
+        )
+        .await
+        .map_err(IoError::other)?;
+        config_manager
+            .update_managed_config_loader(bootstrap_auth_manager, &bootstrap_config)
+            .await;
+        config_manager
+            .load_startup_config(Some(config.cwd.to_path_buf()))
+            .await
+            .map(|startup| startup.config)
     };
-    bootstrap_auth.validate()?;
-    let bootstrap_auth_manager = AuthManager::shared_from_auth_config(
-        bootstrap_auth,
-        /*enable_codex_api_key_env*/ false,
+    let (policy_config, initial_account, account_warning) = startup_account::load_startup_policy(
+        config_manager,
+        config,
+        initial_account_id,
+        load_default_policy,
     )
-    .await
-    .map_err(IoError::other)?;
-    config_manager
-        .update_managed_config_loader(bootstrap_auth_manager, &bootstrap_config)
-        .await;
-    let policy_config = config_manager
-        .load_startup_config(Some(config.cwd.to_path_buf()))
-        .await?
-        .config;
+    .await?;
     config.validate_windows_mxc_requirement_from(&policy_config)?;
     let auth_config = codex_login::AuthConfig {
         chatgpt_base_url: Some(policy_config.chatgpt_base_url.clone()),
@@ -152,13 +166,13 @@ pub(super) async fn configure(
     )
     .await
     .map_err(IoError::other)?;
-    let auth_manager = if enable_codex_api_key_env {
-        AuthManager::shared_from_auth_config(auth_config, /*enable_codex_api_key_env*/ true)
-            .await
-            .map_err(IoError::other)?
-    } else {
-        policy_auth_manager.clone()
-    };
+    let auth_manager = startup_account::serving_auth_manager(
+        &policy_auth_manager,
+        auth_config,
+        initial_account.as_ref(),
+        enable_codex_api_key_env,
+    )
+    .await?;
     let config = Arc::make_mut(config);
     config.chatgpt_base_url = policy_config.chatgpt_base_url;
     config.chatgpt_base_url_is_explicit = policy_config.chatgpt_base_url_is_explicit;
@@ -173,7 +187,7 @@ pub(super) async fn configure(
     codex_login::default_client::set_default_client_residency_requirement(
         config.enforce_residency.value(),
     );
-    Ok(auth_manager)
+    Ok((auth_manager, account_warning))
 }
 
 #[cfg(test)]

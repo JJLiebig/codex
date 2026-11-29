@@ -2719,6 +2719,7 @@ dependencies = [
 name = "codex-cloud-config"
 version = "0.172.0"
 dependencies = [
+ "anyhow",
  "base64 0.22.1",
  "chrono",
  "codex-agent-identity",
@@ -3312,6 +3313,7 @@ dependencies = [
  "codex-git-utils",
  "codex-history",
  "codex-login",
+ "codex-model-provider",
  "codex-model-provider-info",
  "codex-otel",
  "codex-protocol",
