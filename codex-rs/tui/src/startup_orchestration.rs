@@ -577,7 +577,7 @@ pub(super) async fn run_main_inner(
     if reload_cloud_config {
         cloud_config_bundle = startup_draft
             .run_until(cloud_config_bundle_loader_for_selected_account(
-                &config,
+                config.auth_config(),
                 initial_account_id.as_ref(),
                 config.config_layer_stack.requirements_toml(),
             ))

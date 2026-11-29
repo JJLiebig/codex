@@ -1,5 +1,6 @@
 //! File-only auth loading for isolated Codex++ account work.
 
+use std::io;
 use std::sync::Arc;
 use std::sync::RwLock;
 
@@ -14,7 +15,52 @@ use super::super::agent_identity_authapi_base_url;
 use super::super::load_auth_from_storage;
 use super::super::load_auth_from_storage_with_guard;
 use super::super::validate_auth_restrictions;
+use super::imported_account_startup::chatgpt_auth_workspace_allowed;
+use crate::account::AccountId;
+use crate::account::AccountStore;
 use crate::account_lease::AuthRefreshGuard;
+
+impl AuthManager {
+    /// Loads an imported account for policy discovery without leasing a session.
+    /// A selected account pending interactive sign-in has no policy credentials.
+    pub async fn new_from_imported_account_file(
+        config: AuthConfig,
+        account_id: &AccountId,
+    ) -> io::Result<Option<Self>> {
+        let (profile, home) = AccountStore::new(config.codex_home.clone())
+            .file_account_profiles()?
+            .into_iter()
+            .find(|(profile, _)| profile.enabled && &profile.id == account_id)
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, "selected account is unavailable")
+            })?;
+        if profile.login_required {
+            return Ok(None);
+        }
+        let effective_chatgpt_workspaces = config.effective_chatgpt_workspaces();
+        let manager = Self::new_from_file_auth(AuthConfig {
+            codex_home: home,
+            ..config
+        })
+        .await?
+        .filter(|manager| {
+            manager.auth_cached().is_some_and(|auth| {
+                matches!(auth, CodexAuth::Chatgpt(_))
+                    && chatgpt_auth_workspace_allowed(
+                        &auth,
+                        effective_chatgpt_workspaces.as_deref(),
+                    )
+            })
+        })
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "selected account does not contain usable ChatGPT auth",
+            )
+        })?;
+        Ok(Some(manager))
+    }
+}
 
 pub(in crate::auth::manager) async fn new_manager(
     auth_config: AuthConfig,

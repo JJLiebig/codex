@@ -2,7 +2,7 @@
 
 use super::AccountUsage;
 
-pub(super) fn reset_at(usage: AccountUsage) -> Option<i64> {
+pub(in crate::codex_plus_plus) fn reset_at(usage: AccountUsage) -> Option<i64> {
     if usage.five_hour_exhausted || usage.weekly_exhausted {
         return usage.exhausted_until();
     }

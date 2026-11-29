@@ -23,6 +23,7 @@ use super::stop_cloud_config_refresh_before_account_picker;
 pub enum StartupAccountMode {
     Configured,
     ExplicitAutomatic,
+    Headless,
 }
 
 pub struct StartupAccount {
@@ -66,7 +67,8 @@ impl StartupAccount {
     }
 }
 
-/// Loads usage and reconciles cooldowns before reporting the available accounts.
+/// Loads usage and reconciles cooldowns for ranking. Interactive startup also
+/// persists usage and sign-in metadata.
 pub async fn load_startup_accounts(
     config: &AuthConfig,
     mode: StartupAccountMode,
@@ -141,18 +143,29 @@ pub async fn load_startup_accounts(
         return Ok(Vec::new());
     }
 
-    let usage = account_usage::load(config, &selectable_accounts, &store).await;
-    let update_store = store.clone();
-    let login_required = tokio::task::spawn_blocking(move || {
-        let mut login_required = HashSet::new();
-        for (account_id, attempted_auth) in usage.login_required {
-            if update_store.record_login_required_if_auth_matches(&account_id, &attempted_auth)? {
-                login_required.insert(account_id);
+    let (usage, login_required) = if mode == StartupAccountMode::Headless {
+        let loaded = account_usage::probe(config, &selectable_accounts).await;
+        (loaded.usage, HashSet::new())
+    } else {
+        let account_usage::AccountUsageLoad {
+            usage,
+            login_required,
+        } = account_usage::load(config, &selectable_accounts, &store).await;
+        let update_store = store.clone();
+        let login_required = tokio::task::spawn_blocking(move || {
+            let mut recorded = HashSet::new();
+            for (account_id, attempted_auth) in login_required {
+                if update_store
+                    .record_login_required_if_auth_matches(&account_id, &attempted_auth)?
+                {
+                    recorded.insert(account_id);
+                }
             }
-        }
-        Ok::<_, io::Error>(login_required)
-    })
-    .await??;
+            Ok::<_, io::Error>(recorded)
+        })
+        .await??;
+        (usage, login_required)
+    };
     let selectable_ids: HashSet<_> = selectable_accounts.into_iter().map(|(id, _)| id).collect();
     let mut candidates: Vec<_> = store
         .candidates()?
@@ -166,16 +179,25 @@ pub async fn load_startup_accounts(
         })
         .collect();
     sort_candidates_alphabetically(&mut candidates);
-    if !candidates.is_empty() {
+    if mode != StartupAccountMode::Headless && !candidates.is_empty() {
         stop_cloud_config_refresh_before_account_picker().await;
     }
     Ok(candidates
         .into_iter()
-        .map(|candidate| StartupAccount {
-            usage: usage.usage.get(&candidate.id).copied(),
-            in_use: store.account_in_use(&candidate.id).unwrap_or(false),
-            is_current: current_account_id.as_ref() == Some(&candidate.id),
-            candidate,
+        .map(|mut candidate| {
+            let usage = usage.get(&candidate.id).copied();
+            if mode == StartupAccountMode::Headless
+                && let Some(resets_at) = usage.and_then(account_usage::cooldown_reset_at)
+            {
+                candidate.blocked = resets_at > chrono::Utc::now().timestamp();
+                candidate.usage_limit_resets_at = Some(resets_at);
+            }
+            StartupAccount {
+                usage,
+                in_use: store.account_in_use(&candidate.id).unwrap_or(false),
+                is_current: current_account_id.as_ref() == Some(&candidate.id),
+                candidate,
+            }
         })
         .collect())
 }

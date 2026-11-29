@@ -108,37 +108,48 @@ pub(super) async fn configure(
     enable_codex_api_key_env: bool,
     initial_account_id: Option<&str>,
 ) -> IoResult<(Arc<AuthManager>, Option<ConfigWarningNotification>)> {
-    let bootstrap_config = config_manager
-        .load_startup_config(Some(config.cwd.to_path_buf()))
-        .await?
-        .config;
     let caller_auth = config.auth_config();
-    let bootstrap_auth = codex_login::AuthConfig {
-        chatgpt_base_url: Some(bootstrap_config.chatgpt_base_url.clone()),
-        forced_login_method: bootstrap_config.forced_login_method,
-        forced_chatgpt_workspace_id: bootstrap_config.forced_chatgpt_workspace_id.clone(),
-        managed_auth_policy: bootstrap_config
-            .config_layer_stack
-            .requirements()
-            .managed_auth_policy(),
-        auth_route_config: bootstrap_config.auth_route_config(),
-        ..caller_auth.clone()
+    let (initial_account, account_warning) =
+        startup_account::resolve_initial_account(config, initial_account_id);
+    if account_warning.is_some() {
+        config_manager.clear_chatgpt_config_loader();
+    }
+    let startup_cwd = Some(config.cwd.to_path_buf());
+    let policy_config = if initial_account.is_some() {
+        // The caller supplied this account's policy loader. Keep its requirements
+        // through activation, including when they rule out the selection.
+        config_manager.load_latest_config(startup_cwd).await?
+    } else {
+        let bootstrap_config = config_manager
+            .load_startup_config(startup_cwd.clone())
+            .await?
+            .config;
+        let bootstrap_auth = codex_login::AuthConfig {
+            chatgpt_base_url: Some(bootstrap_config.chatgpt_base_url.clone()),
+            forced_login_method: bootstrap_config.forced_login_method,
+            forced_chatgpt_workspace_id: bootstrap_config.forced_chatgpt_workspace_id.clone(),
+            managed_auth_policy: bootstrap_config
+                .config_layer_stack
+                .requirements()
+                .managed_auth_policy(),
+            auth_route_config: bootstrap_config.auth_route_config(),
+            ..caller_auth.clone()
+        };
+        bootstrap_auth.validate()?;
+        let bootstrap_auth_manager = AuthManager::shared_from_auth_config(
+            bootstrap_auth,
+            /*enable_codex_api_key_env*/ false,
+        )
+        .await
+        .map_err(IoError::other)?;
+        config_manager
+            .update_managed_config_loader(bootstrap_auth_manager, &bootstrap_config)
+            .await;
+        config_manager
+            .load_startup_config(startup_cwd)
+            .await?
+            .config
     };
-    bootstrap_auth.validate()?;
-    let bootstrap_auth_manager = AuthManager::shared_from_auth_config(
-        bootstrap_auth,
-        /*enable_codex_api_key_env*/ false,
-    )
-    .await
-    .map_err(IoError::other)?;
-    startup_account::activate_initial_account(&bootstrap_auth_manager, initial_account_id).await;
-    config_manager
-        .update_managed_config_loader(bootstrap_auth_manager, &bootstrap_config)
-        .await;
-    let policy_config = config_manager
-        .load_startup_config(Some(config.cwd.to_path_buf()))
-        .await?
-        .config;
     config.validate_windows_mxc_requirement_from(&policy_config)?;
     let auth_config = codex_login::AuthConfig {
         chatgpt_base_url: Some(policy_config.chatgpt_base_url.clone()),
@@ -158,11 +169,12 @@ pub(super) async fn configure(
     )
     .await
     .map_err(IoError::other)?;
-    let account_warning =
-        startup_account::activate_initial_account(&policy_auth_manager, initial_account_id).await;
-    let auth_manager = if enable_codex_api_key_env
-        && (initial_account_id.is_none() || account_warning.is_some())
-    {
+    if let Some(account_id) = &initial_account {
+        policy_auth_manager
+            .activate_imported_account(account_id)
+            .await?;
+    }
+    let auth_manager = if enable_codex_api_key_env && initial_account.is_none() {
         AuthManager::shared_from_auth_config(auth_config, /*enable_codex_api_key_env*/ true)
             .await
             .map_err(IoError::other)?

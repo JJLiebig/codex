@@ -83,6 +83,23 @@ pub async fn load(
     accounts: &[(AccountId, PathBuf)],
     store: &AccountStore,
 ) -> AccountUsageLoad {
+    let loaded = probe(auth_config, accounts).await;
+    for (account_id, usage) in &loaded.usage {
+        if let Some(resets_at) = cooldown::reset_at(*usage)
+            && let Err(err) = store.record_usage_limit_resets_at(account_id, resets_at)
+        {
+            tracing::warn!(%account_id, %err, "failed to persist imported account usage limit reset");
+        }
+    }
+    loaded
+}
+
+pub(super) use cooldown::reset_at as cooldown_reset_at;
+
+pub(super) async fn probe(
+    auth_config: &AuthConfig,
+    accounts: &[(AccountId, PathBuf)],
+) -> AccountUsageLoad {
     let mut tasks = JoinSet::new();
     for (account_id, account_home) in accounts {
         let account_id = account_id.clone();
@@ -101,15 +118,6 @@ pub async fn load(
     while let Some(result) = tasks.join_next().await {
         match result {
             Ok((account_id, Ok(account_usage))) => {
-                if let Some(resets_at) = cooldown::reset_at(account_usage)
-                    && let Err(err) = store.record_usage_limit_resets_at(&account_id, resets_at)
-                {
-                    tracing::warn!(
-                        %account_id,
-                        %err,
-                        "failed to persist imported account usage limit reset"
-                    );
-                }
                 loaded.usage.insert(account_id, account_usage);
             }
             Ok((account_id, Err(err))) => {

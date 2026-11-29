@@ -10,6 +10,7 @@ use codex_cloud_config::cloud_config_bundle_loader_for_selected_account;
 use codex_cloud_config::startup_accounts::StartupAccountMode;
 use codex_cloud_config::startup_accounts::load_startup_accounts;
 use codex_cloud_config::startup_accounts::recommended_automatic_index;
+use codex_cloud_config::stop_cloud_config_refresh_before_account_picker;
 use codex_config::CloudConfigBundleLoader;
 use codex_config::types::AutomaticAccountSelection;
 use codex_core::config::Config;
@@ -17,6 +18,7 @@ use codex_login::AccountId;
 use codex_login::is_workload_identity_selected;
 use codex_login::read_codex_access_token_from_env;
 use codex_login::read_codex_api_key_from_env;
+use codex_model_provider::provider_uses_first_party_auth_path;
 
 pub(super) async fn prepare<Fut>(
     mut config: Config,
@@ -28,7 +30,7 @@ where
     Fut: Future<Output = io::Result<Config>>,
 {
     network_policy.activate(&mut config);
-    if !config.model_provider.requires_openai_auth
+    if !provider_uses_first_party_auth_path(&config.model_provider)
         || config.automatic_account_selection == AutomaticAccountSelection::Disabled
         || is_workload_identity_selected()
         || read_codex_api_key_from_env().is_some()
@@ -36,8 +38,18 @@ where
     {
         return Ok((config, bundle, None));
     }
+    // The bootstrap policy is already loaded. Its ChatGPT refresher can hold
+    // a session lease despite serving no inference, so keep only its snapshot.
+    let bundle = if bundle.config_server().is_none() {
+        let snapshot = bundle.get_snapshot().await;
+        drop(bundle);
+        stop_cloud_config_refresh_before_account_picker().await;
+        CloudConfigBundleLoader::from_snapshot(snapshot)
+    } else {
+        bundle
+    };
     let accounts =
-        match load_startup_accounts(&config.auth_config(), StartupAccountMode::Configured).await {
+        match load_startup_accounts(&config.auth_config(), StartupAccountMode::Headless).await {
             Ok(accounts) => accounts,
             Err(err) => {
                 tracing::warn!(%err, "failed to load startup accounts");
@@ -52,7 +64,7 @@ where
     };
     let account_id = &account.candidate.id;
     let selected_bundle = match cloud_config_bundle_loader_for_selected_account(
-        &config,
+        config.auth_config(),
         Some(account_id),
         config.config_layer_stack.requirements_toml(),
     )

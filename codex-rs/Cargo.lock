@@ -3313,6 +3313,7 @@ dependencies = [
  "codex-git-utils",
  "codex-history",
  "codex-login",
+ "codex-model-provider",
  "codex-model-provider-info",
  "codex-otel",
  "codex-protocol",
