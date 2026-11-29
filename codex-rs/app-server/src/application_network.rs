@@ -74,6 +74,7 @@ impl ConfigManager {
             .await
             .map_err(io::Error::other)?;
         let revision = self.network_policy.policy().revision();
+        drop(self.current_mcp_ema_roots());
         let local_sources = self.load_local_network_policy(revision).await?;
         let result = async {
             let cloud_config = self.cloud_config_loader_for_policy(revision).await?;

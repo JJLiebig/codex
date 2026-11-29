@@ -118,7 +118,7 @@ mod codex_plus_plus;
 
 pub use codex_plus_plus::auth_storage_refresh::RefreshAuthFromStorageError;
 pub use codex_plus_plus::auth_storage_refresh::refresh_auth_from_storage;
-pub use codex_plus_plus::imported_account_policy::ImportedAccountPolicyRefresher;
+pub use codex_plus_plus::imported_account_policy::ImportedAccountSessionProvider;
 use codex_plus_plus::imported_account_refresh;
 pub use codex_plus_plus::imported_account_selection::ImportedAccountSwitchOutcome;
 use codex_plus_plus::imported_account_startup::chatgpt_auth_workspace_allowed;
@@ -2570,7 +2570,6 @@ pub struct AuthManager {
     auth_storage_only: bool,
     auth_change_state_tx: watch::Sender<AuthChangeState>,
     workspace_routing_resolver: OnceLock<Weak<dyn WorkspaceRoutingResolver>>,
-    imported_account_policy_refresher: OnceLock<Weak<dyn ImportedAccountPolicyRefresher>>,
     enable_codex_api_key_env: bool,
     auth_credentials_store_mode: AuthCredentialsStoreMode,
     automatic_account_selection: AutomaticAccountSelection,
@@ -2879,7 +2878,6 @@ impl AuthManager {
             auth_storage_only: false,
             auth_change_state_tx: watch::channel(AuthChangeState::default()).0,
             workspace_routing_resolver: OnceLock::new(),
-            imported_account_policy_refresher: OnceLock::new(),
             enable_codex_api_key_env,
             auth_credentials_store_mode,
             automatic_account_selection,
@@ -2971,7 +2969,6 @@ impl AuthManager {
             auth_storage_only: false,
             auth_change_state_tx: watch::channel(AuthChangeState::default()).0,
             workspace_routing_resolver: OnceLock::new(),
-            imported_account_policy_refresher: OnceLock::new(),
             enable_codex_api_key_env: false,
             auth_credentials_store_mode: if external_auth.is_some() {
                 AuthCredentialsStoreMode::Ephemeral
@@ -3013,7 +3010,6 @@ impl AuthManager {
             auth_storage_only: false,
             auth_change_state_tx: watch::channel(AuthChangeState::default()).0,
             workspace_routing_resolver: OnceLock::new(),
-            imported_account_policy_refresher: OnceLock::new(),
             enable_codex_api_key_env: false,
             auth_credentials_store_mode: AuthCredentialsStoreMode::File,
             automatic_account_selection: AutomaticAccountSelection::Enabled,
@@ -3062,7 +3058,6 @@ impl AuthManager {
             auth_storage_only: false,
             auth_change_state_tx: watch::channel(AuthChangeState::default()).0,
             workspace_routing_resolver: OnceLock::new(),
-            imported_account_policy_refresher: OnceLock::new(),
             enable_codex_api_key_env: false,
             auth_credentials_store_mode: AuthCredentialsStoreMode::File,
             automatic_account_selection: AutomaticAccountSelection::Enabled,
@@ -3113,7 +3108,6 @@ impl AuthManager {
             auth_storage_only: false,
             auth_change_state_tx: watch::channel(AuthChangeState::default()).0,
             workspace_routing_resolver: OnceLock::new(),
-            imported_account_policy_refresher: OnceLock::new(),
             enable_codex_api_key_env: false,
             auth_credentials_store_mode: AuthCredentialsStoreMode::File,
             automatic_account_selection: AutomaticAccountSelection::Enabled,

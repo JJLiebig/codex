@@ -9,10 +9,12 @@ use codex_app_server_protocol::AccountUpdateReason;
 use codex_backend_client::AccountEntry;
 use codex_config::ConfigLoadError;
 use codex_http_client::NetworkPolicyDenied;
+use codex_http_client::NetworkPolicyRevision;
 use codex_login::RefreshTokenError;
 use codex_login::WorkspaceRouting;
 use codex_login::WorkspaceRoutingRequest;
 use codex_login::WorkspaceRoutingResolver;
+use codex_login::auth::ImportedAccountSessionProvider;
 use codex_login::auth::RefreshTokenFailedError;
 use codex_model_provider::ProviderAccount;
 use codex_model_provider::ProviderAccountError;
@@ -189,6 +191,17 @@ fn workspace_config_load_reason(error: &io::Error) -> String {
 }
 
 impl WorkspaceRoutingResolver for AccountRequestProcessor {
+    fn refresh_imported_account_policy<'a>(
+        &'a self,
+        revision: NetworkPolicyRevision,
+        session_provider: Option<ImportedAccountSessionProvider<'a>>,
+    ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>> {
+        Box::pin(
+            self.config_manager
+                .ensure_imported_account_policy(revision, session_provider),
+        )
+    }
+
     fn resolve(
         &self,
         request: WorkspaceRoutingRequest,

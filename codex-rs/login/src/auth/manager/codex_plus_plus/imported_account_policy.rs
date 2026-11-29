@@ -1,41 +1,30 @@
 //! Request-time access to the application policy owned by the app-server.
 
-use std::future::Future;
-use std::pin::Pin;
-use std::sync::Weak;
+use std::io;
+use std::path::Path;
 
 use codex_http_client::NetworkPolicy;
 use codex_http_client::NetworkPolicyDenied;
-use codex_http_client::NetworkPolicyRevision;
+use codex_model_provider_info::ModelProviderInfo;
 
 use super::super::AuthManager;
+use super::super::WorkspaceRoutingSession;
 
-/// Makes the application policy available for the requested account generation.
-pub trait ImportedAccountPolicyRefresher: Send + Sync {
-    fn refresh(
-        &self,
-        revision: NetworkPolicyRevision,
-    ) -> Pin<Box<dyn Future<Output = Result<(), NetworkPolicyDenied>> + Send + '_>>;
+/// The provider retained by a running session across an imported account switch.
+pub struct ImportedAccountSessionProvider<'a> {
+    pub id: &'a str,
+    pub info: &'a ModelProviderInfo,
+    pub cwd: &'a Path,
 }
 
 impl AuthManager {
-    /// Registers the app-server policy owner without extending its lifetime.
-    pub fn set_imported_account_policy_refresher(
-        &self,
-        refresher: Weak<dyn ImportedAccountPolicyRefresher>,
-    ) {
-        assert!(
-            self.imported_account_policy_refresher
-                .set(refresher)
-                .is_ok()
-        );
-    }
-
     /// Waits for policy and binds the request to the account that obtained it.
     pub async fn prepare_imported_account_policy(
         &self,
-    ) -> Result<Option<NetworkPolicy>, NetworkPolicyDenied> {
-        let Some(refresher) = self.imported_account_policy_refresher.get() else {
+        session: Option<&WorkspaceRoutingSession>,
+        provider: &ModelProviderInfo,
+    ) -> io::Result<Option<NetworkPolicy>> {
+        let Some(resolver) = self.workspace_routing_resolver.get() else {
             return Ok(None);
         };
         if self.active_account_id().is_none() {
@@ -44,12 +33,19 @@ impl AuthManager {
         let policy = self.application_network_policy();
         let revision = policy.revision();
         let bound = policy.clone().for_current_account();
-        let refresher = refresher
+        let resolver = resolver
             .upgrade()
-            .ok_or(NetworkPolicyDenied::Unavailable)?;
-        refresher.refresh(revision).await?;
+            .ok_or_else(|| io::Error::other(NetworkPolicyDenied::Unavailable))?;
+        let session_provider = session.map(|session| ImportedAccountSessionProvider {
+            id: &session.model_provider_id,
+            info: provider,
+            cwd: &session.cwd,
+        });
+        resolver
+            .refresh_imported_account_policy(revision, session_provider)
+            .await?;
         if policy.revision() != revision {
-            return Err(NetworkPolicyDenied::Revoked);
+            return Err(io::Error::other(NetworkPolicyDenied::Revoked));
         }
         Ok(Some(bound))
     }

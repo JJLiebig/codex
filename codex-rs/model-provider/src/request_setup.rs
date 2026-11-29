@@ -153,6 +153,7 @@ pub async fn resolve_request(
         async move {
             let http_client_factory = crate::codex_plus_plus::imported_account_policy::prepare(
                 provider,
+                routing,
                 http_client_factory,
             )
             .await?;

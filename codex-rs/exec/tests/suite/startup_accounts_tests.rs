@@ -274,6 +274,11 @@ async fn exec_blocks_failover_if_the_replacement_accounts_policy_denies_or_fails
             "[application.network",
             "application network policy is unavailable",
         ),
+        ("model_provider = 'ollama'", "your organization requires"),
+        (
+            "[model_providers.openai]\nname = 'OpenAI'\nmodel_catalog_url = 'https://chatgpt.com/backend-api/codex/other-models'",
+            "model provider settings no longer match",
+        ),
     ] {
         let (test, server) = failover_accounts().await?;
         Mock::given(method("GET"))
