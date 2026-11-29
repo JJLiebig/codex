@@ -1,6 +1,5 @@
 use codex_app_server_protocol::ModelProviderError;
 use codex_arg0::Arg0DispatchPaths;
-use codex_cloud_config::managed_config_bundle_loader;
 use codex_config::CloudConfigBundleLoader;
 use codex_config::ConfigLayerStack;
 use codex_config::LoaderOverrides;
@@ -15,6 +14,7 @@ use codex_core::config::McpLaunchCwds;
 use codex_exec_server::LOCAL_FS;
 use codex_features::feature_for_key;
 use codex_login::AuthManager;
+use codex_login::auth::ImportedAccountSessionProvider;
 use codex_login::default_client::set_default_client_residency_requirement;
 use codex_model_provider_info::AMAZON_BEDROCK_PROVIDER_ID;
 use codex_model_provider_info::AMAZON_BEDROCK_RUNTIME_PROVIDER_ID;
@@ -39,6 +39,11 @@ use tracing::warn;
 
 #[path = "application_network.rs"]
 pub(crate) mod application_network;
+#[path = "codex_plus_plus/imported_account_policy.rs"]
+mod imported_account_policy;
+
+use imported_account_policy::ImportedAccountPolicyOwner;
+use imported_account_policy::InstalledCloudConfig;
 
 /// Shared app-server entry point for loading effective Codex configuration.
 #[derive(Clone)]
@@ -48,7 +53,8 @@ pub(crate) struct ConfigManager {
     runtime_feature_enablement: Arc<RwLock<BTreeMap<String, bool>>>,
     loader_overrides: LoaderOverrides,
     strict_config: bool,
-    cloud_config_bundle: Arc<RwLock<CloudConfigBundleLoader>>,
+    cloud_config_bundle: Arc<RwLock<InstalledCloudConfig>>,
+    imported_account_policy_owner: Arc<std::sync::OnceLock<ImportedAccountPolicyOwner>>,
     arg0_paths: Arg0DispatchPaths,
     mcp_launch_cwds: Arc<McpLaunchCwds>,
     thread_config_loader: Arc<dyn ThreadConfigLoader>,
@@ -64,6 +70,7 @@ pub(crate) struct ConfigManager {
 struct EmaCancellationRoots {
     startup: CancellationToken,
     lifetime: CancellationToken,
+    owner_revision: Option<codex_http_client::NetworkPolicyRevision>,
 }
 
 /// Startup configuration, including whether loading had to fall back to defaults.
@@ -108,7 +115,11 @@ impl ConfigManager {
             runtime_feature_enablement: Arc::new(RwLock::new(BTreeMap::new())),
             loader_overrides,
             strict_config,
-            cloud_config_bundle: Arc::new(RwLock::new(cloud_config_bundle)),
+            cloud_config_bundle: Arc::new(RwLock::new(InstalledCloudConfig {
+                loader: cloud_config_bundle,
+                ..Default::default()
+            })),
+            imported_account_policy_owner: Arc::default(),
             arg0_paths,
             mcp_launch_cwds: Arc::default(),
             thread_config_loader,
@@ -151,10 +162,7 @@ impl ConfigManager {
     }
 
     fn capture_mcp_ema_cancellation(&self) -> codex_config::McpEmaCancellation {
-        let current = self
-            .mcp_ema_cancellation
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let current = self.current_mcp_ema_roots();
         codex_config::McpEmaCancellation::pending(current.startup.clone(), current.lifetime.clone())
     }
 
@@ -185,7 +193,7 @@ impl ConfigManager {
     pub(crate) fn current_managed_config_loader(&self) -> CloudConfigBundleLoader {
         self.cloud_config_bundle
             .read()
-            .map(|guard| guard.clone())
+            .map(|guard| guard.loader.clone())
             .unwrap_or_default()
     }
 
@@ -214,30 +222,21 @@ impl ConfigManager {
             self.revoke_mcp_ema();
             return;
         }
-        let loader = managed_config_bundle_loader(
-            auth_manager,
-            config.chatgpt_base_url.clone(),
-            self.codex_home.clone(),
-            config
-                .http_client_factory()
-                .with_network_policy(self.local_network_policy.policy()),
-            config.config_layer_stack.requirements_toml(),
-        )
-        .await;
-        if let Ok(mut guard) = self.cloud_config_bundle.write() {
-            guard.retire_ema_policy();
-            *guard = loader;
-        } else {
-            warn!("failed to update cloud config bundle loader");
+        let revision = self.network_policy.policy().revision();
+        if let Err(error) = self
+            .replace_managed_config_loader(auth_manager, config, revision)
+            .await
+        {
+            warn!(%error, "failed to update cloud config bundle loader");
         }
         self.revoke_mcp_ema();
     }
 
     pub(crate) fn clear_chatgpt_config_loader(&self) {
         if let Ok(mut guard) = self.cloud_config_bundle.write() {
-            if guard.config_server().is_none() {
-                guard.retire_ema_policy();
-                *guard = CloudConfigBundleLoader::default();
+            if guard.loader.config_server().is_none() {
+                guard.loader.retire_ema_policy();
+                *guard = InstalledCloudConfig::default();
             }
         } else {
             warn!("failed to clear cloud config bundle loader");
@@ -360,6 +359,22 @@ impl ConfigManager {
         current: &Config,
     ) -> std::io::Result<()> {
         let policy_load = self.refresh_application_network_policy().await?;
+        self.check_model_provider_in_policy(
+            ImportedAccountSessionProvider {
+                id: &current.model_provider_id,
+                info: &current.model_provider,
+                cwd: &current.cwd,
+            },
+            &policy_load,
+        )
+        .await
+    }
+
+    async fn check_model_provider_in_policy(
+        &self,
+        current: ImportedAccountSessionProvider<'_>,
+        policy_load: &ApplicationPolicyLoad,
+    ) -> std::io::Result<()> {
         // Existing threads retain their session route; only managed
         // requirements can invalidate it.
         let requirements = load_managed_requirements_state(
@@ -372,20 +387,20 @@ impl ConfigManager {
             },
         )
         .await?;
-        self.check_application_policy_load(&policy_load)?;
+        self.check_application_policy_load(policy_load)?;
         let selection_changed = requirements
             .model_provider
             .as_ref()
-            .is_some_and(|provider_id| provider_id != &current.model_provider_id);
+            .is_some_and(|provider_id| provider_id != current.id);
         let required_provider = requirements
             .model_providers
             .as_ref()
-            .and_then(|providers| providers.get(&current.model_provider_id))
+            .and_then(|providers| providers.get(current.id))
             .cloned();
         let required_provider = match required_provider {
             Some(provider)
                 if matches!(
-                    current.model_provider_id.as_str(),
+                    current.id,
                     AMAZON_BEDROCK_PROVIDER_ID
                         | AMAZON_BEDROCK_RUNTIME_PROVIDER_ID
                         | GCP_PROVIDER_ID
@@ -395,15 +410,18 @@ impl ConfigManager {
                 // Managed overrides must receive the same built-in defaults as startup config.
                 // OpenAI's inference URL belongs to the retained session, not the catalog override.
                 let mut provider = merge_configured_model_providers(
-                    built_in_model_providers(current.model_provider.base_url.clone()),
-                    HashMap::from([(current.model_provider_id.clone(), provider)]),
+                    built_in_model_providers(current.info.base_url.clone()),
+                    HashMap::from([(current.id.to_owned(), provider)]),
                 )
                 .map_err(|message| std::io::Error::new(std::io::ErrorKind::InvalidData, message))?
-                .remove(&current.model_provider_id);
-                if current.model_provider_id == GCP_PROVIDER_ID
+                .remove(current.id);
+                if current.id == GCP_PROVIDER_ID
                     && let Some(provider) = provider.as_mut()
                 {
-                    apply_default_gcp_auth(provider, &current.cwd);
+                    apply_default_gcp_auth(
+                        provider,
+                        &AbsolutePathBuf::from_absolute_path(current.cwd)?,
+                    );
                 }
                 provider
             }
@@ -412,15 +430,15 @@ impl ConfigManager {
         };
         let definition_changed = required_provider
             .as_ref()
-            .is_some_and(|provider| provider != &current.model_provider);
+            .is_some_and(|provider| provider != current.info);
         if selection_changed || definition_changed {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 ModelProviderError::ModelProviderPolicyConflict {
-                    model_provider: current.model_provider_id.clone(),
+                    model_provider: current.id.to_owned(),
                     required_model_provider: requirements
                         .model_provider
-                        .unwrap_or_else(|| current.model_provider_id.clone()),
+                        .unwrap_or_else(|| current.id.to_owned()),
                 },
             ));
         }

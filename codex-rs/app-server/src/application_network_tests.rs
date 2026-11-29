@@ -248,6 +248,83 @@ async fn overlapping_policy_reloads_publish_in_order() -> Result<()> {
 }
 
 #[tokio::test]
+async fn imported_account_policy_waiter_rejects_a_superseded_owner() -> Result<()> {
+    use codex_core::config::ConfigBuilder;
+    use codex_login::AuthManager;
+    use codex_login::CodexAuth;
+
+    let home = tempdir()?;
+    let entered = Arc::new(Semaphore::new(/*permits*/ 0));
+    let release = Arc::new(Semaphore::new(/*permits*/ 0));
+    let loader = CloudConfigBundleLoader::from_getter({
+        let (entered, release) = (entered.clone(), release.clone());
+        move || {
+            let (entered, release) = (entered.clone(), release.clone());
+            async move {
+                entered.add_permits(/*n*/ 1);
+                release
+                    .acquire()
+                    .await
+                    .expect("release policy load")
+                    .forget();
+                Ok(None)
+            }
+        }
+    });
+    let manager = ConfigManager::new_for_tests(
+        home.path().to_path_buf(),
+        Vec::new(),
+        LoaderOverrides::without_managed_config_for_tests(),
+        loader,
+    );
+    let policy = manager.network_policy.policy();
+    let revision = policy.revision();
+    let previous_admission = manager.capture_mcp_ema_cancellation();
+    let pending = tokio::spawn({
+        let manager = manager.clone();
+        async move {
+            manager
+                .ensure_imported_account_policy(revision, /*session_provider*/ None)
+                .await
+        }
+    });
+    entered.acquire().await?.forget();
+    policy.invalidate();
+    let replacement_admission = manager.capture_mcp_ema_cancellation();
+    release.add_permits(/*n*/ 1);
+
+    let error = pending.await?.unwrap_err();
+    assert_eq!(
+        error.get_ref().and_then(|source| source.downcast_ref()),
+        Some(&NetworkPolicyDenied::Revoked)
+    );
+    assert_eq!(
+        policy.acquire(&"https://example.com".parse()?).map(|_| ()),
+        Err(NetworkPolicyDenied::Unavailable),
+    );
+
+    let config = ConfigBuilder::default()
+        .codex_home(home.path().to_path_buf())
+        .loader_overrides(LoaderOverrides::without_managed_config_for_tests())
+        .build()
+        .await?;
+    let revision = policy.revision();
+    manager
+        .replace_managed_config_loader(
+            AuthManager::from_auth_for_testing(CodexAuth::from_api_key("test")),
+            &config,
+            revision,
+        )
+        .await?;
+    manager
+        .ensure_imported_account_policy(revision, /*session_provider*/ None)
+        .await?;
+    assert!(previous_admission.is_cancelled());
+    assert!(!replacement_admission.is_cancelled());
+    Ok(())
+}
+
+#[tokio::test]
 async fn cloud_config_change_supersedes_load_even_when_network_rules_are_unchanged() -> Result<()> {
     let home = tempdir()?;
     let calls = AtomicUsize::new(/*v*/ 0);

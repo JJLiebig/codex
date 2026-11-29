@@ -2,6 +2,7 @@
 //! The resolver is weakly held so it cannot keep its app-server owner alive.
 
 use codex_config::ConfigLayerStack;
+use codex_http_client::NetworkPolicyRevision;
 use std::future::Future;
 use std::io;
 use std::path::PathBuf;
@@ -9,6 +10,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::Weak;
 
+use super::ImportedAccountSessionProvider;
 use crate::AuthManager;
 use crate::CodexAuth;
 
@@ -25,6 +27,7 @@ pub struct WorkspaceRouting {
 pub struct WorkspaceRoutingSession {
     pub cwd: PathBuf,
     pub config_layer_stack: ConfigLayerStack,
+    pub model_provider_id: String,
 }
 
 impl std::fmt::Debug for WorkspaceRoutingSession {
@@ -52,6 +55,15 @@ pub trait WorkspaceRoutingResolver: Send + Sync {
         &self,
         request: WorkspaceRoutingRequest,
     ) -> Pin<Box<dyn Future<Output = io::Result<Option<WorkspaceRouting>>> + Send + '_>>;
+
+    /// Managed routing owners restore policy before an imported account retry.
+    fn refresh_imported_account_policy<'a>(
+        &'a self,
+        _revision: NetworkPolicyRevision,
+        _session_provider: Option<ImportedAccountSessionProvider<'a>>,
+    ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>> {
+        Box::pin(std::future::ready(Ok(())))
+    }
 }
 
 impl AuthManager {

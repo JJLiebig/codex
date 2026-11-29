@@ -165,6 +165,9 @@ impl AccountRequestProcessor {
         processor
             .auth_manager
             .set_workspace_routing_resolver(Arc::downgrade(&resolver));
+        processor
+            .config_manager
+            .bind_imported_account_policy_owner(&processor.auth_manager, &processor.config);
         let startup = processor.clone();
         tokio::spawn(async move {
             let _ = startup
