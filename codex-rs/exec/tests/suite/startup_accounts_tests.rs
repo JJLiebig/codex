@@ -210,6 +210,13 @@ async fn exec_preserves_fallback_account_metadata_when_usage_is_unusable() -> an
         .success();
     assert_eq!(response.requests().len(), 1);
     assert_eq!(store.list()?, profiles);
+    let requests = server.received_requests().await.expect("request logging");
+    let accounts = request_accounts(&requests);
+    assert_eq!(
+        accounts.iter().rfind(|(path, _)| *path == POLICY),
+        Some(&(POLICY, Some("Bearer current"))),
+        "{accounts:?}",
+    );
     Ok(())
 }
 

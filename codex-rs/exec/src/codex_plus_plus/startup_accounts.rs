@@ -15,6 +15,7 @@ use codex_config::CloudConfigBundleLoader;
 use codex_config::types::AutomaticAccountSelection;
 use codex_core::config::Config;
 use codex_login::AccountId;
+use codex_login::AccountStore;
 use codex_login::is_workload_identity_selected;
 use codex_login::read_codex_access_token_from_env;
 use codex_login::read_codex_api_key_from_env;
@@ -38,17 +39,7 @@ where
     {
         return Ok((config, bundle, None));
     }
-    // The bootstrap policy is already loaded. Its ChatGPT refresher can hold
-    // a session lease despite serving no inference, so keep only its snapshot.
-    let bundle = if bundle.config_server().is_none() {
-        let snapshot = bundle.get_snapshot().await;
-        drop(bundle);
-        stop_cloud_config_refresh_before_account_picker().await;
-        CloudConfigBundleLoader::from_snapshot(snapshot)
-    } else {
-        bundle
-    };
-    let accounts =
+    let mut accounts =
         match load_startup_accounts(&config.auth_config(), StartupAccountMode::Headless).await {
             Ok(accounts) => accounts,
             Err(err) => {
@@ -56,6 +47,26 @@ where
                 return Ok((config, bundle, None));
             }
         };
+    if !accounts
+        .iter()
+        .any(|account| account.candidate.automation_enabled && account.has_usable_capacity())
+    {
+        return Ok((config, bundle, None));
+    }
+    // Keep the existing bootstrap handoff when quota selection has no candidate.
+    // Once a usable candidate exists, discard this process's lease before ranking.
+    let bundle = if bundle.config_server().is_none() {
+        let snapshot = bundle.get_snapshot().await;
+        drop(bundle);
+        stop_cloud_config_refresh_before_account_picker().await;
+        let store = AccountStore::new(config.codex_home.to_path_buf());
+        for account in &mut accounts {
+            account.in_use = store.account_in_use(&account.candidate.id).unwrap_or(false);
+        }
+        CloudConfigBundleLoader::from_snapshot(snapshot)
+    } else {
+        bundle
+    };
     let Some(account) = recommended_automatic_index(&accounts)
         .map(|index| &accounts[index])
         .filter(|account| account.has_usable_capacity())
