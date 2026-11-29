@@ -1,6 +1,5 @@
 use codex_app_server_protocol::ModelProviderError;
 use codex_arg0::Arg0DispatchPaths;
-use codex_cloud_config::managed_config_bundle_loader;
 use codex_config::CloudConfigBundleLoader;
 use codex_config::ConfigLayerStack;
 use codex_config::LoaderOverrides;
@@ -39,6 +38,11 @@ use tracing::warn;
 
 #[path = "application_network.rs"]
 pub(crate) mod application_network;
+#[path = "codex_plus_plus/imported_account_policy.rs"]
+mod imported_account_policy;
+
+use imported_account_policy::ImportedAccountPolicyOwner;
+use imported_account_policy::InstalledCloudConfig;
 
 /// Shared app-server entry point for loading effective Codex configuration.
 #[derive(Clone)]
@@ -48,7 +52,8 @@ pub(crate) struct ConfigManager {
     runtime_feature_enablement: Arc<RwLock<BTreeMap<String, bool>>>,
     loader_overrides: LoaderOverrides,
     strict_config: bool,
-    cloud_config_bundle: Arc<RwLock<CloudConfigBundleLoader>>,
+    cloud_config_bundle: Arc<RwLock<InstalledCloudConfig>>,
+    imported_account_policy_owner: Arc<std::sync::OnceLock<ImportedAccountPolicyOwner>>,
     arg0_paths: Arg0DispatchPaths,
     mcp_launch_cwds: Arc<McpLaunchCwds>,
     thread_config_loader: Arc<dyn ThreadConfigLoader>,
@@ -108,7 +113,11 @@ impl ConfigManager {
             runtime_feature_enablement: Arc::new(RwLock::new(BTreeMap::new())),
             loader_overrides,
             strict_config,
-            cloud_config_bundle: Arc::new(RwLock::new(cloud_config_bundle)),
+            cloud_config_bundle: Arc::new(RwLock::new(InstalledCloudConfig {
+                loader: cloud_config_bundle,
+                ..Default::default()
+            })),
+            imported_account_policy_owner: Arc::default(),
             arg0_paths,
             mcp_launch_cwds: Arc::default(),
             thread_config_loader,
@@ -185,7 +194,7 @@ impl ConfigManager {
     pub(crate) fn current_managed_config_loader(&self) -> CloudConfigBundleLoader {
         self.cloud_config_bundle
             .read()
-            .map(|guard| guard.clone())
+            .map(|guard| guard.loader.clone())
             .unwrap_or_default()
     }
 
@@ -214,30 +223,20 @@ impl ConfigManager {
             self.revoke_mcp_ema();
             return;
         }
-        let loader = managed_config_bundle_loader(
-            auth_manager,
-            config.chatgpt_base_url.clone(),
-            self.codex_home.clone(),
-            config
-                .http_client_factory()
-                .with_network_policy(self.local_network_policy.policy()),
-            config.config_layer_stack.requirements_toml(),
-        )
-        .await;
-        if let Ok(mut guard) = self.cloud_config_bundle.write() {
-            guard.retire_ema_policy();
-            *guard = loader;
-        } else {
-            warn!("failed to update cloud config bundle loader");
+        let revision = self.network_policy.policy().revision();
+        if let Err(error) = self
+            .replace_managed_config_loader(auth_manager, config, revision)
+            .await
+        {
+            warn!(%error, "failed to update cloud config bundle loader");
         }
-        self.revoke_mcp_ema();
     }
 
     pub(crate) fn clear_chatgpt_config_loader(&self) {
         if let Ok(mut guard) = self.cloud_config_bundle.write() {
-            if guard.config_server().is_none() {
-                guard.retire_ema_policy();
-                *guard = CloudConfigBundleLoader::default();
+            if guard.loader.config_server().is_none() {
+                guard.loader.retire_ema_policy();
+                *guard = InstalledCloudConfig::default();
             }
         } else {
             warn!("failed to clear cloud config bundle loader");

@@ -151,6 +151,11 @@ pub async fn resolve_request(
             .and_then(|_| provider.auth_manager())
             .map(|manager| manager.auth_owner());
         async move {
+            let http_client_factory = crate::codex_plus_plus::imported_account_policy::prepare(
+                provider,
+                http_client_factory,
+            )
+            .await?;
             let (api_provider, resolved_auth) = provider.request_provider_and_auth(scope).await?;
             let auth = match &resolved_auth.credential {
                 Some(auth) => Some(auth.clone()),

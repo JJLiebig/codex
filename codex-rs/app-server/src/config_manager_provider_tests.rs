@@ -115,9 +115,8 @@ async fn provider_requirements_do_not_reload_thread_config() -> Result<()> {
             .is_err()
     );
     manager.check_thread_model_provider(&current).await?;
-    manager.cloud_config_bundle = Arc::new(RwLock::new(
-        CloudConfigBundleFixture::loader_with_enterprise_requirement("model_provider = 'retained'"),
-    ));
+    manager.cloud_config_bundle.write().unwrap().loader =
+        CloudConfigBundleFixture::loader_with_enterprise_requirement("model_provider = 'retained'");
     let retained = manager
         .load_retained_session_config(&current.config_layer_stack, &current.cwd)
         .await?;
@@ -125,9 +124,8 @@ async fn provider_requirements_do_not_reload_thread_config() -> Result<()> {
     let factory = current.http_client_factory();
     assert_eq!(retained.http_client_factory(), factory);
 
-    manager.cloud_config_bundle = Arc::new(RwLock::new(
-        CloudConfigBundleFixture::loader_with_enterprise_requirement("model_provider = 'other'"),
-    ));
+    manager.cloud_config_bundle.write().unwrap().loader =
+        CloudConfigBundleFixture::loader_with_enterprise_requirement("model_provider = 'other'");
     assert_eq!(
         manager
             .check_thread_model_provider(&current)

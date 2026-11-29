@@ -5,6 +5,7 @@ use std::sync::atomic::Ordering;
 use codex_login::AccountStore;
 use codex_login::AuthCredentialsStoreMode;
 use codex_login::AuthKeyringBackendKind;
+use codex_login::REFRESH_TOKEN_URL_OVERRIDE_ENV_VAR;
 use core_test_support::responses;
 use core_test_support::test_codex_exec::TestCodexExecBuilder;
 use core_test_support::test_codex_exec::test_codex_exec;
@@ -81,6 +82,17 @@ async fn imported_accounts(
         .mount(&server)
         .await;
     Ok((test, server, store))
+}
+
+async fn failover_accounts() -> anyhow::Result<(TestCodexExecBuilder, MockServer)> {
+    let (test, server, store) = imported_accounts(Some(2), /*credits_available*/ true).await?;
+    let current = store
+        .list()?
+        .into_iter()
+        .find(|profile| profile.label == "current")
+        .expect("root account");
+    assert!(store.set_automation_enabled(&current.id, /*automation_enabled*/ false)?);
+    Ok((test, server))
 }
 
 fn exec_command(test: &TestCodexExecBuilder, server: &MockServer) -> assert_cmd::Command {
@@ -170,6 +182,135 @@ async fn exec_uses_included_quota_then_credits_with_the_selected_policy() -> any
             "{:?}",
             request_accounts(&requests),
         );
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exec_retries_with_the_replacement_accounts_policy() -> anyhow::Result<()> {
+    let usage_error = json!({"type": "usage_limit_reached", "resets_at": 4_102_444_800_i64});
+    let answer = "The replacement completed the turn.";
+    for mut rejections in [
+        vec![ResponseTemplate::new(429).set_body_json(json!({"error": usage_error}))],
+        vec![responses::sse_response(responses::sse(vec![json!({
+            "type": "response.failed",
+            "response": {"id": "rejected", "error": usage_error},
+        })]))],
+        vec![ResponseTemplate::new(401), ResponseTemplate::new(401)],
+    ] {
+        let (test, server) = failover_accounts().await?;
+        let rejected_requests = rejections.len();
+        Mock::given(method("POST"))
+            .and(path("/oauth/token"))
+            .respond_with(ResponseTemplate::new(401).set_body_json(json!({
+                "error": {"code": "invalid_refresh_token"},
+            })))
+            .mount(&server)
+            .await;
+        rejections.push(responses::sse_response(responses::sse(vec![
+            responses::ev_assistant_message("answer", answer),
+            responses::ev_completed("retried"),
+        ])));
+        let responses_mock = responses::mount_response_sequence(&server, rejections).await;
+        let output = review_command(&test, &server)
+            .env(
+                REFRESH_TOKEN_URL_OVERRIDE_ENV_VAR,
+                format!("{}/oauth/token", server.uri()),
+            )
+            .arg("hello")
+            .output()?;
+        assert!(output.status.success(), "{output:?}");
+        let answers = String::from_utf8(output.stdout)?
+            .lines()
+            .map(serde_json::from_str::<serde_json::Value>)
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .filter_map(|event| {
+                (event["type"] == "item.completed" && event["item"]["type"] == "agent_message")
+                    .then(|| event["item"]["text"].clone())
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(answers, vec![json!(answer)]);
+
+        let requests = responses_mock.requests();
+        let mut expected_auth = vec![Some("Bearer included".to_string()); rejected_requests];
+        expected_auth.push(Some("Bearer credits".to_string()));
+        assert_eq!(
+            requests
+                .iter()
+                .map(|request| request.header("authorization"))
+                .collect::<Vec<_>>(),
+            expected_auth,
+        );
+        let requests = server.received_requests().await.expect("request logging");
+        let accounts = request_accounts(&requests);
+        let initial_inference = accounts
+            .iter()
+            .position(|(path, _)| path.ends_with("/responses"))
+            .expect("initial request");
+        let retry = accounts
+            .iter()
+            .position(|(path, auth)| {
+                path.ends_with("/responses") && *auth == Some("Bearer credits")
+            })
+            .expect("retry with the replacement account");
+        assert!(
+            accounts[initial_inference..retry].contains(&(POLICY, Some("Bearer credits"))),
+            "{accounts:?}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exec_blocks_failover_if_the_replacement_accounts_policy_denies_or_fails()
+-> anyhow::Result<()> {
+    for (policy, error) in [
+        (
+            "[application.network]\nenabled = true",
+            "destination denied by application network policy",
+        ),
+        (
+            "[application.network",
+            "application network policy is unavailable",
+        ),
+    ] {
+        let (test, server) = failover_accounts().await?;
+        Mock::given(method("GET"))
+            .and(path(POLICY))
+            .and(header("authorization", "Bearer credits"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "requirements_toml": {"enterprise_managed": [{
+                    "id": "workspace-network", "name": "Workspace network", "contents": policy,
+                }]}
+            })))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        responses::mount_response_once(
+            &server,
+            ResponseTemplate::new(429).set_body_json(json!({
+                "error": {"type": "usage_limit_reached", "resets_at": 4_102_444_800_i64},
+            })),
+        )
+        .await;
+
+        let output = review_command(&test, &server).arg("hello").output()?;
+        assert!(!output.status.success(), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains(error),
+            "{output:?}"
+        );
+        let requests = server.received_requests().await.expect("request logging");
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| request.method.as_str() == "POST"
+                    && request.url.path().ends_with("/responses"))
+                .count(),
+            1
+        );
+        assert!(request_accounts(&requests).contains(&(POLICY, Some("Bearer credits"))));
     }
     Ok(())
 }
