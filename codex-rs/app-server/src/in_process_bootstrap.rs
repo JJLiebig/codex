@@ -3,11 +3,15 @@
 //! Caller credential storage remains intact; initialization receives the effective URL and residency.
 
 use crate::config_manager::ConfigManager;
+use codex_app_server_protocol::ConfigWarningNotification;
 use codex_core::config::Config;
 use codex_login::AuthManager;
 use std::io::Error as IoError;
 use std::io::Result as IoResult;
 use std::sync::Arc;
+
+#[path = "codex_plus_plus/startup_account.rs"]
+mod startup_account;
 
 /// Policy shared by transports created before and owned by the embedded app-server.
 #[derive(Clone, Default)]
@@ -102,7 +106,8 @@ pub(super) async fn configure(
     config_manager: &ConfigManager,
     config: &mut Arc<Config>,
     enable_codex_api_key_env: bool,
-) -> IoResult<Arc<AuthManager>> {
+    initial_account_id: Option<&str>,
+) -> IoResult<(Arc<AuthManager>, Option<ConfigWarningNotification>)> {
     let bootstrap_config = config_manager
         .load_startup_config(Some(config.cwd.to_path_buf()))
         .await?
@@ -126,6 +131,7 @@ pub(super) async fn configure(
     )
     .await
     .map_err(IoError::other)?;
+    startup_account::activate_initial_account(&bootstrap_auth_manager, initial_account_id).await;
     config_manager
         .update_managed_config_loader(bootstrap_auth_manager, &bootstrap_config)
         .await;
@@ -152,7 +158,11 @@ pub(super) async fn configure(
     )
     .await
     .map_err(IoError::other)?;
-    let auth_manager = if enable_codex_api_key_env {
+    let account_warning =
+        startup_account::activate_initial_account(&policy_auth_manager, initial_account_id).await;
+    let auth_manager = if enable_codex_api_key_env
+        && (initial_account_id.is_none() || account_warning.is_some())
+    {
         AuthManager::shared_from_auth_config(auth_config, /*enable_codex_api_key_env*/ true)
             .await
             .map_err(IoError::other)?
@@ -173,7 +183,7 @@ pub(super) async fn configure(
     codex_login::default_client::set_default_client_residency_requirement(
         config.enforce_residency.value(),
     );
-    Ok(auth_manager)
+    Ok((auth_manager, account_warning))
 }
 
 #[cfg(test)]

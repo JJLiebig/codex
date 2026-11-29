@@ -21,4 +21,6 @@ mod sandbox;
 #[cfg(target_os = "macos")]
 mod seatbelt;
 mod server_error_exit;
+#[path = "startup_accounts_tests.rs"]
+mod startup_accounts;
 mod worktree;

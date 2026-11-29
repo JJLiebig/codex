@@ -1,11 +1,12 @@
 //! Read-only imported-account usage reporting for the CLI.
 
 use super::AccountUsage;
-use super::fetch;
 use crate::legacy_core::config::Config;
 use anyhow::Context;
 use chrono::DateTime;
 use chrono::SecondsFormat;
+use codex_cloud_config::account_usage::fetch_read_only;
+use codex_cloud_config::account_usage::is_unauthorized;
 use codex_login::AccountStore;
 use futures::future::join_all;
 use serde::Serialize;
@@ -41,21 +42,20 @@ struct Window {
 pub async fn account_usage_report(config: &Config) -> anyhow::Result<AccountUsageReport> {
     let store = AccountStore::new(config.codex_home.to_path_buf());
     let accounts = store.list().context("failed to list accounts")?;
+    let auth_config = &config.auth_config();
     let accounts = join_all(accounts.iter().map(|account| async {
         let home = config.codex_home.join("accounts").join(account.id.as_str());
-        let result = fetch(home.to_path_buf(), config.clone()).await;
+        let result = fetch_read_only(home.to_path_buf(), auth_config).await;
         // Backend errors may contain response bodies or credentials; emit only safe categories.
         let (usage, error) = match result {
             Ok(usage) => (usage, None),
             Err(err) => (
                 AccountUsage::default(),
-                Some(
-                    if super::login_required(&err.error) || super::is_unauthorized(&err.error) {
-                        "authentication_failed"
-                    } else {
-                        "usage_unavailable"
-                    },
-                ),
+                Some(if super::login_required(&err) || is_unauthorized(&err) {
+                    "authentication_failed"
+                } else {
+                    "usage_unavailable"
+                }),
             ),
         };
         AccountReport {

@@ -2719,6 +2719,7 @@ dependencies = [
 name = "codex-cloud-config"
 version = "0.172.0"
 dependencies = [
+ "anyhow",
  "base64 0.22.1",
  "chrono",
  "codex-agent-identity",

@@ -557,37 +557,18 @@ async fn start_uninitialized(
     // Keep the caller's project context independent of any fallback policy config.
     let startup_cwd =
         (!args.config.config_layer_stack.is_projectless()).then(|| args.config.cwd.to_path_buf());
-    let auth_manager = bootstrap::configure(
+    let initial_account_id = match &initial_account {
+        InitialAccount::Automatic => None,
+        InitialAccount::Selected(account_id) => Some(account_id.as_str()),
+    };
+    let (auth_manager, account_warning) = bootstrap::configure(
         &config_manager,
         &mut args.config,
         args.enable_codex_api_key_env,
+        initial_account_id,
     )
     .await?;
-    if let InitialAccount::Selected(selected_account_id) = initial_account {
-        let activation_result = match auth_manager.account_candidates() {
-            Ok(candidates) => match candidates
-                .into_iter()
-                .find(|candidate| candidate.id.as_str() == selected_account_id)
-            {
-                Some(candidate) => auth_manager.activate_imported_account(&candidate.id).await,
-                None => Err(IoError::new(
-                    ErrorKind::NotFound,
-                    format!("selected account {selected_account_id} is unavailable"),
-                )),
-            },
-            Err(err) => Err(err),
-        };
-        if let Err(err) = activation_result {
-            warn!(account_id = %selected_account_id, error = %err, "failed to activate selected account");
-            args.config_warnings.push(ConfigWarningNotification {
-                summary: "Selected account is unavailable; using automatic account selection."
-                    .to_string(),
-                details: Some(err.to_string()),
-                path: None,
-                range: None,
-            });
-        }
-    }
+    args.config_warnings.extend(account_warning);
     let channel_capacity = args.channel_capacity.max(1);
     let installation_id = resolve_installation_id(&args.config.codex_home).await?;
     let (client_tx, mut client_rx) = mpsc::channel::<InProcessClientMessage>(channel_capacity);

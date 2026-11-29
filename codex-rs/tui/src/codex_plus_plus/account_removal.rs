@@ -10,7 +10,6 @@ use tokio_stream::Stream;
 use tokio_stream::StreamExt;
 
 use super::startup_accounts::account_picker_candidate;
-use super::startup_accounts::sort_candidates_alphabetically;
 use crate::TerminalRestoreGuard;
 use crate::account_picker;
 use crate::app_event::AppEvent;
@@ -25,6 +24,7 @@ use crate::render::renderable::Renderable;
 use crate::tui;
 use crate::tui::Tui;
 use crate::tui::TuiEvent;
+use codex_cloud_config::startup_accounts::sort_candidates_alphabetically;
 
 /// Pick any stored account and require explicit confirmation before returning it.
 pub async fn choose_account_to_remove(

@@ -12,6 +12,8 @@ mod event_processor_with_human_output;
 pub(crate) mod event_processor_with_jsonl_output;
 pub(crate) mod exec_events;
 mod remote;
+#[path = "codex_plus_plus/startup_accounts.rs"]
+mod startup_accounts;
 mod worktree;
 
 pub use cli::Cli;
@@ -22,7 +24,6 @@ use codex_app_server_client::AppServerEvent;
 use codex_app_server_client::DEFAULT_IN_PROCESS_CHANNEL_CAPACITY;
 use codex_app_server_client::EnvironmentManager;
 use codex_app_server_client::ExecServerRuntimeOptions;
-use codex_app_server_client::InProcessAppServerClient;
 use codex_app_server_client::InProcessClientStartArgs;
 use codex_app_server_client::TypedRequestError;
 use codex_app_server_protocol::ClientRequest;
@@ -230,6 +231,7 @@ impl RequestIdSequencer {
 
 struct ExecRunArgs {
     in_process_start_args: InProcessClientStartArgs,
+    initial_account_id: Option<codex_login::AccountId>,
     state_db: Option<StateDbHandle>,
     command: Option<ExecCommand>,
     config: Config,
@@ -667,23 +669,35 @@ pub async fn run_main(cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Result
         additional_writable_roots: add_dir,
     };
 
-    let build_config = |overrides| {
+    let build_config = |overrides, cloud_config_bundle| {
         ConfigBuilder::default()
             .codex_home(codex_home.to_path_buf())
             .cli_overrides(cli_kv_overrides.clone())
             .harness_overrides(overrides)
             .loader_overrides(loader_overrides.clone())
             .strict_config(strict_config)
-            .cloud_config_bundle(cloud_config_bundle.clone())
+            .cloud_config_bundle(cloud_config_bundle)
             .build()
     };
-    let mut config = build_exec_config(
+    let config = build_exec_config(
         overrides.clone(),
         dangerously_bypass_approvals_and_sandbox,
-        build_config,
+        |overrides| build_config(overrides, cloud_config_bundle.clone()),
     )
     .await?;
-    embedded_network_policy.activate(&mut config);
+    let (config, cloud_config_bundle, initial_account_id) = startup_accounts::prepare(
+        config,
+        cloud_config_bundle,
+        &embedded_network_policy,
+        |bundle| {
+            build_exec_config(
+                overrides.clone(),
+                dangerously_bypass_approvals_and_sandbox,
+                move |overrides| build_config(overrides, bundle.clone()),
+            )
+        },
+    )
+    .await?;
     #[allow(clippy::print_stderr)]
     if config
         .config_layer_stack
@@ -720,7 +734,10 @@ pub async fn run_main(cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Result
 
     set_default_client_residency_requirement(config.enforce_residency.value());
 
-    if !is_workload_identity_selected()
+    // A locally selected account is checked by AuthManager against the effective
+    // policy during activation. This preflight only checks persistent root auth.
+    if initial_account_id.is_none()
+        && !is_workload_identity_selected()
         && let Err(err) = enforce_login_restrictions(&config.auth_config()).await
     {
         eprintln!("{err}");
@@ -830,6 +847,7 @@ pub async fn run_main(cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Result
     };
     run_exec_session(ExecRunArgs {
         in_process_start_args,
+        initial_account_id,
         state_db,
         command,
         config,
@@ -933,6 +951,7 @@ async fn load_bootstrap_config_or_exit(
 async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<()> {
     let ExecRunArgs {
         in_process_start_args,
+        initial_account_id,
         state_db,
         command,
         config,
@@ -1110,7 +1129,7 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<()> {
 
     let mut request_ids = RequestIdSequencer::new();
     let client = AppServerClient::InProcess(
-        InProcessAppServerClient::start(in_process_start_args)
+        startup_accounts::start_client(in_process_start_args, initial_account_id)
             .await
             .map_err(|err| {
                 anyhow::anyhow!("failed to initialize in-process app-server client: {err}")

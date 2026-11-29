@@ -207,7 +207,7 @@ async fn scan(
         poll_notices(&notices, &store, &app_event_tx);
         return settings;
     }
-    let loaded = account_usage::load(&config, &accounts, &store).await;
+    let loaded = account_usage::load(&config.auth_config(), &accounts, &store).await;
     let mut statuses = HashMap::new();
     for (account_id, attempted_auth) in &loaded.login_required {
         record_status(
@@ -283,19 +283,22 @@ async fn scan(
         };
         let outcome =
             auto_redeem_resets::activate_weekly(&config, &store, &account_id, &reset_lease).await;
-        let (refreshed_usage, refreshed_remaining) = if outcome
-            == WeeklyWindowPingOutcome::Completed
-        {
-            let refreshed =
-                account_usage::load(&config, &[(account_id.clone(), account_home)], &store).await;
-            let refreshed_account_usage = refreshed.usage.get(&account_id);
-            (
-                weekly_usage(refreshed_account_usage),
-                refreshed_account_usage.and_then(|usage| usage.weekly_remaining_percent),
-            )
-        } else {
-            (WeeklyWindowUsage::Missing, remaining)
-        };
+        let (refreshed_usage, refreshed_remaining) =
+            if outcome == WeeklyWindowPingOutcome::Completed {
+                let refreshed = account_usage::load(
+                    &config.auth_config(),
+                    &[(account_id.clone(), account_home)],
+                    &store,
+                )
+                .await;
+                let refreshed_account_usage = refreshed.usage.get(&account_id);
+                (
+                    weekly_usage(refreshed_account_usage),
+                    refreshed_account_usage.and_then(|usage| usage.weekly_remaining_percent),
+                )
+            } else {
+                (WeeklyWindowUsage::Missing, remaining)
+            };
         let status = match outcome {
             WeeklyWindowPingOutcome::Completed => WeeklyWindowStatus::Started(refreshed_remaining),
             WeeklyWindowPingOutcome::LoginRequired
