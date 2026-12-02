@@ -593,9 +593,13 @@ pub(super) async fn submission_loop(
                 }
                 continue;
             }
-            sub = crate::unified_exec::codex_plus_plus::completion_wake::next_submission(&sess, &rx_sub) => match sub {
-                Some(sub) => sub,
-                None => break,
+            sub = rx_sub.recv() => match sub {
+                Ok(sub) => *sub,
+                Err(_) => break,
+            },
+            () = sess.services.unified_exec_manager.completion_wake.idle_notification() => {
+                sess.maybe_start_turn_for_pending_work().await;
+                continue;
             },
             _ = sess.input_queue.pending_work_wake.notified() => {
                 sess.maybe_start_turn_for_pending_work().await;
