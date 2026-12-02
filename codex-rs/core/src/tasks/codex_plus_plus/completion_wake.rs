@@ -6,6 +6,7 @@ use crate::session::SamplingInterrupt;
 use crate::session::TurnInput;
 use crate::session::session::Session;
 use crate::session::turn::TurnRunState;
+use crate::session::turn::TurnStop;
 use crate::session::turn::record_claimed_input;
 use crate::session::turn::run_turn;
 use crate::session::turn_context::TurnContext;
@@ -52,8 +53,19 @@ pub(crate) async fn run_turn_loop(
                 return Err(err);
             }
         };
-        if turn_state.stopped {
+        if let Some(stop) = turn_state.stopped.take() {
+            let can_resume_for_steer =
+                stop == TurnStop::SessionStart && turn_state.completion_claim.is_none();
             settle_stopped_turn(&sess, &ctx, &mut turn_state, &cancellation_token).await?;
+            if can_resume_for_steer
+                && !cancellation_token.is_cancelled()
+                && !sess.work_budget().is_exhausted()
+                && !SamplingInterrupt::is_requested_for(&sess, &ctx).await
+                && sess.input_queue.has_pending_input(&sess.active_turn).await
+            {
+                next_input = Vec::new();
+                continue;
+            }
             return Ok(Some(super::super::regular::RegularTaskOutput {
                 last_agent_message,
                 mcp_startup_requirements: std::mem::take(&mut turn_state.mcp_startup_requirements),

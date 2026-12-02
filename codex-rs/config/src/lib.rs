@@ -95,7 +95,7 @@ pub use cloud_config_layers::CloudConfigFragment;
 pub use cloud_config_layers::CloudConfigFragmentSource;
 pub use cloud_config_layers::CloudConfigLayerError;
 pub use cloud_config_layers::cloud_config_layers_from_fragments;
-pub use codex_execpolicy::RequirementsExecPolicy;
+pub use codex_execpolicy_rules::RequirementsExecPolicy;
 #[cfg(target_os = "macos")]
 pub use codex_home_symlink::allowed_symlinked_codex_home;
 pub use codex_plus_plus::AutoRedeemResets;
@@ -181,6 +181,7 @@ pub use diagnostics::io_error_from_config_error;
 pub use fingerprint::version_for_toml;
 pub use guardian::GuardianPolicyLoader;
 pub use hook_config::HookEventsToml;
+pub use hook_config::HookFailurePolicy;
 pub use hook_config::HookHandlerConfig;
 pub use hook_config::HookStateToml;
 pub use hook_config::HooksFile;

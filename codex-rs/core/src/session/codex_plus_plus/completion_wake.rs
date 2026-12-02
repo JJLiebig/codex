@@ -1,6 +1,12 @@
 use super::*;
 use crate::context::codex_plus_plus::BackgroundCompletion;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TurnStop {
+    SessionStart,
+    Turn,
+}
+
 #[derive(Default)]
 pub(crate) struct TurnRunState {
     pub(crate) mcp_startup_requirements: McpStartupRequirements,
@@ -8,7 +14,7 @@ pub(crate) struct TurnRunState {
     pub(crate) completion_claim: Option<u64>,
     pub(super) client_session: Option<ModelClientSession>,
     pub(super) stop_hook_active: bool,
-    pub(crate) stopped: bool,
+    pub(crate) stopped: Option<TurnStop>,
 }
 
 impl TurnRunState {
@@ -22,7 +28,7 @@ impl TurnRunState {
     }
 
     pub(super) fn stop(&mut self) {
-        self.stopped = true;
+        self.stopped = Some(TurnStop::Turn);
     }
 }
 
@@ -41,7 +47,7 @@ pub(super) async fn pending_input(
     sess: &Arc<Session>,
     turn_context: &Arc<TurnContext>,
     is_continuation: bool,
-) -> Vec<TurnInput> {
+) -> Vec<InputQueueEntry> {
     if !is_continuation {
         return Vec::new();
     }
@@ -61,21 +67,22 @@ pub(super) async fn record_cancelled_input(
     sess: &Arc<Session>,
     turn_context: &Arc<TurnContext>,
     input: &[TurnInput],
-    continuation_input: &[TurnInput],
+    continuation_input: &[InputQueueEntry],
     cancellation_token: &CancellationToken,
     completion_claim: &mut Option<u64>,
 ) {
-    let records_continuation = cancellation_token.is_cancelled() && !continuation_input.is_empty();
-    let input = if records_continuation {
-        continuation_input
-    } else {
-        input
-    };
+    let (initial_input, pending_input) =
+        if cancellation_token.is_cancelled() && !continuation_input.is_empty() {
+            (None, continuation_input)
+        } else {
+            (Some(input), &[][..])
+        };
     let _ = run_hooks_and_collect_inputs(
         sess,
         turn_context,
         &turn_context.capture_current_model_info(),
-        input,
+        initial_input,
+        pending_input,
         PersistContext::Standard,
         completion_claim,
     )
@@ -172,7 +179,7 @@ pub(super) async fn record_pending_injections(
     sess: &Arc<Session>,
     turn_context: &Arc<TurnContext>,
     model_info: &ModelInfo,
-    pending_input: &[TurnInput],
+    pending_input: &[InputQueueEntry],
     injection_items: &mut Vec<ResponseItem>,
     explicitly_enabled_connectors: &mut HashSet<String>,
 ) {
@@ -232,13 +239,14 @@ fn is_background_completion(input: &TurnInput) -> bool {
 pub(crate) async fn record_claimed_input(
     sess: &Arc<Session>,
     turn_context: &Arc<TurnContext>,
-    input: &[TurnInput],
+    input: &[InputQueueEntry],
     completion_claim: &mut Option<u64>,
 ) -> codex_protocol::error::Result<()> {
     run_hooks_and_collect_inputs(
         sess,
         turn_context,
         &turn_context.capture_current_model_info(),
+        /*initial_input*/ None,
         input,
         PersistContext::Standard,
         completion_claim,

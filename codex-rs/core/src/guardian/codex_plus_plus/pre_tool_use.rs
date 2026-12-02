@@ -27,6 +27,8 @@ pub(crate) fn review(
         let request = ReviewAction::from(request);
         let turn = context.turn();
         let decision = codex_guardian_reviewer::ReviewRequest {
+            sampling_model: &context.model_info.slug,
+            turn_id: &turn.sub_id,
             host: ReviewRuntime {
                 attached_reviewer: None,
                 session: Arc::clone(&session),

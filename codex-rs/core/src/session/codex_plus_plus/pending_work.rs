@@ -1,18 +1,20 @@
 //! Reserve mailbox and completion-triggered turns under the same admission lock.
 use super::*;
 
+/// Retains the admission token until task registration.
+pub(crate) struct PendingWorkTurnReservation {
+    pub(crate) turn_state: Arc<tokio::sync::Mutex<TurnState>>,
+    pub(crate) previous_options: TurnStartOptions,
+    pub(crate) admission: Option<Box<dyn Send>>,
+    pub(crate) completion_claim: Option<u64>,
+    pub(crate) completions: Vec<TurnInput>,
+}
+
 #[expect(
     clippy::await_holding_invalid_type,
     reason = "capture pending-work attribution atomically with its active reservation"
 )]
-pub(super) async fn reserve(
-    session: &Session,
-) -> Option<(
-    Arc<tokio::sync::Mutex<TurnState>>,
-    TurnStartOptions,
-    Option<u64>,
-    Vec<TurnInput>,
-)> {
+pub(super) async fn reserve(session: &Session) -> Option<PendingWorkTurnReservation> {
     let mut active_turn = session.active_turn.lock().await;
     if active_turn.is_some() || session.turn_starts_closed() {
         return None;
@@ -34,6 +36,19 @@ pub(super) async fn reserve(
     if claimed_completion.is_none() && !mailbox_ready {
         return None;
     }
+    // Explicit follow-ups, native child results, and process completions finish
+    // already-admitted work. Ordinary mailbox wakes still respect drain.
+    let admission = if claimed_completion.is_none()
+        && !needs_new_turn
+        && !session
+            .input_queue
+            .has_mailbox_items_matching(crate::PendingAgentMessage::is_terminal_result)
+            .await
+    {
+        Some(session.services.extensions.admit_turn_start()?)
+    } else {
+        None
+    };
     let (completion_claim, completions) = claimed_completion
         .map(|(claim, input)| (Some(claim), input))
         .unwrap_or_default();
@@ -43,10 +58,11 @@ pub(super) async fn reserve(
         session.agent_message_wake_options().await
     };
     let active_turn = active_turn.get_or_insert_with(ActiveTurn::default);
-    Some((
-        Arc::clone(&active_turn.turn_state),
+    Some(PendingWorkTurnReservation {
+        turn_state: Arc::clone(&active_turn.turn_state),
         previous_options,
+        admission,
         completion_claim,
         completions,
-    ))
+    })
 }

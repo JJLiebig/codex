@@ -38,7 +38,11 @@ fn batches_preserve_overflow_and_replaced_claims() {
         8
     );
     assert!(wake.has_ready());
-    wake.commit_claim(first);
+    wake.release_claim(first);
+    let (retried, _) = wake.claim_input(/*interrupted*/ false).unwrap();
+    assert_ne!(first, retried);
+    wake.release_claim(first);
+    wake.commit_claim(retried);
     current_claim = None;
     assert!(
         !wake

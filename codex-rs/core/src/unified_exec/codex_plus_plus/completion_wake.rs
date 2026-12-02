@@ -43,6 +43,11 @@ struct CompletionEntry {
 }
 
 impl CompletionWake {
+    /// Signals that a finished process may need to start a turn on an idle thread.
+    pub(crate) async fn idle_notification(&self) {
+        self.idle_notify.notified().await;
+    }
+
     pub(crate) fn cancel_for_abort(&self, reason: &codex_protocol::protocol::TurnAbortReason) {
         if *reason == codex_protocol::protocol::TurnAbortReason::Replaced {
             for entry in self
@@ -145,6 +150,20 @@ impl CompletionWake {
         };
         *claim = Some(new_claim);
         input
+    }
+
+    pub(crate) fn release_claim(&self, claim: u64) {
+        for entry in self
+            .processes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values_mut()
+        {
+            if entry.claim == Some(claim) {
+                entry.claim = None;
+            }
+        }
+        self.notify.notify_one();
     }
 
     pub(crate) fn commit_claim(&self, claim: u64) {
@@ -366,22 +385,6 @@ pub(crate) fn add_wake_option(mut spec: ToolSpec, enabled: bool) -> ToolSpec {
             JsonSchema::string_enum(vec![serde_json::json!("wake")], Some("Set to 'wake' for a finite background command. If it outlives this call, completion resumes the thread automatically, with a reminder after each 55 minutes of background waiting while the process keeps running. Do independent work or end this turn. Do not sleep, wait, or poll for this session. Omit for servers and interactive commands.".into())));
     }
     spec
-}
-
-/// Preserve completion delivery when another task temporarily replaces the owning turn.
-pub(crate) async fn next_submission(
-    session: &Arc<Session>,
-    submissions: &async_channel::Receiver<Box<crate::session::Submission>>,
-) -> Option<crate::session::Submission> {
-    loop {
-        tokio::select! {
-            biased;
-            sub = submissions.recv() => return sub.ok().map(|sub| *sub),
-            _ = session.services.unified_exec_manager.completion_wake.idle_notify.notified() => {
-                session.maybe_start_turn_for_pending_work().await;
-            }
-        }
-    }
 }
 
 #[cfg(test)]
