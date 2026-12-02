@@ -1504,7 +1504,7 @@ async fn responses_websocket_enabled_ignores_inactive_imported_accounts() -> any
         create_model_provider(provider, Some(auth_manager)),
         AgentIdentityAuthPolicy::JwtOnly,
         ThreadId::new(),
-        uuid_v7_item_id_generator_for_test(),
+        thread_context_ids(),
         SessionSource::Cli,
         "test_originator".to_string(),
         /*model_verbosity*/ None,
