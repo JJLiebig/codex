@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
@@ -14,6 +15,8 @@ use codex_extension_api::ExtensionRegistryBuilder;
 use codex_extension_api::TurnInputContext;
 use codex_extension_api::TurnInputContributor;
 use codex_protocol::AgentPath;
+use codex_protocol::protocol::AdditionalContextEntry;
+use codex_protocol::protocol::AdditionalContextKind;
 use codex_protocol::protocol::AgentStatus;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::InterAgentCommunication;
@@ -383,17 +386,26 @@ print(json.dumps({"continue": False, "stopReason": "stop completion continuation
         harness
             .test()
             .codex
-            .start_or_steer_turn(TurnInputRequest::user_input(vec![
-                UserInput::Text {
-                    text: "Preserve queued completion text.".into(),
-                    text_elements: Vec::new(),
-                },
-                UserInput::Audio {
-                    audio: codex_protocol::models::AudioReference::File {
-                        file_id: "file_completion_audio".into(),
+            .start_or_steer_turn(
+                TurnInputRequest::user_input(vec![
+                    UserInput::Text {
+                        text: "Preserve queued completion text.".into(),
+                        text_elements: Vec::new(),
                     },
-                },
-            ]))
+                    UserInput::Audio {
+                        audio: codex_protocol::models::AudioReference::File {
+                            file_id: "file_completion_audio".into(),
+                        },
+                    },
+                ])
+                .with_additional_context(BTreeMap::from([(
+                    "completion_context".into(),
+                    AdditionalContextEntry::new(
+                        "Context attached to the queued completion steer.".into(),
+                        AdditionalContextKind::Application,
+                    ),
+                )])),
+            )
             .await?;
         std::fs::write(home.join("hook_release"), "go")?;
         let EventMsg::TurnComplete(completed) = wait_for_event(&harness.test().codex, |event| {
@@ -421,6 +433,12 @@ print(json.dumps({"continue": False, "stopReason": "stop completion continuation
         let input = requests.last().unwrap().body_json()["input"].to_string();
         assert_eq!(input.matches("<background_completion>").count(), 1);
         assert_eq!(input.matches("Preserve queued completion text.").count(), 1);
+        assert_eq!(
+            input
+                .matches("Context attached to the queued completion steer.")
+                .count(),
+            1
+        );
         assert!(!input.contains("input_audio"));
         return Ok(());
     }

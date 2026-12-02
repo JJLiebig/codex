@@ -18,6 +18,7 @@ members = [
     "app-server-transport",
     "app-server-daemon",
     "app-server-client",
+    "app-server-remote-client",
     "app-server-protocol",
     "app-server-protocol-noop-macros",
     "app-server-test-client",
@@ -64,6 +65,7 @@ members = [
     "exec-server-cli",
     "exec-server/tests/support",
     "execpolicy",
+    "execpolicy-rules",
     "ext/agent",
     "ext/agent-message-board",
     "ext/connectors",
@@ -164,6 +166,8 @@ members = [
     "terminal-detection",
     "test-binary-support",
     "thread-manager-sample",
+    "thread-context-ids",
+    "thread-context-ids/tests/support",
     "thread-store",
     "uds",
     "codex-experimental-api-macros",
@@ -173,7 +177,7 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.172.0"
+version = "0.173.0"
 # Track the edition for all workspace crates in one place. Individual
 # crates can still override this value, but keeping it here means new
 # crates created with `cargo new -w ...` automatically inherit the 2024
@@ -197,6 +201,7 @@ codex-app-server = { path = "app-server" }
 codex-app-server-transport = { path = "app-server-transport" }
 codex-app-server-daemon = { path = "app-server-daemon" }
 codex-app-server-client = { path = "app-server-client" }
+codex-app-server-remote-client = { path = "app-server-remote-client" }
 codex-app-server-protocol = { path = "app-server-protocol" }
 codex-app-server-protocol-noop-macros = { path = "app-server-protocol-noop-macros" }
 codex-app-server-test-client = { path = "app-server-test-client" }
@@ -242,6 +247,7 @@ codex-exec-server = { path = "exec-server" }
 codex-exec-server-cli = { path = "exec-server-cli" }
 codex-exec-server-test-support = { path = "exec-server/tests/support" }
 codex-execpolicy = { path = "execpolicy" }
+codex-execpolicy-rules = { path = "execpolicy-rules" }
 codex-extension-api = { path = "ext/extension-api" }
 codex-extension-items = { path = "ext/items" }
 codex-multi-env-copy-file = { path = "ext/multi-env-copy-file" }
@@ -303,6 +309,8 @@ codex-skills = { path = "skills" }
 codex-state = { path = "state" }
 codex-terminal-detection = { path = "terminal-detection" }
 codex-test-binary-support = { path = "test-binary-support" }
+codex-thread-context-ids = { path = "thread-context-ids" }
+codex-thread-context-ids-test-support = { path = "thread-context-ids/tests/support" }
 codex-thread-store = { path = "thread-store" }
 codex-tools = { path = "tools" }
 codex-tcp-tunnel = { path = "tcp-tunnel" }

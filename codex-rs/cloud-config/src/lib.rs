@@ -30,6 +30,6 @@ pub use codex_plus_plus::account_usage;
 pub use codex_plus_plus::cloud_config_bundle_loader_for_selected_account;
 pub use codex_plus_plus::startup_accounts;
 pub use codex_plus_plus::stop_cloud_config_refresh_before_account_picker;
+pub use config_server::anonymous_config_server_bundle_loader;
 pub use config_server::config_server_auth_manager;
 pub use config_server::config_server_bundle_loader;
-pub use discovery::ConfigServerDiscovery;

@@ -252,6 +252,8 @@ pub(crate) async fn run_pre_tool_use_hooks(
         };
     };
 
+    let reason = reason.trim_end_matches('.');
+
     if (matches!(
         tool_name.name(),
         "Bash" | "PowerShell" | "cmd.exe" | "apply_patch"

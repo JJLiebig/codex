@@ -229,6 +229,10 @@ impl App {
         self.begin_reconnect_inner(/*preserve_startup_input*/ true)
     }
 
+    pub(super) fn reconnect_thread_id(&self) -> Option<ThreadId> {
+        self.current_displayed_thread_id()
+    }
+
     fn begin_reconnect_inner(&mut self, preserve_startup_input: bool) -> bool {
         if matches!(self.app_server_target, AppServerTarget::Embedded) {
             return false;
@@ -294,6 +298,7 @@ impl App {
                 }
                 self.agents_overview.active_refresh = None;
                 self.agents_overview.refresh_show_more = false;
+                self.agents_overview.active_refresh_recent = false;
                 self.agents_overview.active_refresh_thread_ids.clear();
                 self.agents_overview.pending_refresh_backends.clear();
                 self.agents_overview.refresh_notifications.clear();
@@ -406,7 +411,7 @@ impl App {
             .chat_widget
             .selected_index_for_present_view(agents_overview::AGENTS_OVERVIEW_VIEW_ID)
             .and_then(|index| self.agents_overview.visible_thread_ids.get(index).copied());
-        let displayed = self.current_displayed_thread_id();
+        let displayed = self.reconnect_thread_id();
         let mut input = self.chat_widget.capture_thread_input_state();
         if let Some(input) = input.as_mut() {
             input.reconnect_pending = true;
@@ -418,11 +423,18 @@ impl App {
         self.app_event_tx = AppEventSender::new(tx);
         self.app_server_backend_id = Some(session.backend_id());
         *app_event_rx = rx;
-        for pane in self.sidebars.values_mut() {
+        self.pending_thread_switch_resets = 0;
+        for (parent, pane) in &mut self.sidebars {
             pane.focus_document_request = None;
             pane.agents.pending_link = None;
-            for doc in pane.documents.values_mut() {
-                doc.connection_replaced();
+            for (tab, doc) in &mut pane.documents {
+                if let Some(parent) = parent
+                    && doc.backend == session.backend_id()
+                {
+                    doc.subscribe(*tab, *parent, &session, self.app_event_tx.clone());
+                } else {
+                    doc.connection_replaced();
+                }
             }
             if let Some(files) = &mut pane.files {
                 files.connection_replaced();
@@ -704,6 +716,7 @@ impl App {
         if let Some((notice, key)) = crate::status::remote_connection::pending_server_version_notice(
             &self.local_settings.tui,
             &self.app_server_target,
+            self.config.features.enabled(Feature::DaemonUpdates),
             app_server.server_codex_home(),
             client_version,
             app_server.server_version(),

@@ -41,7 +41,7 @@ pub(super) async fn pending_input(
     sess: &Arc<Session>,
     turn_context: &Arc<TurnContext>,
     is_continuation: bool,
-) -> Vec<TurnInput> {
+) -> Vec<InputQueueEntry> {
     if !is_continuation {
         return Vec::new();
     }
@@ -61,21 +61,22 @@ pub(super) async fn record_cancelled_input(
     sess: &Arc<Session>,
     turn_context: &Arc<TurnContext>,
     input: &[TurnInput],
-    continuation_input: &[TurnInput],
+    continuation_input: &[InputQueueEntry],
     cancellation_token: &CancellationToken,
     completion_claim: &mut Option<u64>,
 ) {
-    let records_continuation = cancellation_token.is_cancelled() && !continuation_input.is_empty();
-    let input = if records_continuation {
-        continuation_input
-    } else {
-        input
-    };
+    let (initial_input, pending_input) =
+        if cancellation_token.is_cancelled() && !continuation_input.is_empty() {
+            (None, continuation_input)
+        } else {
+            (Some(input), &[][..])
+        };
     let _ = run_hooks_and_collect_inputs(
         sess,
         turn_context,
         &turn_context.capture_current_model_info(),
-        input,
+        initial_input,
+        pending_input,
         PersistContext::Standard,
         completion_claim,
     )
@@ -232,13 +233,14 @@ fn is_background_completion(input: &TurnInput) -> bool {
 pub(crate) async fn record_claimed_input(
     sess: &Arc<Session>,
     turn_context: &Arc<TurnContext>,
-    input: &[TurnInput],
+    input: &[InputQueueEntry],
     completion_claim: &mut Option<u64>,
 ) -> codex_protocol::error::Result<()> {
     run_hooks_and_collect_inputs(
         sess,
         turn_context,
         &turn_context.capture_current_model_info(),
+        /*initial_input*/ None,
         input,
         PersistContext::Standard,
         completion_claim,
