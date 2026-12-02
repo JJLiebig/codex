@@ -12,8 +12,7 @@ async fn completion_does_not_wait_for_descendant_output_streams() {
     )
     .await;
     assert_eq!(process.completion(), None);
-    let state = process.state_rx.borrow().clone();
-    process.state_tx.send_replace(state.exited(Some(7)));
+    process.state_tx.send_modify(|state| state.exited(Some(7)));
     tokio::time::timeout(
         std::time::Duration::from_secs(1),
         process.wait_for_completion(),
