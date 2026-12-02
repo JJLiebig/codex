@@ -173,7 +173,7 @@ pub(super) async fn record_pending_injections(
     sess: &Arc<Session>,
     turn_context: &Arc<TurnContext>,
     model_info: &ModelInfo,
-    pending_input: &[TurnInput],
+    pending_input: &[InputQueueEntry],
     injection_items: &mut Vec<ResponseItem>,
     explicitly_enabled_connectors: &mut HashSet<String>,
 ) {

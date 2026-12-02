@@ -28,9 +28,17 @@ pub(super) async fn reserve(session: &Session) -> Option<PendingWorkTurnReservat
         tracing::debug!(%error, "rollout budget stopped a pending-work wake");
         return None;
     }
-    // Explicit follow-ups, native child results, and completion-only wakes finish
+    let claimed_completion = session
+        .services
+        .unified_exec_manager
+        .completion_wake
+        .claim_input(session.is_interrupted());
+    if claimed_completion.is_none() && !mailbox_ready {
+        return None;
+    }
+    // Explicit follow-ups, native child results, and process completions finish
     // already-admitted work. Ordinary mailbox wakes still respect drain.
-    let admission = if mailbox_ready
+    let admission = if claimed_completion.is_none()
         && !needs_new_turn
         && !session
             .input_queue
@@ -41,14 +49,6 @@ pub(super) async fn reserve(session: &Session) -> Option<PendingWorkTurnReservat
     } else {
         None
     };
-    let claimed_completion = session
-        .services
-        .unified_exec_manager
-        .completion_wake
-        .claim_input(session.is_interrupted());
-    if claimed_completion.is_none() && !mailbox_ready {
-        return None;
-    }
     let (completion_claim, completions) = claimed_completion
         .map(|(claim, input)| (Some(claim), input))
         .unwrap_or_default();

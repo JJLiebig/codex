@@ -951,6 +951,12 @@ impl Session {
                 .validate(&configuration.step_settings_constraints(&configuration.environments))
                 .is_err()
         {
+            if let Some(claim) = completion_claim {
+                self.services
+                    .unified_exec_manager
+                    .completion_wake
+                    .release_claim(claim);
+            }
             *active = None;
             return None;
         }

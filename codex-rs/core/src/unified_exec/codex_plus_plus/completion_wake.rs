@@ -147,6 +147,20 @@ impl CompletionWake {
         input
     }
 
+    pub(crate) fn release_claim(&self, claim: u64) {
+        for entry in self
+            .processes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values_mut()
+        {
+            if entry.claim == Some(claim) {
+                entry.claim = None;
+            }
+        }
+        self.notify.notify_one();
+    }
+
     pub(crate) fn commit_claim(&self, claim: u64) {
         self.processes
             .lock()
