@@ -161,6 +161,7 @@ use uuid::Uuid;
 #[path = "codex_plus_plus/completion_wake.rs"]
 mod completion_wake;
 pub(crate) use completion_wake::TurnRunState;
+pub(crate) use completion_wake::TurnStop;
 pub(crate) use completion_wake::record_claimed_input;
 
 const POST_SAMPLING_TOKEN_ESTIMATE_TARGET: &str = "codex_core::post_sampling_token_estimate";
@@ -452,7 +453,7 @@ pub(crate) async fn run_turn(
     };
 
     if run_pending_session_start_hooks(&sess, &turn_context).await {
-        turn_state.stop();
+        turn_state.stopped = Some(TurnStop::SessionStart);
         // A queued steer can reuse this turn context after the initial input is discarded.
         turn_context
             .extension_data

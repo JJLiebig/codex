@@ -1,6 +1,12 @@
 use super::*;
 use crate::context::codex_plus_plus::BackgroundCompletion;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TurnStop {
+    SessionStart,
+    Turn,
+}
+
 #[derive(Default)]
 pub(crate) struct TurnRunState {
     pub(crate) mcp_startup_requirements: McpStartupRequirements,
@@ -8,7 +14,7 @@ pub(crate) struct TurnRunState {
     pub(crate) completion_claim: Option<u64>,
     pub(super) client_session: Option<ModelClientSession>,
     pub(super) stop_hook_active: bool,
-    pub(crate) stopped: bool,
+    pub(crate) stopped: Option<TurnStop>,
 }
 
 impl TurnRunState {
@@ -22,7 +28,7 @@ impl TurnRunState {
     }
 
     pub(super) fn stop(&mut self) {
-        self.stopped = true;
+        self.stopped = Some(TurnStop::Turn);
     }
 }
 
