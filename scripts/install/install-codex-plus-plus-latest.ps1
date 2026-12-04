@@ -5,6 +5,8 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
+# Windows PowerShell redraws download progress so often that it slows downloads.
+$ProgressPreference = "SilentlyContinue"
 
 $architecture = if ([string]::IsNullOrWhiteSpace($env:PROCESSOR_ARCHITEW6432)) {
     $env:PROCESSOR_ARCHITECTURE
@@ -73,6 +75,24 @@ function Confirm-AssetHash {
     }
 }
 
+# Codex update sets this to receive @codex-update step lines on stdout.
+$updateDir = $env:CODEX_PLUS_PLUS_UPDATE_DIR
+
+function Send-UpdateEvent([string]$Text) {
+    if ($updateDir) { [Console]::Out.WriteLine("@codex-update $Text") }
+}
+
+function Send-DownloadEvent([string]$Uri, [string]$Name) {
+    if (-not $updateDir) { return }
+    $total = '-'
+    try {
+        $head = Invoke-WebRequest -UseBasicParsing -Method Head -Uri $Uri -TimeoutSec 5
+        $length = [string]@($head.Headers['Content-Length'])[0]
+        if ($length -match '^\d+$') { $total = $length }
+    } catch { }
+    Send-UpdateEvent "download $total $Name"
+}
+
 $releaseBase = if ([string]::IsNullOrWhiteSpace($env:CODEX_PLUS_PLUS_RELEASE_BASE_URL)) {
     "https://github.com/JJLiebig/codex"
 } else {
@@ -112,8 +132,18 @@ if ($current) {
     if ($githubVersion -and (Get-VersionKey $githubVersion) -lt $current) { $githubVersion = $null }
 }
 
+$newer = @($npmVersion, $githubVersion) | Where-Object { $_ -and (Get-VersionKey $_) -gt $current }
+if ($updateDir -and $current -and ($npmVersion -or $githubVersion) -and -not $newer) {
+    Send-UpdateEvent 'current'
+    exit 0
+}
+
 $installerName = 'install-codex-plus-plus.ps1'
-$tempDir = Join-Path ([System.IO.Path]::GetTempPath()) "codex-plus-plus.$PID.$([Guid]::NewGuid())"
+$tempDir = if ($updateDir) {
+    Join-Path $updateDir 'work'
+} else {
+    Join-Path ([System.IO.Path]::GetTempPath()) "codex-plus-plus.$PID.$([Guid]::NewGuid())"
+}
 New-Item -ItemType Directory -Path $tempDir | Out-Null
 
 function Get-GithubPackage {
@@ -121,11 +151,17 @@ function Get-GithubPackage {
     $archiveName = "codex-plus-plus-$githubVersion-x86_64-pc-windows-msvc.zip"
     $downloadBase = "$releaseBase/releases/download/codex-plus-plus-v$githubVersion"
     $archivePath = Join-Path $tempDir $archiveName
+    Send-UpdateEvent "version $githubVersion"
+    Send-DownloadEvent "$downloadBase/$archiveName" $archiveName
     if (-not (Save-Asset $archiveName $archivePath) -or
         -not (Save-Asset "$archiveName.sha256" "$archivePath.sha256")) { return $false }
+    Send-UpdateEvent 'verify'
     Confirm-AssetHash $archiveName $archivePath
+    Send-UpdateEvent 'install'
     $script:packageDir = Join-Path $tempDir 'github'
-    Expand-Archive -LiteralPath $archivePath -DestinationPath $packageDir
+    # Expand-Archive breaks when PowerShell 7 module paths leak into Windows PowerShell.
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [System.IO.Compression.ZipFile]::ExtractToDirectory($archivePath, $packageDir)
     $script:installerPath = Join-Path $packageDir "codex-resources/install/$installerName"
     if (-not (Test-Path -LiteralPath $installerPath)) {
         $script:installerPath = Join-Path $tempDir $installerName
@@ -144,13 +180,17 @@ function Get-NpmPackage {
         throw 'Invalid npm SHA-512 integrity.'
     }
     $archivePath = Join-Path $tempDir 'npm.tgz'
+    Send-UpdateEvent "version $npmVersion"
+    Send-DownloadEvent $npm.dist.tarball 'npm.tgz'
     try { Invoke-WebRequest -UseBasicParsing -Uri $npm.dist.tarball -OutFile $archivePath -TimeoutSec 1800 }
     catch { return $false }
+    Send-UpdateEvent 'verify'
     $stream = [IO.File]::OpenRead($archivePath)
     $sha512 = [Security.Cryptography.SHA512]::Create()
     try { $actual = 'sha512-' + [Convert]::ToBase64String($sha512.ComputeHash($stream)) }
     finally { $sha512.Dispose(); $stream.Dispose() }
     if ($actual -cne $npm.dist.integrity) { throw 'npm SHA-512 mismatch.' }
+    Send-UpdateEvent 'install'
     $extractDir = Join-Path $tempDir 'npm'
     New-Item -ItemType Directory $extractDir | Out-Null
     & tar.exe -xzf $archivePath -C $extractDir
@@ -174,6 +214,9 @@ try {
     $global:LASTEXITCODE = 0
     & $installerPath @installerArgs
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+} catch {
+    Send-UpdateEvent "error $($_.Exception.Message)"
+    throw
 } finally {
     Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction SilentlyContinue
 }

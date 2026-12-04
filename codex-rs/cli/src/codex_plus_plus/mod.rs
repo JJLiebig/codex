@@ -3,6 +3,7 @@
 pub(crate) mod history_upgrade;
 pub(crate) mod published_update;
 mod standalone_switch;
+mod update_view;
 mod upstream_switch;
 
 #[cfg(not(debug_assertions))]
