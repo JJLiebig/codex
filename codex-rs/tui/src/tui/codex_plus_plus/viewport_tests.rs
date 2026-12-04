@@ -47,7 +47,7 @@ fn popup_cycles_restore_visible_history_without_accumulating_blank_rows() {
     let mut first_closed = None;
     for strategy in [
         ScrollbackStrategy::Standard,
-        ScrollbackStrategy::Zellij,
+        ScrollbackStrategy::ScrollRegionUp,
         ScrollbackStrategy::FullScreen,
     ] {
         let backend = VT100Backend::new(size.width, size.height);
