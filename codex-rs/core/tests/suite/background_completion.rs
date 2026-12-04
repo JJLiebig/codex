@@ -69,12 +69,11 @@ impl TurnInputContributor for CountingTurnInputContributor {
     ) -> ExtensionFuture<'a, Vec<Box<dyn ContextualUserFragment + Send>>> {
         let contribution = self.0.fetch_add(1, Ordering::Relaxed) + 1;
         Box::pin(async move {
-            let fragment: Box<dyn ContextualUserFragment + Send> =
-                Box::new(AnsweredQuestion::new(
-                    "wake_contributor",
-                    &format!("contribution-{contribution}"),
-                    "fixture",
-                ));
+            let fragment: Box<dyn ContextualUserFragment + Send> = Box::new(AnsweredQuestion::new(
+                "wake_contributor",
+                &format!("contribution-{contribution}"),
+                "fixture",
+            ));
             vec![fragment]
         })
     }
