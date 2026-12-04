@@ -112,6 +112,7 @@ pub(crate) async fn run_codex_thread_interactive(
         thread_extension_init.insert((*context).clone());
     }
     let spawn_result = Session::spawn(SessionSpawnArgs {
+        child_service_tier: None,
         attached_thread: false,
         startup: Some(Arc::clone(&startup)),
         config,
@@ -137,6 +138,7 @@ pub(crate) async fn run_codex_thread_interactive(
         code_mode_session_provider: parent_session.services.code_mode_service.session_provider(),
         extensions,
         conversation_history,
+        create_preparation: None,
         resume_preparation: None,
         history_initialization,
         disabled_plugin_ids: (isolation == codex_extension_api::SessionIsolation::Inherit)

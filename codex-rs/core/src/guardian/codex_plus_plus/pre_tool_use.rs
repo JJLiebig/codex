@@ -24,7 +24,7 @@ pub(crate) fn review(
         let (_, history_reset) = session.history_reset().await;
         let cancellation = history_reset.child_token();
         let _cancel_on_drop = cancellation.clone().drop_guard();
-        let request = ReviewAction::from(request);
+        let request = Arc::new(ReviewAction::from(request));
         let turn = context.turn();
         let decision = codex_guardian_reviewer::ReviewRequest {
             sampling_model: &context.model_info.slug,
@@ -45,11 +45,7 @@ pub(crate) fn review(
                 },
             },
             approval_id: &review_id,
-            tool_call_id: request
-                .request
-                .as_ref()
-                .ok()
-                .and_then(super::approval_request::guardian_request_target_item_id),
+            tool_call_id: request.tool_call_id.as_deref(),
             action: request.action.as_ref().ok(),
             thread_id: session.thread_id,
             thread_store: &session.services.thread_extension_data,
@@ -67,6 +63,11 @@ pub(crate) fn review(
             full_access: false,
             cancellation: cancellation.clone(),
             timeout: turn.config.guardian_review_timeout,
+            host_deadline: session.host_guardian_context().map(|_| {
+                codex_guardian_reviewer::ReviewDeadline::from_timeout(
+                    turn.config.guardian_review_timeout,
+                )
+            }),
             model: turn.model_info(),
             telemetry: &session.services.session_telemetry,
             log_assessments: turn.config.otel.guardian_assessment_logging_enabled(),

@@ -1,4 +1,5 @@
 use crate::tools::context::ExecCommandToolOutput;
+use codex_code_mode::CodeModeToolResult;
 use codex_protocol::models::FunctionCallOutputBody;
 use codex_protocol::models::ResponseInputItem;
 use codex_tools::ToolOutput;
@@ -39,10 +40,12 @@ impl ToolOutput for WakeOutput {
         }
         item
     }
-    fn code_mode_result(&self, payload: &ToolPayload) -> Value {
-        let mut result = self.0.code_mode_result(payload);
-        result["completion_notice"] = Value::String(NOTICE.into());
-        result
+    fn code_mode_result(&self, payload: &ToolPayload) -> CodeModeToolResult {
+        let mut result = self.0.code_mode_result(payload).into_json();
+        if let Value::Object(fields) = &mut result {
+            fields.insert("completion_notice".into(), Value::String(NOTICE.into()));
+        }
+        result.into()
     }
     fn post_tool_use_id(&self, call_id: &str) -> String {
         self.0.post_tool_use_id(call_id)

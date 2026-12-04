@@ -20,7 +20,19 @@ pub(super) async fn reserve(session: &Session) -> Option<PendingWorkTurnReservat
         return None;
     }
     let needs_new_turn = session.input_queue.has_trigger_turn_mailbox_items().await;
-    let mailbox_ready = session.input_queue.has_pending_mailbox_items().await
+    let has_pending_mail = if session.input_queue.has_pending_mailbox_items().await {
+        true
+    } else {
+        let mut state = session.state.lock().await;
+        // An intervening turn may already have sampled the durable injection.
+        if state.pending_recorded_mail_sequence
+            <= crate::context_manager::sampled_through(state.history.annotated_items())
+        {
+            state.pending_recorded_mail_sequence = 0;
+        }
+        state.pending_recorded_mail_sequence != 0
+    };
+    let mailbox_ready = has_pending_mail
         && (needs_new_turn
             || session.has_outstanding_durable_sleep()
             || session.should_wake_on_agent_messages().await);

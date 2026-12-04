@@ -63,7 +63,7 @@ async fn session_status_follows_existing_lifecycle_state() {
 async fn session_status_detail_uses_only_foreground_activity() {
     let (mut chat, _rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
     let detail =
-        |chat: &ChatWidget, status| chat.iterm_session_detail(status).map(ToString::to_string);
+        |chat: &ChatWidget, status| chat.session_status_detail(status).map(ToString::to_string);
 
     chat.bottom_pane.set_task_running(/*running*/ true);
     let generic = detail(&chat, Working);
@@ -105,6 +105,7 @@ async fn mcp_startup_preserves_program_status_outside_a_turn() {
                 name: "background".to_string(),
                 environment_id: None,
                 status,
+                duration_ms: None,
                 error: None,
                 failure_reason: None,
             });
@@ -123,6 +124,7 @@ async fn mcp_startup_does_not_hide_foreground_work() {
         name: "background".to_string(),
         environment_id: None,
         status: McpServerStartupState::Starting,
+        duration_ms: None,
         error: None,
         failure_reason: None,
     });

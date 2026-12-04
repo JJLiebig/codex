@@ -1,5 +1,7 @@
 #![recursion_limit = "256"]
 
+pub use auth::McpRequestAuth;
+pub use auth::McpRequestAuthProvider;
 pub use binding::McpBinding;
 pub use binding::McpPermissionSource;
 pub use binding::PreparedMcpCall;
@@ -18,6 +20,7 @@ pub use elicitation::ElicitationReviewer;
 pub use elicitation::ElicitationReviewerHandle;
 pub use ema_auth::ema_auth_scope;
 pub use event_stream::McpEventStreamOpener;
+pub use parent_socket::ParentMcpBindings;
 pub use resource_client::CodexAppsResourceListParams;
 pub use resource_client::McpEventCatalogSnapshot;
 pub use resource_client::McpEventDefinition;
@@ -142,6 +145,7 @@ mod executor_environment_http_client;
 pub(crate) mod mcp;
 mod openai_docs_source_attribution;
 mod pagination;
+mod parent_socket;
 mod plugin_config;
 mod resource_client;
 mod resource_origin;

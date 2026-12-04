@@ -7,18 +7,11 @@ impl UnifiedExecProcess {
         exit_code: Option<i32>,
     ) -> crate::context::codex_plus_plus::BackgroundProcessExit {
         // Reuse the stream-drain grace: inherited pipes must not delay an exit indefinitely.
-        let closed = self.output.output_closed_notify.notified();
-        tokio::pin!(closed);
-        closed.as_mut().enable();
-        if !self
-            .output
-            .output_closed
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
-            let _ =
-                tokio::time::timeout(super::super::async_watcher::TRAILING_OUTPUT_GRACE, closed)
-                    .await;
-        }
+        let _ = tokio::time::timeout(
+            super::super::async_watcher::TRAILING_OUTPUT_GRACE,
+            self.output.output_closed.cancelled(),
+        )
+        .await;
         let output = self.output.output_buffer.lock().await;
         let bytes = output.transcript.to_bytes();
         let start = bytes.len().saturating_sub(2048);

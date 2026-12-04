@@ -1,3 +1,4 @@
+use super::mcp_refresh::McpRefreshPermit;
 use super::*;
 use crate::McpRefreshReason;
 use crate::environment_selection::TurnEnvironmentSnapshot;
@@ -38,7 +39,6 @@ use codex_protocol::openai_models::GuardianScope;
 use codex_rmcp_client::Elicitation;
 use rmcp::model::ElicitationAction;
 use serde_json::Map;
-use tokio::sync::SemaphorePermit;
 
 const TOOL_SUGGESTION_ACTION_INSTALL: &str = "install";
 const TOOL_SUGGESTION_ACTION_KEY: &str = "suggest_type";
@@ -239,7 +239,7 @@ impl Session {
         self: &Arc<Self>,
         captured_executor_discovery_v2: Option<&[ExecutorCapabilityDiscoveryV2Snapshot]>,
     ) {
-        let Ok(_refresh) = self.mcp_refresh.acquire().await else {
+        let Ok(_refresh) = self.mcp_refresh.acquire("reconcile").await else {
             error!("MCP runtime refresh semaphore closed");
             return;
         };
@@ -357,12 +357,13 @@ impl Session {
     }
 
     /// Refreshes Apps tools on the published thread runtime and returns that client's snapshot.
+    #[tracing::instrument(name = "mcp.runtime.apps_catalog_refresh", skip_all)]
     pub(crate) async fn refresh_codex_apps_tools(
         self: &Arc<Self>,
     ) -> anyhow::Result<codex_mcp::CodexAppsToolSnapshot> {
         let permit = self
             .mcp_refresh
-            .acquire()
+            .acquire("apps_catalog")
             .await
             .context("MCP runtime refresh semaphore closed")?;
         let _in_flight = self.mcp_refresh.apps_refreshes.token();
@@ -375,7 +376,7 @@ impl Session {
         }
         let permit = self
             .mcp_refresh
-            .acquire()
+            .acquire("apps_catalog")
             .await
             .context("MCP runtime refresh semaphore closed")?;
         self.fetch_apps_catalog(permit)
@@ -385,7 +386,7 @@ impl Session {
 
     async fn fetch_apps_catalog(
         self: &Arc<Self>,
-        permit: SemaphorePermit<'_>,
+        permit: McpRefreshPermit<'_>,
     ) -> anyhow::Result<Option<codex_mcp::CodexAppsToolSnapshot>> {
         self.reconcile_mcp_runtime(/*captured_executor_discovery_v2*/ None)
             .await;
@@ -410,7 +411,7 @@ impl Session {
     ) -> anyhow::Result<Vec<codex_mcp::ToolInfo>> {
         let _refresh = self
             .mcp_refresh
-            .acquire()
+            .acquire("apps_hard_refresh")
             .await
             .map_err(|_| anyhow::anyhow!("MCP runtime refresh semaphore closed"))?;
         // This is forced work even when there was no pending invalidation.
@@ -532,7 +533,7 @@ impl Session {
                 )
                 .await;
         if !recovered_oauth_servers.is_empty()
-            && let Ok(_refresh) = self.mcp_refresh.acquire().await
+            && let Ok(_refresh) = self.mcp_refresh.acquire("oauth_recovery").await
             && self
                 .services
                 .mcp_runtime
@@ -584,7 +585,7 @@ impl Session {
         // Keep the binding and its final executor inventory projection together.
         let _refresh = self
             .mcp_refresh
-            .acquire()
+            .acquire("resolve_for_step")
             .await
             .map_err(|_| CodexErr::TurnAborted)?;
         self.reconcile_mcp_runtime(captured_executor_discovery_v2)
@@ -907,7 +908,7 @@ impl Session {
         added_servers: HashMap<String, McpServerConfig>,
         elicitation_reviewer: Option<ElicitationReviewerHandle>,
     ) {
-        let Ok(_refresh) = self.mcp_refresh.acquire().await else {
+        let Ok(_refresh) = self.mcp_refresh.acquire("skill_dependencies").await else {
             error!("MCP runtime refresh semaphore closed");
             return;
         };
@@ -1142,13 +1143,14 @@ async fn review_guardian_mcp_elicitation(
         (None, GuardianScope::for_mcp_server(&request.server_name))
     };
 
-    let require_synchronous_review = matches!(
-        request
-            .elicitation
-            .meta()
-            .and_then(|meta| meta.get(MCP_ELICITATION_SENSITIVE_ACTION_KEY)),
-        Some(Value::Bool(true))
-    );
+    let require_synchronous_review = approval_context.is_none()
+        || matches!(
+            request
+                .elicitation
+                .meta()
+                .and_then(|meta| meta.get(MCP_ELICITATION_SENSITIVE_ACTION_KEY)),
+            Some(Value::Bool(true))
+        );
 
     // Use the issuing step, or the active turn's captured policy when there is no invocation.
     let mut review_context = approval_context
@@ -1159,6 +1161,7 @@ async fn review_guardian_mcp_elicitation(
                 Arc::clone(&turn_context),
                 &step_settings,
                 &turn_context.initial_environments,
+                /*reviewed_action_root_turn_id*/ None,
             )
         });
     let review_config = &review_context.turn().config;

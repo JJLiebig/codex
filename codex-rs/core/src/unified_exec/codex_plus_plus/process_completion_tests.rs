@@ -75,10 +75,7 @@ async fn completion_output_retains_already_polled_output() {
         output.push_chunk(ExecOutputStream::Stdout, b"already returned to the model");
         output.pending = Default::default();
     }
-    process
-        .output
-        .output_closed
-        .store(true, std::sync::atomic::Ordering::Release);
+    process.output.output_closed.cancel();
 
     let output = process
         .completion_output(/*session_id*/ 1000, Some(0))

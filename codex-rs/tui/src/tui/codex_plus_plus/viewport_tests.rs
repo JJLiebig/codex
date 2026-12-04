@@ -1,7 +1,7 @@
 use crate::custom_terminal::Terminal;
+use crate::terminal_capabilities::ScrollbackStrategy;
 use crate::test_backend::VT100Backend;
 use crate::tui::Tui;
-use crate::tui::scrollback::ScrollbackStrategy;
 use pretty_assertions::assert_eq;
 use ratatui::layout::Position;
 use ratatui::layout::Rect;
@@ -47,7 +47,7 @@ fn popup_cycles_restore_visible_history_without_accumulating_blank_rows() {
     let mut first_closed = None;
     for strategy in [
         ScrollbackStrategy::Standard,
-        ScrollbackStrategy::Zellij,
+        ScrollbackStrategy::ScrollRegionUp,
         ScrollbackStrategy::FullScreen,
     ] {
         let backend = VT100Backend::new(size.width, size.height);

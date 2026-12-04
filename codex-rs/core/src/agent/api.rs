@@ -25,6 +25,7 @@ use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::TokenUsage;
 use codex_protocol::turn_input::TurnStartOptions;
 use codex_rollout_trace::ThreadTraceContext;
+use codex_tool_call_id::ToolCallId;
 use codex_user_input::ResolvedUserInput;
 use futures::future::BoxFuture;
 
@@ -87,8 +88,11 @@ pub trait AgentControl: Send + Sync {
     /// authority. Success makes the child available for attachment through its thread manager.
     fn ensure_child_loaded(&self, parent: ThreadId, child: ThreadId) -> BoxFuture<'_, Result<()>>;
 
-    /// Stop current work and return the pre-interrupt snapshot. V2 rejects root/self
-    /// targets and tolerates known unloaded agents; other modes retain direct-ID interruption.
+    /// Stop current work and return the pre-interrupt snapshot.
+    /// V2 and V3 reject root and self targets and treat known unloaded workers as
+    /// already stopped. Other modes interrupt by ID.
+    /// For a loaded worker, V3 waits for the interrupted turn to release its execution
+    /// slot. Queued work can reclaim the slot immediately.
     fn interrupt(
         &self,
         caller: ThreadId,
@@ -211,7 +215,7 @@ pub enum AgentInput {
         message: AgentMessage,
         mode: MessageDeliveryMode,
         /// Native tool invocation to link when the recipient commits this message to history.
-        source_tool_call_id: Option<String>,
+        source_tool_call_id: Option<ToolCallId>,
     },
 }
 

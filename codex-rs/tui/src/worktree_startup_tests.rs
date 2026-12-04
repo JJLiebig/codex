@@ -181,6 +181,7 @@ async fn refreshed_picker_account_bundle_rechecks_source_during_config_reload() 
         &bootstrap,
         &codex_home,
         &policy,
+        /*resolution*/ None,
         Some(&picked.id),
     )
     .await?;

@@ -1,6 +1,5 @@
 use std::sync::Arc;
-use std::sync::Mutex as StdMutex;
-use std::sync::atomic::AtomicBool;
+use std::sync::OnceLock;
 
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
@@ -34,9 +33,7 @@ async fn wait_for_exit_and_output(
 
 pub fn spawn_from_direct_driver(driver: DirectProcessDriver) -> SpawnedProcess {
     let (exit_tx, exit_rx) = oneshot::channel();
-    let exit_status = Arc::new(AtomicBool::new(false));
-    let wait_exit_status = Arc::clone(&exit_status);
-    let exit_code = Arc::new(StdMutex::new(None));
+    let exit_code = Arc::new(OnceLock::new());
     let wait_exit_code = Arc::clone(&exit_code);
     let wait_handle = tokio::spawn(async move {
         let code = wait_for_exit_and_output(
@@ -45,10 +42,7 @@ pub fn spawn_from_direct_driver(driver: DirectProcessDriver) -> SpawnedProcess {
             driver.stderr_reader_handle,
         )
         .await;
-        wait_exit_status.store(true, std::sync::atomic::Ordering::SeqCst);
-        if let Ok(mut guard) = wait_exit_code.lock() {
-            *guard = Some(code);
-        }
+        let _ = wait_exit_code.set(code);
         let _ = exit_tx.send(code);
     });
     let handle = ProcessHandle::new(
@@ -64,7 +58,6 @@ pub fn spawn_from_direct_driver(driver: DirectProcessDriver) -> SpawnedProcess {
             .writer_handle
             .unwrap_or_else(|| tokio::spawn(async {})),
         wait_handle,
-        exit_status,
         exit_code,
         /*pty_handles*/ None,
         /*resizer*/ None,

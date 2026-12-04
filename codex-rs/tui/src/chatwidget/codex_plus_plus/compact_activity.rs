@@ -72,10 +72,7 @@ impl ChatWidget {
         }
     }
 
-    pub(in crate::chatwidget) fn compact_history_cell(
-        &self,
-        cell: Box<dyn HistoryCell>,
-    ) -> Box<dyn HistoryCell> {
+    pub(crate) fn compact_history_cell(&self, cell: Box<dyn HistoryCell>) -> Box<dyn HistoryCell> {
         if !self.compact_tool_activity_configured() {
             return cell;
         }
