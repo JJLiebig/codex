@@ -837,12 +837,13 @@ async fn run_update_action(
         println!("Relaunch Codex to reconnect.");
         return Ok(());
     }
+    if let UpdateAction::CodexPlusPlusStandalone(platform) = action {
+        return codex_plus_plus::published_update::run(platform);
+    }
     println!();
     let cmd_str = action.display_command();
     println!("Updating Codex via `{cmd_str}`...");
-    let status = if let UpdateAction::CodexPlusPlusStandalone(platform) = action {
-        codex_plus_plus::published_update::run(platform)?
-    } else {
+    let status = {
         let (cmd, args) = action.resolve_command_args().await?;
         #[cfg(windows)]
         {
@@ -881,10 +882,6 @@ async fn run_update_action(
                 .status()?
         }
     };
-    if let Some(message) = codex_plus_plus::history_upgrade::pending_message(action, status) {
-        println!("{message}");
-        return Ok(());
-    }
     if !status.success() {
         anyhow::bail!("`{cmd_str}` failed with status {status}");
     }

@@ -63,10 +63,30 @@ fi
 
 release_base=${CODEX_PLUS_PLUS_RELEASE_BASE_URL:-https://github.com/JJLiebig/codex}
 release_base=${release_base%/}
-temp_dir=$(mktemp -d "${TMPDIR:-/tmp}/codex-plus-plus.XXXXXX")
+# Codex update sets this to receive @codex-update step lines on stdout.
+update_dir=${CODEX_PLUS_PLUS_UPDATE_DIR:-}
+if [ -n "$update_dir" ]; then
+  temp_dir="$update_dir/work"
+  mkdir "$temp_dir"
+else
+  temp_dir=$(mktemp -d "${TMPDIR:-/tmp}/codex-plus-plus.XXXXXX")
+fi
 trap 'rm -rf "$temp_dir"' 0
 trap 'exit 1' HUP INT TERM
 installer_name=install-codex-plus-plus.sh
+
+event() {
+  [ -z "$update_dir" ] || printf '@codex-update %s\n' "$*"
+}
+
+download_event() {
+  [ -n "$update_dir" ] || return 0
+  headers=$(curl -fsSIL --max-time 5 "$1" 2>/dev/null) || headers=
+  total=$(printf '%s\n' "$headers" | tr -d '\r' |
+    awk 'tolower($1) == "content-length:" { n = $2 } END { print n }')
+  case "$total" in ''|*[!0-9]*) total=- ;; esac
+  event download "$total" "$2"
+}
 registry=${CODEX_PLUS_PLUS_NPM_REGISTRY_URL:-https://registry.npmjs.org/@jjliebig%2fcodex-plus-plus}
 
 npm_metadata() {
@@ -147,6 +167,14 @@ if stable "${CODEX_PLUS_PLUS_CURRENT_VERSION:-}"; then
   [ -z "$github_version" ] || ! newer "$CODEX_PLUS_PLUS_CURRENT_VERSION" "$github_version" || github_version=
 fi
 
+if [ -n "$update_dir" ] && stable "${CODEX_PLUS_PLUS_CURRENT_VERSION:-}" &&
+  { [ -n "$npm_version" ] || [ -n "$github_version" ]; } &&
+  ! { [ -n "$npm_version" ] && newer "$npm_version" "$CODEX_PLUS_PLUS_CURRENT_VERSION"; } &&
+  ! { [ -n "$github_version" ] && newer "$github_version" "$CODEX_PLUS_PLUS_CURRENT_VERSION"; }; then
+  event current
+  exit 0
+fi
+
 download() {
   name=$1
   curl --fail --silent --show-error --location --connect-timeout 10 --max-time 1800 --speed-limit 1 --speed-time 30 \
@@ -190,8 +218,12 @@ github_package() {
   version=$github_version
   archive_name="codex-plus-plus-$version-$target.$archive_suffix"
   download_base="$release_base/releases/download/codex-plus-plus-v$version"
+  event version "$version"
+  download_event "$download_base/$archive_name" "$archive_name"
   download "$archive_name" && download "$archive_name.sha256" || return 1
+  event verify
   verify "$archive_name"
+  event install
   mkdir -p "$temp_dir/github"
   tar -xzf "$temp_dir/$archive_name" -C "$temp_dir/github" || exit 1
   package_dir="$temp_dir/github"
@@ -213,9 +245,13 @@ npm_package() {
     echo "Invalid npm SHA-512 integrity." >&2; exit 1;
   }
   command -v openssl >/dev/null 2>&1 || return 1
+  event version "$npm_version"
+  download_event "$tarball" npm.tgz
   curl -fsSL --connect-timeout 10 --max-time 1800 --speed-limit 1 --speed-time 30 "$tarball" -o "$temp_dir/npm.tgz" || return 1
+  event verify
   actual=$(openssl dgst -sha512 -binary "$temp_dir/npm.tgz" | openssl base64 -A)
   [ "sha512-$actual" = "$integrity" ] || { echo "npm SHA-512 mismatch." >&2; exit 1; }
+  event install
   mkdir "$temp_dir/npm"
   tar -xzf "$temp_dir/npm.tgz" -C "$temp_dir/npm" || exit 1
   package_dir="$temp_dir/npm/package/vendor/$target"

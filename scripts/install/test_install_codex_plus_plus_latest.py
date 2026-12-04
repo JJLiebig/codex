@@ -298,6 +298,36 @@ class InstallLatestTest(unittest.TestCase):
             downloaded = {f"/releases/download/{TAG}/{name}" for name in release.assets}
             self.assertLessEqual(downloaded, set(release.requests))
 
+    def test_update_mode_reports_steps_and_skips_matching_release(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp_dir:
+            root = Path(temp_dir)
+            update_dir = root / "update"
+            update_dir.mkdir()
+            env = {"CODEX_PLUS_PLUS_UPDATE_DIR": str(update_dir)}
+            with ReleaseFixture(root) as release:
+                updated = run_installer(root, release, env)
+                self.assertEqual(updated.returncode, 0, updated.stderr)
+                self.assertEqual(
+                    update_events(updated.stdout),
+                    [
+                        f"version {VERSION}",
+                        f"download - {release.archive_name}",
+                        "verify",
+                        "install",
+                    ],
+                )
+                release.requests.clear()
+                current = run_installer(
+                    root, release, {**env, "CODEX_PLUS_PLUS_CURRENT_VERSION": VERSION}
+                )
+                self.assertEqual(
+                    (current.returncode, update_events(current.stdout)),
+                    (0, ["current"]),
+                )
+                self.assertFalse(
+                    any("/releases/download/" in path for path in release.requests)
+                )
+
     def test_checksum_failure_does_not_mutate_installation(self) -> None:
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp_dir:
             root = Path(temp_dir)
@@ -497,6 +527,15 @@ class PowerShellAcquisitionTest(unittest.TestCase):
                             else "/npm/package/vendor/",
                             marker.read_text(),
                         )
+
+
+def update_events(stdout: str) -> list[str]:
+    prefix = "@codex-update "
+    return [
+        line.removeprefix(prefix)
+        for line in stdout.splitlines()
+        if line.startswith(prefix)
+    ]
 
 
 def unsupported_target_env(root: Path) -> dict[str, str]:
