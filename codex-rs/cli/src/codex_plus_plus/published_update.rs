@@ -18,8 +18,8 @@ use std::time::Instant;
 const FRAME: Duration = Duration::from_millis(80);
 
 enum Output {
-    Stdout(String),
-    Stderr(String),
+    Stdout(Vec<u8>),
+    Stderr(Vec<u8>),
 }
 
 /// Materialize the shipped downloader and activator so updates need no network bootstrap,
@@ -111,17 +111,18 @@ pub(crate) fn run(platform: StandalonePlatform) -> anyhow::Result<()> {
         }
         let now = Instant::now();
         match output {
-            Ok(Output::Stdout(line)) => {
+            Ok(output) => {
+                let (Output::Stdout(raw) | Output::Stderr(raw)) = &output;
+                // The log keeps the script's bytes as written, whatever their encoding.
                 if let Some(log) = log_file.as_mut() {
-                    let _ = writeln!(log, "{line}");
+                    let _ = log.write_all(raw);
                 }
-                view.stdout_line(&line, now);
-            }
-            Ok(Output::Stderr(line)) => {
-                if let Some(log) = log_file.as_mut() {
-                    let _ = writeln!(log, "{line}");
+                let text = String::from_utf8_lossy(raw);
+                let line = text.trim_end_matches(['\r', '\n']);
+                match &output {
+                    Output::Stdout(_) => view.stdout_line(line, now),
+                    Output::Stderr(_) => view.stderr_line(line),
                 }
-                view.stderr_line(&line);
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -139,7 +140,10 @@ pub(crate) fn run(platform: StandalonePlatform) -> anyhow::Result<()> {
     };
     let failed = matches!(exit, Exit::Failed(_));
     let log_display = log_path.map(|path| path.display().to_string());
-    screen.finish(&view.finish(exit, Instant::now(), log_display.as_deref()));
+    screen.finish(
+        &view.finish(exit, Instant::now(), log_display.as_deref()),
+        failed,
+    );
     drop(temporary);
     if failed {
         // The summary already explains the failure; avoid a second error report.
@@ -151,19 +155,17 @@ pub(crate) fn run(platform: StandalonePlatform) -> anyhow::Result<()> {
 fn forward(
     stream: impl std::io::Read + Send + 'static,
     sender: mpsc::Sender<Output>,
-    wrap: fn(String) -> Output,
+    wrap: fn(Vec<u8>) -> Output,
 ) {
     std::thread::spawn(move || {
         let mut reader = std::io::BufReader::new(stream);
-        let mut buffer = Vec::new();
-        while reader
-            .read_until(b'\n', &mut buffer)
-            .is_ok_and(|read| read > 0)
-        {
-            let line = String::from_utf8_lossy(&buffer);
-            let line = line.trim_end_matches(['\r', '\n']).to_string();
-            buffer.clear();
-            if sender.send(wrap(line)).is_err() {
+        loop {
+            let mut line = Vec::new();
+            if !reader
+                .read_until(b'\n', &mut line)
+                .is_ok_and(|read| read > 0)
+                || sender.send(wrap(line)).is_err()
+            {
                 break;
             }
         }
@@ -171,6 +173,7 @@ fn forward(
 }
 
 /// Redraws the step list in place on a terminal, or prints only the summary otherwise.
+/// Without a live terminal, a failure summary goes to stderr so it survives a redirected stdout.
 struct Screen {
     live: bool,
     color: bool,
@@ -181,7 +184,8 @@ struct Screen {
 
 impl Screen {
     fn new() -> Self {
-        let live = std::io::stdout().is_terminal();
+        let live = std::io::stdout().is_terminal()
+            && std::env::var("TERM").ok().as_deref() != Some("dumb");
         #[cfg(windows)]
         let ansi = live && crossterm::ansi_support::supports_ansi();
         #[cfg(not(windows))]
@@ -206,12 +210,19 @@ impl Screen {
         self.paint(lines);
     }
 
-    fn finish(&mut self, lines: &[Line]) {
+    fn finish(&mut self, lines: &[Line], failed: bool) {
         if self.live {
+            // Nothing redraws the summary, so let long lines such as the log path wrap.
+            self.width = usize::MAX;
             self.paint(lines);
         } else {
             for line in lines {
-                println!("{}", render(line, /*color*/ false, usize::MAX));
+                let line = render(line, /*color*/ false, usize::MAX);
+                if failed {
+                    eprintln!("{line}");
+                } else {
+                    println!("{line}");
+                }
             }
         }
     }

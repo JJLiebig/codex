@@ -77,9 +77,15 @@ function Confirm-AssetHash {
 
 # Codex update sets this to receive @codex-update step lines on stdout.
 $updateDir = $env:CODEX_PLUS_PLUS_UPDATE_DIR
+# UTF-8 keeps localized error text intact whatever the console code page is.
+$updateOut = if ($updateDir) {
+    $writer = New-Object System.IO.StreamWriter -ArgumentList ([Console]::OpenStandardOutput()), (New-Object System.Text.UTF8Encoding $false)
+    $writer.AutoFlush = $true
+    $writer
+}
 
 function Send-UpdateEvent([string]$Text) {
-    if ($updateDir) { [Console]::Out.WriteLine("@codex-update $Text") }
+    if ($updateOut) { $updateOut.WriteLine("@codex-update $Text") }
 }
 
 function Send-DownloadEvent([string]$Uri, [string]$Name) {
