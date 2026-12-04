@@ -38,7 +38,7 @@ impl ChatWidget {
                 STATUS_DETAILS_DEFAULT_MAX_LINES,
             )
         } else {
-            (header.into(), details, details_max_lines)
+            (header, details, details_max_lines)
         };
         let details = details
             .filter(|details| !details.is_empty())
