@@ -1,6 +1,10 @@
 name: Retry Codex++ macOS allocation
 
 on:
+  # Retry as soon as a release attempt ends; GitHub runs the schedule only a few times a day.
+  workflow_run:
+    workflows: ["Codex++ release"]
+    types: [completed]
   schedule:
     - cron: "17,47 * * * *"
   workflow_dispatch:
