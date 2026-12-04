@@ -36,7 +36,6 @@ async fn prompt_cache_survives_background_completion_rebuild_and_switch() {
             ("Cache 75.0%".into(), None)
         )
     );
-    app.store_active_thread_receiver().await;
     app.clear_active_thread().await;
     // The normal switch recreates the widget and later attaches the same per-thread store.
     let (replacement, _sender, _events, _ops) = make_chatwidget_manual_with_sender().await;
@@ -53,7 +52,6 @@ async fn prompt_cache_survives_background_completion_rebuild_and_switch() {
             ("Cache unknown".into(), None)
         )
     );
-    app.store_active_thread_receiver().await;
     app.clear_active_thread().await;
     app.activate_thread_channel(first).await;
     app.ensure_thread_channel(first)
@@ -103,7 +101,6 @@ async fn prompt_cache_survives_background_completion_rebuild_and_switch() {
         .as_mut()
         .unwrap()["input_tokens_details"]["cached_tokens"] = json!(0);
     // A background miss changes the latest percentage without a delayed warning on activation.
-    app.store_active_thread_receiver().await;
     app.clear_active_thread().await;
     app.ensure_thread_channel(first)
         .store

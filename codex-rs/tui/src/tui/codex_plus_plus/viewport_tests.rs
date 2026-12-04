@@ -1,7 +1,7 @@
 use crate::custom_terminal::Terminal;
+use crate::terminal_capabilities::ScrollbackStrategy;
 use crate::test_backend::VT100Backend;
 use crate::tui::Tui;
-use crate::tui::scrollback::ScrollbackStrategy;
 use pretty_assertions::assert_eq;
 use ratatui::layout::Position;
 use ratatui::layout::Rect;

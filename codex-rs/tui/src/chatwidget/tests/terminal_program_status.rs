@@ -105,6 +105,7 @@ async fn mcp_startup_preserves_program_status_outside_a_turn() {
                 name: "background".to_string(),
                 environment_id: None,
                 status,
+                duration_ms: None,
                 error: None,
                 failure_reason: None,
             });
@@ -123,6 +124,7 @@ async fn mcp_startup_does_not_hide_foreground_work() {
         name: "background".to_string(),
         environment_id: None,
         status: McpServerStartupState::Starting,
+        duration_ms: None,
         error: None,
         failure_reason: None,
     });

@@ -5,6 +5,7 @@
 use super::mcp_startup::notify_mcp_status;
 use super::*;
 use crate::terminal_program_status::ProgramStatus;
+use crate::terminal_program_status::ProgramStatusKind;
 use pretty_assertions::assert_eq;
 
 #[tokio::test]

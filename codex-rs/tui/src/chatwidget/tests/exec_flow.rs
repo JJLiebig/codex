@@ -828,77 +828,77 @@ async fn unified_exec_unknown_end_with_active_exploring_cell_snapshot() {
     );
 }
 
-#[rstest::rstest]
-#[case::full_failure(codex_config::ToolActivityPresentation::Full, 1)]
-#[case::compact_success(codex_config::ToolActivityPresentation::Compact, 0)]
 #[tokio::test]
-async fn unified_exec_late_exit_updates_the_original_row(
-    #[case] presentation: codex_config::ToolActivityPresentation,
-    #[case] exit_code: i32,
-) -> color_eyre::Result<()> {
-    let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
-    chat.config.codex_plus_plus_tool_activity = presentation;
-    chat.local_settings.tui.animations = false;
-    chat.on_task_started();
-    let slow = begin_unified_exec_startup(&mut chat, "slow", "1", "sleep 20; echo marker; exit 1");
-    let started = active_blob(&chat);
-    let quick = begin_unified_exec_startup(&mut chat, "quick", "2", "echo quick");
-    end_exec(&mut chat, quick, "quick\n", "", /*exit_code*/ 0);
-    complete_assistant_message(&mut chat, "msg-1", "Finished.", /*phase*/ None);
-    chat.on_task_complete(
-        /*last_agent_message*/ None, /*completion*/ None, /*from_replay*/ false,
-    );
-    end_exec(&mut chat, slow, "marker\n", "", exit_code);
-    assert!(chat.unified_exec_processes.is_empty());
-    assert!(!chat.is_task_running_for_test());
+async fn unified_exec_late_exit_updates_the_original_row() -> color_eyre::Result<()> {
+    for (presentation, exit_code) in [
+        (codex_config::ToolActivityPresentation::Full, 1),
+        (codex_config::ToolActivityPresentation::Compact, 0),
+    ] {
+        let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+        chat.config.codex_plus_plus_tool_activity = presentation;
+        chat.local_settings.tui.animations = false;
+        chat.on_task_started();
+        let slow =
+            begin_unified_exec_startup(&mut chat, "slow", "1", "sleep 20; echo marker; exit 1");
+        let started = active_blob(&chat);
+        let quick = begin_unified_exec_startup(&mut chat, "quick", "2", "echo quick");
+        end_exec(&mut chat, quick, "quick\n", "", /*exit_code*/ 0);
+        complete_assistant_message(&mut chat, "msg-1", "Finished.", /*phase*/ None);
+        chat.on_task_complete(
+            /*last_agent_message*/ None, /*completion*/ None, /*from_replay*/ false,
+        );
+        end_exec(&mut chat, slow, "marker\n", "", exit_code);
+        assert!(chat.unified_exec_processes.is_empty());
+        assert!(!chat.is_task_running_for_test());
 
-    let mut app = crate::app::test_support::make_test_app().await;
-    app.chat_widget.config.codex_plus_plus_tool_activity = presentation;
-    let mut tui = crate::tui::test_support::make_test_tui()?;
-    // Opening the transcript buffers the actual native scrollback lines for inspection.
-    app.open_transcript_overlay(&mut tui);
-    while let Ok(event) = rx.try_recv() {
-        match event {
-            AppEvent::InsertHistoryCell(cell) => app.insert_history_cell(&mut tui, cell),
-            AppEvent::CompleteBackgroundCommand(cell) => {
-                app.complete_background_command(&mut tui, cell)
+        let mut app = crate::app::test_support::make_test_app().await;
+        app.chat_widget.config.codex_plus_plus_tool_activity = presentation;
+        let mut tui = crate::tui::test_support::make_test_tui()?;
+        // Opening the transcript buffers the actual native scrollback lines for inspection.
+        app.open_transcript_overlay(&mut tui);
+        while let Ok(event) = rx.try_recv() {
+            match event {
+                AppEvent::InsertHistoryCell(cell) => app.insert_history_cell(&mut tui, cell),
+                AppEvent::CompleteBackgroundCommand(cell) => {
+                    app.complete_background_command(&mut tui, cell)
+                }
+                _ => {}
             }
-            _ => {}
         }
-    }
-    let native = lines_to_single_string(&crate::terminal_hyperlinks::visible_lines(
-        app.deferred_history_lines.clone(),
-    ));
-    let finished = app
-        .transcript_cells
-        .iter()
-        .map(|cell| lines_to_single_string(&cell.transcript_lines(/*width*/ 80)))
-        .collect::<String>();
-    if presentation == codex_config::ToolActivityPresentation::Compact {
-        let settled = app
+        let native = lines_to_single_string(&crate::terminal_hyperlinks::visible_lines(
+            app.deferred_history_lines.clone(),
+        ));
+        let finished = app
             .transcript_cells
             .iter()
-            .find(|cell| cell.activity_ids().iter().any(|id| id == "exec:slow"))
-            .expect("settled command should retain its original row");
-        assert!(settled.display_lines(/*width*/ 80).is_empty());
-        assert!(
-            !native
-                .lines()
-                .any(|line| line.trim_end().ends_with("└ marker"))
-        );
-        let rendered = lines_to_single_string(&settled.transcript_lines(/*width*/ 80));
-        insta::assert_snapshot!(rendered, @r"
+            .map(|cell| lines_to_single_string(&cell.transcript_lines(/*width*/ 80)))
+            .collect::<String>();
+        if presentation == codex_config::ToolActivityPresentation::Compact {
+            let settled = app
+                .transcript_cells
+                .iter()
+                .find(|cell| cell.activity_ids().iter().any(|id| id == "exec:slow"))
+                .expect("settled command should retain its original row");
+            assert!(settled.display_lines(/*width*/ 80).is_empty());
+            assert!(
+                !native
+                    .lines()
+                    .any(|line| line.trim_end().ends_with("└ marker"))
+            );
+            let rendered = lines_to_single_string(&settled.transcript_lines(/*width*/ 80));
+            insta::assert_snapshot!(rendered, @r"
         $ sleep 20; echo marker; exit 1
         marker
         ✓ • 5ms
         ");
-    } else {
-        assert_chatwidget_snapshot!(
-            "unified_exec_late_exit",
-            format!(
-                "Active\n{started}\nNative scrollback\n{native}\nTranscript after exit\n{finished}"
-            )
-        );
+        } else {
+            assert_chatwidget_snapshot!(
+                "unified_exec_late_exit",
+                format!(
+                    "Active\n{started}\nNative scrollback\n{native}\nTranscript after exit\n{finished}"
+                )
+            );
+        }
     }
     Ok(())
 }

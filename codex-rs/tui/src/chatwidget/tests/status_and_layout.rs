@@ -6598,6 +6598,7 @@ async fn background_completion_wait_restores_working_until_completion_or_cancel(
             call_id: "call-1".to_string(),
             command_display: "server".to_string(),
             recent_chunks: Vec::new(),
+            pending: Default::default(),
         });
         complete_assistant_message(
             &mut chat,

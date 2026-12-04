@@ -58,6 +58,7 @@ fn every_root_report_preserves_session_without_changing_record_address_or_clear(
     ] {
         let mut encoded = String::new();
         SetTerminalProgramStatus {
+            id: None,
             status,
             iterm_detail: "",
             emit_iterm_status: false,
@@ -72,6 +73,7 @@ fn every_root_report_preserves_session_without_changing_record_address_or_clear(
     }
     let mut clear = String::new();
     ClearTerminalProgramStatus {
+        id: None,
         emit_iterm_status: false,
     }
     .write_ansi(&mut clear)

@@ -1732,6 +1732,7 @@ async fn live_app_server_collab_wait_items_render_history() {
         name: "slow".to_string(),
         environment_id: None,
         status: McpServerStartupState::Starting,
+        duration_ms: None,
         error: None,
         failure_reason: None,
     };
