@@ -95,26 +95,26 @@ class RetryTest(unittest.TestCase):
     def run_controller(self, api):
         return retry_latest(api, "owner/repo", NOW)
 
-    def test_only_one_allocation_job_retried_and_successful_jobs_preserved(self):
+    def test_all_allocation_jobs_retried_together(self):
         api = FakeGitHub()
         self.assertEqual(
-            self.run_controller(api), {"status": "retried", "run": 100, "job": 40}
+            self.run_controller(api), {"status": "retried", "run": 100, "jobs": [40, 30]}
         )
-        self.assertEqual(api.posts, [f"{ROOT}/actions/jobs/40/rerun"])
+        self.assertEqual(api.posts, [f"{ROOT}/actions/runs/100/rerun-failed-jobs"])
 
     def test_next_pass_retries_untouched_voice_after_app_succeeds(self):
         api = FakeGitHub()
         api.runs[0]["run_attempt"] = 2
         api.runs[0]["conclusion"] = "success"
         api.jobs.append(job("build-macos / app", 60, attempt=2))
-        self.assertEqual(self.run_controller(api)["job"], 30)
-        self.assertEqual(api.posts, [f"{ROOT}/actions/jobs/30/rerun"])
+        self.assertEqual(self.run_controller(api)["jobs"], [30])
+        self.assertEqual(api.posts, [f"{ROOT}/actions/runs/100/rerun-failed-jobs"])
 
     def test_cancelled_run_with_only_allocation_failures_is_retryable(self):
         api = FakeGitHub()
         api.runs[0]["conclusion"] = "cancelled"
-        self.assertEqual(self.run_controller(api)["job"], 40)
-        self.assertEqual(api.posts, [f"{ROOT}/actions/jobs/40/rerun"])
+        self.assertEqual(self.run_controller(api)["jobs"], [40, 30])
+        self.assertEqual(api.posts, [f"{ROOT}/actions/runs/100/rerun-failed-jobs"])
 
     def test_latest_check_replaces_old_allocation_failure(self):
         api = FakeGitHub()
@@ -214,9 +214,9 @@ class RetryTest(unittest.TestCase):
         )
         api.commits["codex-plus-plus-v0.166.0-fork.5"] = "b" * 40
         self.assertEqual(
-            self.run_controller(api), {"status": "retried", "run": 100, "job": 40}
+            self.run_controller(api), {"status": "retried", "run": 100, "jobs": [40, 30]}
         )
-        self.assertEqual(api.posts, [f"{ROOT}/actions/jobs/40/rerun"])
+        self.assertEqual(api.posts, [f"{ROOT}/actions/runs/100/rerun-failed-jobs"])
 
     def test_deleted_tag_is_skipped_but_other_api_errors_are_not_hidden(self):
         for status, message, missing in (
@@ -239,9 +239,9 @@ class RetryTest(unittest.TestCase):
                 if missing:
                     self.assertEqual(
                         self.run_controller(api),
-                        {"status": "retried", "run": 100, "job": 40},
+                        {"status": "retried", "run": 100, "jobs": [40, 30]},
                     )
-                    self.assertEqual(api.posts, [f"{ROOT}/actions/jobs/40/rerun"])
+                    self.assertEqual(api.posts, [f"{ROOT}/actions/runs/100/rerun-failed-jobs"])
                 else:
                     with self.assertRaises(subprocess.CalledProcessError):
                         self.run_controller(api)
@@ -254,8 +254,8 @@ class RetryTest(unittest.TestCase):
         api.jobs.append(job("build-macos / voice", 70, attempt=3))
         api.jobs.append(job("build-macos / build", 80, "cancelled", attempt=3))
         api.annotations[80] = api.annotations[40]
-        self.assertEqual(self.run_controller(api)["job"], 80)
-        self.assertEqual(api.posts, [f"{ROOT}/actions/jobs/80/rerun"])
+        self.assertEqual(self.run_controller(api)["jobs"], [80])
+        self.assertEqual(api.posts, [f"{ROOT}/actions/runs/100/rerun-failed-jobs"])
         api.posts.clear()
         api.runs[0]["run_attempt"] = 4
         self.assertEqual(self.run_controller(api)["status"], "skipped")

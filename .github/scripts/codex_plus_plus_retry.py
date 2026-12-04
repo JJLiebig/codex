@@ -123,9 +123,10 @@ def retry_latest(api, repository, now):
     current = api(f"{root}/actions/runs/{run['id']}")
     if current["status"] != "completed" or current["run_attempt"] != run["run_attempt"]:
         return {"status": "skipped", "reason": "release changed during inspection"}
-    job = pending[0]
-    api(f"{root}/actions/jobs/{job['id']}/rerun", method="POST")
-    return {"status": "retried", "run": run["id"], "job": job["id"]}
+    # Every other job succeeded or was skipped, so this reruns only the stranded macOS jobs.
+    # One attempt for all of them keeps app and voice from each needing a separate retry.
+    api(f"{root}/actions/runs/{run['id']}/rerun-failed-jobs", method="POST")
+    return {"status": "retried", "run": run["id"], "jobs": [job["id"] for job in pending]}
 
 
 if __name__ == "__main__":
