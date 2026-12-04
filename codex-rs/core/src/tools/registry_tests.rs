@@ -101,7 +101,7 @@ async fn exact_review_receipt_allows_default_handler() -> anyhow::Result<()> {
     )
     .await?;
 
-    assert_eq!(result.call_id, "call-reviewed");
+    assert_eq!(result.call_id.as_str(), "call-reviewed");
     Ok(())
 }
 

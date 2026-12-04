@@ -1,4 +1,6 @@
 use super::*;
+use crate::tui::event_stream::CrosstermEventSource;
+use crate::tui::event_stream::EventSource;
 use crossterm::event::Event;
 use crossterm::event::KeyCode;
 use crossterm::event::KeyEvent;
@@ -11,7 +13,6 @@ use std::task::Waker;
 use std::thread;
 use std::time::Duration;
 use tokio::time::timeout;
-use tokio_stream::StreamExt;
 use windows_sys::Win32::Foundation::CloseHandle;
 use windows_sys::Win32::System::Console::FlushConsoleInputBuffer;
 use windows_sys::Win32::System::Console::GetNumberOfConsoleInputEvents;
@@ -98,7 +99,7 @@ fn write_records(handle: HANDLE, records: &[INPUT_RECORD]) -> Result<()> {
     Ok(())
 }
 
-fn poll_once(stream: &mut OwnedEventStream) -> Poll<Option<Result<Event>>> {
+fn poll_once(stream: &mut CrosstermEventSource) -> Poll<Option<Result<Event>>> {
     let waker = Waker::from(Arc::new(NoopWake));
     let mut cx = Context::from_waker(&waker);
     Pin::new(stream).poll_next(&mut cx)
@@ -117,7 +118,7 @@ async fn recovers_runtime_drift_and_keeps_native_keys_working() -> Result<()> {
     unsafe { FlushConsoleInputBuffer(handle) };
     ensure_native_windows_input_mode()?;
 
-    let mut stream = OwnedEventStream::default();
+    let mut stream = CrosstermEventSource::default();
     assert!(poll_once(&mut stream).is_pending());
 
     set_windows_console_input_mode(handle, original_mode | ENABLE_VIRTUAL_TERMINAL_INPUT)?;
@@ -170,7 +171,10 @@ async fn recovers_runtime_drift_and_keeps_native_keys_working() -> Result<()> {
     let actual = timeout(Duration::from_secs(2), async {
         let mut actual = Vec::with_capacity(expected.len());
         for _ in 0..expected.len() {
-            actual.push(stream.next().await.expect("event stream ended")?);
+            let event = std::future::poll_fn(|cx| Pin::new(&mut stream).poll_next(cx))
+                .await
+                .expect("event stream ended")?;
+            actual.push(event);
         }
         Result::Ok(actual)
     })
@@ -180,7 +184,7 @@ async fn recovers_runtime_drift_and_keeps_native_keys_working() -> Result<()> {
 
     drop(stream);
     set_windows_console_input_mode(handle, original_mode | ENABLE_VIRTUAL_TERMINAL_INPUT)?;
-    let resumed_stream = OwnedEventStream::default();
+    let resumed_stream = CrosstermEventSource::default();
     let (_, resumed_mode) = windows_console_input_mode()?.expect("console disappeared");
     assert_eq!(resumed_mode & ENABLE_VIRTUAL_TERMINAL_INPUT, 0);
     drop(resumed_stream);
@@ -198,7 +202,7 @@ fn recovery_does_not_wait_for_a_competing_reader() -> Result<()> {
         mode: original_mode,
     };
     unsafe { FlushConsoleInputBuffer(handle) };
-    let mut stream = OwnedEventStream::default();
+    let mut stream = CrosstermEventSource::default();
     set_windows_console_input_mode(handle, original_mode | ENABLE_VIRTUAL_TERMINAL_INPUT)?;
 
     let (reader_ready_tx, reader_ready_rx) = mpsc::channel();

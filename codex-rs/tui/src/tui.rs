@@ -97,8 +97,6 @@ mod terminal_stderr;
 #[cfg(test)]
 pub(crate) mod test_support;
 #[cfg(any(windows, test))]
-mod windows_console;
-#[cfg(any(windows, test))]
 mod windows_key_sequence;
 
 pub(crate) use selection_clipboard::SelectionCopy;
