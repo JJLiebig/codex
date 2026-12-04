@@ -21,11 +21,12 @@ impl ChatWidget {
         details_capitalization: StatusDetailsCapitalization,
         details_max_lines: usize,
     ) -> bool {
-        let header: StatusHeader = if self.collab_wait_in_progress && self.compact_tool_activity_enabled() {
-            "Waiting for agents".into()
-        } else {
-            header.into()
-        };
+        let header: StatusHeader =
+            if self.collab_wait_in_progress && self.compact_tool_activity_enabled() {
+                "Waiting for agents".into()
+            } else {
+                header.into()
+            };
         // Follow-up input and background activity must not obscure compaction.
         // Retry errors still get their own status until the next notification.
         let (header, details, details_max_lines) = if self.status_state.compaction.is_some()

@@ -4395,7 +4395,12 @@ impl AuthManager {
         reason: RefreshReason,
         refresh_file_guard: &'a AuthRefreshGuard,
     ) -> Pin<Box<dyn Future<Output = Result<(), RefreshTokenError>> + Send + 'a>> {
-        Box::pin(self.refresh_and_persist_chatgpt_token_impl(auth, tokens, reason, refresh_file_guard))
+        Box::pin(self.refresh_and_persist_chatgpt_token_impl(
+            auth,
+            tokens,
+            reason,
+            refresh_file_guard,
+        ))
     }
 
     // Refreshes ChatGPT OAuth tokens, persists the updated auth state, and
