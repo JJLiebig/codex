@@ -23,7 +23,7 @@ impl ChatWidget {
     ) -> bool {
         let header: StatusHeader =
             if self.collab_wait_in_progress && self.compact_tool_activity_enabled() {
-                "Waiting for agents".into()
+                "Waiting for agents".to_string().into()
             } else {
                 header.into()
             };

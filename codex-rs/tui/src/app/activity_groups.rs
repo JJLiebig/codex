@@ -32,22 +32,26 @@ impl App {
             pending_command_group(&self.transcript_cells, &completed.group.calls[0].call_id)
         else {
             // The transcript may have been cleared while the command was running.
-            self.insert_history_cell(tui, completed);
+            self.insert_history_cell(tui, self.chat_widget.compact_history_cell(completed));
             return;
         };
         // Consolidation replaces an unprinted launch. Otherwise append just this result.
         let owner = &self.transcript_cells[index];
-        if !tui.is_owned_screen()
-            && !self.native_history.contains(owner)
-            && !self.native_history.defer_command_result(owner, &completed)
-        {
-            let width = self
+        if !tui.is_owned_screen() && !self.native_history.contains(owner) {
+            let result: Arc<dyn HistoryCell> = self
                 .chat_widget
-                .history_wrap_width(tui.terminal.last_known_screen_size.width);
-            self.insert_history_cell_lines(tui, completed.as_ref(), width);
+                .compact_history_cell(Box::new((*completed).clone()))
+                .into();
+            if !self.native_history.defer_command_result(owner, &result) {
+                let width = self
+                    .chat_widget
+                    .history_wrap_width(tui.terminal.last_known_screen_size.width);
+                self.insert_history_cell_lines(tui, result.as_ref(), width);
+            }
         }
         group.group.calls[member] = completed.group.calls.remove(0);
-        self.replace_activity_group(index..index + 1, Arc::new(group));
+        let group = self.chat_widget.compact_history_cell(Box::new(group));
+        self.replace_activity_group(index..index + 1, Arc::from(group));
         tui.frame_requester().schedule_frame();
     }
 

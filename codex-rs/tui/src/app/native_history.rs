@@ -54,14 +54,14 @@ impl NativeHistory {
     pub(super) fn defer_command_result(
         &mut self,
         owner: &Arc<dyn HistoryCell>,
-        result: &crate::exec_cell::ExecCell,
+        result: &Arc<dyn HistoryCell>,
     ) -> bool {
         if self.pending.is_empty() {
             return false;
         }
         self.pending.push_back(PendingCell {
             appended_result: true,
-            source: Arc::new(result.clone()),
+            source: Arc::clone(result),
             owner: Arc::downgrade(owner),
         });
         true
