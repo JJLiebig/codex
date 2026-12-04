@@ -64,7 +64,6 @@ pub async fn choose_account_to_remove(
         initialized.enhanced_keys_supported,
         initialized.stderr_guard,
     );
-    tui.terminal_app_over_ssh = initialized.terminal_app_over_ssh;
     tui.enter_alt_screen()?;
     let result = async {
         let Some(selection) = account_picker::run_startup_account_picker(

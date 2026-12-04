@@ -314,6 +314,7 @@ async fn imported_account_policy_waiter_rejects_a_superseded_owner() -> Result<(
             AuthManager::from_auth_for_testing(CodexAuth::from_api_key("test")),
             &config,
             revision,
+            /*previous*/ None,
         )
         .await?;
     manager

@@ -14,6 +14,7 @@ pub async fn cloud_config_bundle_loader_for_selected_account(
     config: AuthConfig,
     selected_account_id: Option<&AccountId>,
     requirements: &ConfigRequirementsToml,
+    resolution: Option<&codex_config::ConfigServerResolution>,
 ) -> std::io::Result<CloudConfigBundleLoader> {
     let Some(selected_account_id) =
         selected_account_id.filter(|_| requirements.config_server.is_none())
@@ -22,6 +23,7 @@ pub async fn cloud_config_bundle_loader_for_selected_account(
             config,
             requirements,
             /*enable_codex_api_key_env*/ false,
+            resolution,
         )
         .await;
     };
@@ -42,6 +44,7 @@ pub async fn cloud_config_bundle_loader_for_selected_account(
         codex_home,
         http_client_factory,
         requirements,
+        resolution,
     )
     .await)
 }

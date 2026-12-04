@@ -1,4 +1,3 @@
-use crate::app_event::AppEvent;
 use crate::bottom_pane::StatusLineItem;
 use crate::chatwidget::ReplayKind;
 use crate::chatwidget::tests::make_chatwidget_manual;
@@ -27,7 +26,7 @@ fn completed(thread: ThreadId, id: &str, input: i64, cached: i64) -> ServerNotif
 
 #[tokio::test]
 async fn prompt_cache_latest_footer_holds_misses_and_preserves_session_average() {
-    let (mut chat, mut events, _ops) = make_chatwidget_manual(/*model_override*/ None).await;
+    let (mut chat, _events, _ops) = make_chatwidget_manual(/*model_override*/ None).await;
     tokio::time::pause();
     let thread = ThreadId::new();
     chat.thread_id = Some(thread);
@@ -41,19 +40,20 @@ async fn prompt_cache_latest_footer_holds_misses_and_preserves_session_average()
         "unknown:\n{}",
         render_bottom_popup(&chat, /*width*/ 100)
     ));
-    chat.add_status_output(
-        /*refreshing_rate_limits*/ false, /*request_id*/ None,
+    chat.show_status(/*quota_request*/ None);
+    rendered.extend(
+        chat.active_status
+            .upgrade()
+            .expect("status report should be open")
+            .display_lines(/*width*/ 100)
+            .iter()
+            .filter_map(|line| {
+                let text = line.to_string();
+                let (label, value) = text.split_once(':')?;
+                (label.trim() == "Cache").then(|| format!("Cache: {}", value.trim()))
+            }),
     );
-    while let Ok(event) = events.try_recv() {
-        if let AppEvent::InsertHistoryCell(cell) = event {
-            rendered.extend(
-                cell.display_lines(/*width*/ 100)
-                    .iter()
-                    .map(ToString::to_string)
-                    .filter(|line| line.contains("Cache:")),
-            );
-        }
-    }
+    chat.dismiss_status_view();
     let cold = completed(thread, "cold", /*input*/ 100, /*cached*/ 0);
     let miss = completed(thread, "miss", /*input*/ 100, /*cached*/ 0);
     let hit = completed(thread, "hit", /*input*/ 900, /*cached*/ 800);
@@ -138,19 +138,20 @@ async fn prompt_cache_latest_footer_holds_misses_and_preserves_session_average()
         chat.prompt_cache.status_line(),
         ("Cache unknown".into(), None)
     );
-    chat.add_status_output(
-        /*refreshing_rate_limits*/ false, /*request_id*/ None,
+    chat.show_status(/*quota_request*/ None);
+    rendered.extend(
+        chat.active_status
+            .upgrade()
+            .expect("status report should be open")
+            .display_lines(/*width*/ 100)
+            .iter()
+            .filter_map(|line| {
+                let text = line.to_string();
+                let (label, value) = text.split_once(':')?;
+                (label.trim() == "Cache").then(|| format!("Cache: {}", value.trim()))
+            }),
     );
-    while let Ok(event) = events.try_recv() {
-        if let AppEvent::InsertHistoryCell(cell) = event {
-            rendered.extend(
-                cell.display_lines(/*width*/ 100)
-                    .iter()
-                    .map(ToString::to_string)
-                    .filter(|line| line.contains("Cache:")),
-            );
-        }
-    }
+    chat.dismiss_status_view();
     assert_eq!(
         chat.prompt_cache.status(),
         "72.7% of reported input this session"

@@ -69,6 +69,7 @@ impl ConfigManager {
         auth_manager: Arc<AuthManager>,
         config: &Config,
         revision: NetworkPolicyRevision,
+        previous: Option<&codex_config::ConfigServerResolution>,
     ) -> io::Result<CloudConfigBundleLoader> {
         let imported_account = auth_manager.active_account_id().is_some();
         let loader = managed_config_bundle_loader(
@@ -79,6 +80,7 @@ impl ConfigManager {
                 .http_client_factory()
                 .with_network_policy(self.local_network_policy.policy()),
             config.config_layer_stack.requirements_toml(),
+            previous,
         )
         .await;
         let mut current = self
@@ -123,8 +125,13 @@ impl ConfigManager {
             };
         }
 
-        self.replace_managed_config_loader(auth_manager, &owner.config, revision)
-            .await
+        self.replace_managed_config_loader(
+            auth_manager,
+            &owner.config,
+            revision,
+            /*previous*/ None,
+        )
+        .await
     }
 
     pub(crate) async fn ensure_imported_account_policy(

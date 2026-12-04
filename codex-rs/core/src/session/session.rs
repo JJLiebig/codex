@@ -16,6 +16,7 @@ use crate::agents_md_manager::SessionInstructions;
 use crate::config::ConstraintError;
 use crate::environment_selection::ThreadEnvironments;
 use crate::environment_selection::TurnEnvironmentSnapshot;
+use crate::guardian_review::PreserveReviewWrites;
 use crate::hook_mcp_executor::CoreHookMcpExecutor;
 use crate::mcp_tool_call::McpToolApprovalContext;
 use crate::responses_metadata::CodexResponsesMetadata;
@@ -76,6 +77,9 @@ pub(crate) struct Session {
     pub(crate) context_ids: ThreadContextIds,
     pub(crate) agent_runtime: AgentRuntimeServices,
     pub(crate) outcome_reporting: Option<AgentOutcomeReporting>,
+    pub(super) command_approval_publications: TaskTracker,
+    /// Finish saving review evidence even if the turn that recorded it is interrupted.
+    pub(super) preserve_review_writes: bool,
     pub(crate) installation_id: String,
     pub(super) tx_event: Sender<Event>,
     /// Installed by Guardian before its first review; forwards items and cancellation without
@@ -87,7 +91,7 @@ pub(crate) struct Session {
     pub(super) initial_context_publication: Semaphore,
     /// Orders accepted settings commits and their persisted events with compaction checkpoints.
     /// Keep this separate from `state` so storage I/O does not block runtime state access.
-    pub(super) thread_settings_persistence: Semaphore,
+    pub(super) thread_settings_persistence: Arc<Semaphore>,
     pub(super) code_mode_message_tasks: CodeModeMessageTasks,
     /// Serializes rebuild/apply cycles for the running proxy; each cycle
     /// rebuilds from the current SessionState while holding this lock.
@@ -108,7 +112,7 @@ pub(crate) struct Session {
     pub(crate) mcp_tool_approval_metadata: std::sync::Mutex<McpToolApprovalMetadataMap>,
     pub(super) mcp_elicitation_reviewer_handle: OnceLock<codex_mcp::ElicitationReviewerHandle>,
     pub(super) mcp_elicitation_lifecycle_handle: OnceLock<codex_mcp::ElicitationLifecycle>,
-    pub(super) mcp_prewarm_tx: async_channel::Sender<()>,
+    pub(super) mcp_prewarm_tx: async_channel::Sender<Option<W3cTraceContext>>,
     pub(super) mcp_prewarm_shutdown: CancellationToken,
     pub(super) mcp_prewarm_task: std::sync::Mutex<Option<JoinHandle<()>>>,
     pub(crate) conversation: Arc<RealtimeConversationManager>,
@@ -218,6 +222,7 @@ impl SessionConfiguration {
                 .windows_sandbox_type_from_config(),
             use_legacy_landlock: self.use_legacy_landlock,
             exec_policy: None,
+            plugins: Default::default(),
             mcp_policy: None,
             network_policy: None,
             selected_capability_roots: Vec::new(),
@@ -333,6 +338,7 @@ impl SessionConfiguration {
         environment_selections: &[TurnEnvironmentSelection],
     ) -> ThreadSettingsSnapshot {
         ThreadSettingsSnapshot {
+            spawn_service_tier_override: self.step_settings.spawn_service_tier_override.clone(),
             model: self.step_settings.collaboration_mode.model().to_string(),
             model_provider_id: self.original_config_do_not_use.model_provider_id.clone(),
             service_tier: self.step_settings.service_tier.clone(),
@@ -829,6 +835,7 @@ impl Session {
         analytics_events_client: Option<AnalyticsEventsClient>,
         image_store: Arc<dyn AttachmentStore>,
         thread_store: Arc<dyn ThreadStore>,
+        create_preparation: Option<ThreadStoreCreatePreparation>,
         resume_preparation: Option<ThreadStoreResumePreparation>,
         parent_rollout_thread_trace: ThreadTraceContext,
         attestation_provider: Option<Arc<dyn AttestationProvider>>,
@@ -1110,7 +1117,8 @@ impl Session {
         {
             thread_extension_data.insert(crate::agent::helper_daybreak::Enrollment::Root);
         }
-        thread_extension_data.insert(crate::context::GuardianReviewEvidence::default());
+        let guardian_evidence = Arc::new(crate::context::GuardianReviewEvidence::default());
+        thread_extension_data.insert_arc(Arc::clone(&guardian_evidence));
         // Kick off independent async setup tasks in parallel to reduce startup latency.
         //
         // - initialize thread persistence with new or resumed session info
@@ -1184,13 +1192,30 @@ impl Session {
                                 Arc::clone(&thread_store),
                                 params,
                                 items,
+                                create_preparation,
                                 guard,
                             )
                             .await?
                         } else {
-                            guard
-                                .acquire(LiveThread::create(Arc::clone(&thread_store), params))
-                                .await?
+                            match create_preparation {
+                                Some(preparation) => {
+                                    guard
+                                        .acquire(LiveThread::create_with_preparation(
+                                            Arc::clone(&thread_store),
+                                            params,
+                                            preparation,
+                                        ))
+                                        .await?
+                                }
+                                None => {
+                                    guard
+                                        .acquire(LiveThread::create(
+                                            Arc::clone(&thread_store),
+                                            params,
+                                        ))
+                                        .await?
+                                }
+                            }
                         }
                     }
                     InitialHistory::Resumed(resumed_history) => {
@@ -1643,6 +1668,9 @@ impl Session {
                     retention,
                 ),
             );
+            state
+                .history
+                .attach_guardian_evidence_changes(Arc::downgrade(&guardian_evidence));
             if matches!(initial_history, InitialHistory::Resumed(_)) {
                 state.persisted_dynamic_tools = initial_history
                     .get_dynamic_tools()
@@ -1799,7 +1827,9 @@ impl Session {
                             mcp_runtime.restore_resource_origin_checkpoint(checkpoint);
                         }
                     }
-                    RolloutItem::EventMsg(event) => mcp_runtime.observe_event(event),
+                    RolloutItem::EventMsg { event, .. } => {
+                        mcp_runtime.observe_event(event);
+                    }
                     RolloutItem::DynamicToolsUpdated { .. }
                     | RolloutItem::SessionMeta(_)
                     | RolloutItem::ResponseItem(_)
@@ -1880,8 +1910,6 @@ impl Session {
                 };
             let executed_tool_calls =
                 crate::state::ExecutedToolCalls::new(&config.features, &initial_history);
-            let codex_responses_headers =
-                thread_extension_data.get::<crate::CodexResponsesHeaders>();
             // Ephemeral title requests use request-level effort even when managed settings
             // enable overrides. The client-supplied tag selects cache behavior, not permissions.
             let title_request = config.ephemeral
@@ -1923,6 +1951,11 @@ impl Session {
                 workspace_routing.as_ref().clone(),
                 extensions.model_request_contributors().to_vec(),
             )
+            .with_guardian_reply_rendering(
+                thread_extension_data
+                    .get::<crate::client::QuoteGuardianReplies>()
+                    .is_some(),
+            )
             .with_budget_policy(budget_policy.clone())
             .with_executed_tool_calls(executed_tool_calls.clone())
             .with_restored_history(matches!(
@@ -1937,7 +1970,7 @@ impl Session {
                 )
                 .or(fork_cache_key),
                 tx_event.clone(),
-                codex_responses_headers,
+                &thread_extension_data,
                 crate::cyber_access_program::ApiKeyCyberAccessPrograms::from_config(&config),
                 required_cyber_access_programs,
             );
@@ -2045,13 +2078,18 @@ impl Session {
                 context_ids,
                 agent_runtime,
                 outcome_reporting,
+                command_approval_publications: TaskTracker::new(),
+                preserve_review_writes: services
+                    .thread_extension_data
+                    .get::<PreserveReviewWrites>()
+                    .is_some(),
                 installation_id,
                 tx_event: tx_event.clone(),
                 parent_observer_event_tx: OnceLock::new(),
                 agent_status,
                 state: Mutex::new(state),
                 initial_context_publication: Semaphore::new(/*permits*/ 1),
-                thread_settings_persistence: Semaphore::new(/*permits*/ 1),
+                thread_settings_persistence: Arc::new(Semaphore::new(/*permits*/ 1)),
                 code_mode_message_tasks: CodeModeMessageTasks::default(),
                 managed_network_proxy_refresh_lock: Semaphore::new(/*permits*/ 1),
                 features: config.features.clone(),

@@ -7,7 +7,7 @@ unknown:
 
   Cache unknown
   ? for shortcuts
-  Cache:               Unknown (no reported cache usage this session)
+Cache: Unknown (no reported cache usage this session)
 cold:
 › Ask Codex to do anything
 
@@ -23,4 +23,4 @@ hit:
 
   Cache 88.9%
   ? for shortcuts
-  Cache:               72.7% of reported input this session
+Cache: 72.7% of reported input this session

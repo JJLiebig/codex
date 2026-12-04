@@ -81,6 +81,7 @@ where
         config.auth_config(),
         Some(account_id),
         config.config_layer_stack.requirements_toml(),
+        bundle.config_server_resolution(),
     )
     .await
     {

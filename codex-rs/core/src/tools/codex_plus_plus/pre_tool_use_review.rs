@@ -52,7 +52,7 @@ impl PreToolUseApprovalReceipt {
         reviewed_action_truncated: bool,
     ) -> Self {
         Self {
-            call_id: invocation.call_id.clone(),
+            call_id: invocation.call_id.to_string(),
             payload: invocation.payload.clone(),
             execution_target,
             reviewed_action_truncated,
@@ -83,7 +83,7 @@ pub(crate) fn review<'a>(
 ) -> BoxFuture<'a, Result<PreToolUseApprovalReceipt, String>> {
     Box::pin(async move {
         let request = GuardianApprovalRequest::PreToolUse {
-            id: invocation.call_id.clone(),
+            id: invocation.call_id.to_string(),
             tool_name: payload.tool_name.name().to_string(),
             tool_input: payload.tool_input.clone(),
             execution_target: payload
