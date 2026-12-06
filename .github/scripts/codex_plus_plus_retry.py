@@ -23,50 +23,9 @@ def github_api(path, *, method="GET", paginate=False):
     return json.loads(result.stdout) if result.stdout.strip() else None
 
 
-def retry_latest(api, repository, now):
-    root = f"repos/{repository}"
-    workflow = api(f"{root}/actions/workflows/{WORKFLOW}")
-    cutoff = now - timedelta(days=1)
-    since = cutoff.strftime("%Y-%m-%dT%H:%M:%SZ")
+def latest_jobs(api, root, run_id):
     pages = api(
-        f"{root}/actions/workflows/{workflow['id']}/runs"
-        f"?event=push&created=%3E{since}&per_page=100",
-        paginate=True,
-    )
-    candidates = []
-    for page in pages:
-        for run in page["workflow_runs"]:
-            match = TAG.fullmatch(run["head_branch"] or "")
-            if (
-                match
-                and run["event"] == "push"
-                and run["workflow_id"] == workflow["id"]
-                and cutoff < datetime.fromisoformat(run["created_at"]) <= now
-            ):
-                candidates.append((tuple(map(int, match.groups())), run["id"], run))
-    if not candidates:
-        return {"status": "skipped", "reason": "no recent tag release"}
-    for _, _, run in sorted(candidates, reverse=True):
-        try:
-            commit = api(f"{root}/commits/{run['head_branch']}")
-        except subprocess.CalledProcessError as error:
-            missing_ref = "(HTTP 422)" in error.stderr and (
-                "No commit found for SHA:" in error.stderr
-            )
-            if "(HTTP 404)" not in error.stderr and not missing_ref:
-                raise
-            continue
-        if commit["sha"] == run["head_sha"]:
-            break
-    else:
-        return {"status": "skipped", "reason": "release tags no longer match sources"}
-    if run["status"] != "completed":
-        return {"status": "skipped", "reason": "latest release still active"}
-    # Three extra run attempts total, shared by all macOS jobs.
-    if run["run_attempt"] >= 4:
-        return {"status": "skipped", "reason": "three extra attempts exhausted"}
-    pages = api(
-        f"{root}/actions/runs/{run['id']}/jobs?filter=all&per_page=100",
+        f"{root}/actions/runs/{run_id}/jobs?filter=all&per_page=100",
         paginate=True,
     )
     # A targeted rerun can omit the untouched sibling from its new attempt.
@@ -79,6 +38,64 @@ def retry_latest(api, repository, now):
                 previous["id"],
             ):
                 jobs[job["name"]] = job
+    return jobs
+
+
+def retry_latest(api, repository, now):
+    root = f"repos/{repository}"
+    workflow = api(f"{root}/actions/workflows/{WORKFLOW}")
+    cutoff = now - timedelta(days=1)
+    since = cutoff.strftime("%Y-%m-%dT%H:%M:%SZ")
+    pages = api(
+        f"{root}/actions/workflows/{workflow['id']}/runs"
+        f"?created=%3E{since}&per_page=100",
+        paginate=True,
+    )
+    candidates = []
+    for page in pages:
+        for run in page["workflow_runs"]:
+            tag = run["head_branch"] or ""
+            match = TAG.fullmatch(tag)
+            full_build = run["event"] == "push" or (
+                run["event"] == "workflow_dispatch"
+                and run.get("display_title") == f"Build Codex++ at refs/tags/{tag}"
+            )
+            if (
+                match
+                and full_build
+                and run["workflow_id"] == workflow["id"]
+                and cutoff < datetime.fromisoformat(run["created_at"]) <= now
+            ):
+                candidates.append((tuple(map(int, match.groups())), run["id"], run))
+    if not candidates:
+        return {"status": "skipped", "reason": "no recent tag release"}
+    for _, _, run in sorted(candidates, reverse=True):
+        try:
+            commit = api(f"{root}/commits/refs/tags/{run['head_branch']}")
+        except subprocess.CalledProcessError as error:
+            missing_ref = "(HTTP 422)" in error.stderr and (
+                "No commit found for SHA:" in error.stderr
+            )
+            if "(HTTP 404)" not in error.stderr and not missing_ref:
+                raise
+            continue
+        if commit["sha"] != run["head_sha"]:
+            continue
+        if run["status"] != "completed":
+            return {"status": "skipped", "reason": "latest release still active"}
+        jobs = None
+        if run["event"] == "workflow_dispatch":
+            jobs = latest_jobs(api, root, run["id"])
+            if jobs.get("prepare", {}).get("conclusion") != "success":
+                continue
+        break
+    else:
+        return {"status": "skipped", "reason": "no prepared build matches its release tag"}
+    # Three extra run attempts total, shared by all macOS jobs.
+    if run["run_attempt"] >= 4:
+        return {"status": "skipped", "reason": "three extra attempts exhausted"}
+    if jobs is None:
+        jobs = latest_jobs(api, root, run["id"])
     if any(job["status"] != "completed" for job in jobs.values()):
         return {"status": "skipped", "reason": "jobs still active"}
     if any(
