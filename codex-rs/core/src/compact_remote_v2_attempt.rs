@@ -196,7 +196,7 @@ pub(super) async fn run_remote_compact_v2_attempt(
         || compaction_model == "gpt-5.4-nano"
         || compaction_model.starts_with("gpt-5.4-nano-");
     let mut prompt = Arc::new(Prompt {
-        input: crate::codex_plus_plus::quiet_updates::adapt_input(input, step_context),
+        input,
         tools: if tools_in_history {
             tool_router
                 .model_visible_specs()
