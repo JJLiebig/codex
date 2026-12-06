@@ -48,6 +48,7 @@ class FakeGitHub:
             job("build-macos / app", 40, "cancelled"),
             job("build-macos / build", 50, "skipped"),
         ]
+        self.jobs_by_run = {}
         self.annotations = {
             identifier: [
                 [
@@ -80,7 +81,9 @@ class FakeGitHub:
             return {"sha": commit}
         if "/jobs?filter=all&" in path:
             assert paginate
-            return [{"jobs": self.jobs[:2]}, {"jobs": self.jobs[2:]}]
+            run_id = int(path.split("/")[-2])
+            jobs = self.jobs_by_run.get(run_id, self.jobs)
+            return [{"jobs": jobs[:2]}, {"jobs": jobs[2:]}]
         if "/annotations?" in path:
             assert paginate
             return self.annotations[int(path.split("/")[-2])]
@@ -102,7 +105,7 @@ class RetryTest(unittest.TestCase):
         )
         self.assertEqual(api.posts, [f"{ROOT}/actions/runs/100/rerun-failed-jobs"])
 
-    def test_retries_manual_tag_build_after_recovery_and_rejected_dispatches(self):
+    def test_retries_prepared_manual_tag_build_after_failed_dispatches(self):
         api = FakeGitHub()
         build = api.runs[0]
         build.update(
@@ -121,8 +124,11 @@ class RetryTest(unittest.TestCase):
                     event="workflow_dispatch",
                     display_title="Invalid Codex++ release dispatch",
                 ),
+                {**build, "id": 103},
             ]
         )
+        api.jobs.append(job("prepare", 5))
+        api.jobs_by_run[103] = [job("prepare", 105, "failure")]
         self.assertEqual(self.run_controller(api)["run"], 100)
         self.assertEqual(api.posts, [f"{ROOT}/actions/runs/100/rerun-failed-jobs"])
 

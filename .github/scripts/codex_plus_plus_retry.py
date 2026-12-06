@@ -23,6 +23,24 @@ def github_api(path, *, method="GET", paginate=False):
     return json.loads(result.stdout) if result.stdout.strip() else None
 
 
+def latest_jobs(api, root, run_id):
+    pages = api(
+        f"{root}/actions/runs/{run_id}/jobs?filter=all&per_page=100",
+        paginate=True,
+    )
+    # A targeted rerun can omit the untouched sibling from its new attempt.
+    jobs = {}
+    for page in pages:
+        for job in page["jobs"]:
+            previous = jobs.get(job["name"])
+            if previous is None or (job["run_attempt"], job["id"]) > (
+                previous["run_attempt"],
+                previous["id"],
+            ):
+                jobs[job["name"]] = job
+    return jobs
+
+
 def retry_latest(api, repository, now):
     root = f"repos/{repository}"
     workflow = api(f"{root}/actions/workflows/{WORKFLOW}")
@@ -61,29 +79,23 @@ def retry_latest(api, repository, now):
             if "(HTTP 404)" not in error.stderr and not missing_ref:
                 raise
             continue
-        if commit["sha"] == run["head_sha"]:
-            break
+        if commit["sha"] != run["head_sha"]:
+            continue
+        if run["status"] != "completed":
+            return {"status": "skipped", "reason": "latest release still active"}
+        jobs = None
+        if run["event"] == "workflow_dispatch":
+            jobs = latest_jobs(api, root, run["id"])
+            if jobs.get("prepare", {}).get("conclusion") != "success":
+                continue
+        break
     else:
-        return {"status": "skipped", "reason": "release tags no longer match sources"}
-    if run["status"] != "completed":
-        return {"status": "skipped", "reason": "latest release still active"}
+        return {"status": "skipped", "reason": "no prepared build matches its release tag"}
     # Three extra run attempts total, shared by all macOS jobs.
     if run["run_attempt"] >= 4:
         return {"status": "skipped", "reason": "three extra attempts exhausted"}
-    pages = api(
-        f"{root}/actions/runs/{run['id']}/jobs?filter=all&per_page=100",
-        paginate=True,
-    )
-    # A targeted rerun can omit the untouched sibling from its new attempt.
-    jobs = {}
-    for page in pages:
-        for job in page["jobs"]:
-            previous = jobs.get(job["name"])
-            if previous is None or (job["run_attempt"], job["id"]) > (
-                previous["run_attempt"],
-                previous["id"],
-            ):
-                jobs[job["name"]] = job
+    if jobs is None:
+        jobs = latest_jobs(api, root, run["id"])
     if any(job["status"] != "completed" for job in jobs.values()):
         return {"status": "skipped", "reason": "jobs still active"}
     if any(
