@@ -30,16 +30,21 @@ def retry_latest(api, repository, now):
     since = cutoff.strftime("%Y-%m-%dT%H:%M:%SZ")
     pages = api(
         f"{root}/actions/workflows/{workflow['id']}/runs"
-        f"?event=push&created=%3E{since}&per_page=100",
+        f"?created=%3E{since}&per_page=100",
         paginate=True,
     )
     candidates = []
     for page in pages:
         for run in page["workflow_runs"]:
-            match = TAG.fullmatch(run["head_branch"] or "")
+            tag = run["head_branch"] or ""
+            match = TAG.fullmatch(tag)
+            full_build = run["event"] == "push" or (
+                run["event"] == "workflow_dispatch"
+                and run.get("display_title") == f"Build Codex++ at refs/tags/{tag}"
+            )
             if (
                 match
-                and run["event"] == "push"
+                and full_build
                 and run["workflow_id"] == workflow["id"]
                 and cutoff < datetime.fromisoformat(run["created_at"]) <= now
             ):
@@ -48,7 +53,7 @@ def retry_latest(api, repository, now):
         return {"status": "skipped", "reason": "no recent tag release"}
     for _, _, run in sorted(candidates, reverse=True):
         try:
-            commit = api(f"{root}/commits/{run['head_branch']}")
+            commit = api(f"{root}/commits/refs/tags/{run['head_branch']}")
         except subprocess.CalledProcessError as error:
             missing_ref = "(HTTP 422)" in error.stderr and (
                 "No commit found for SHA:" in error.stderr

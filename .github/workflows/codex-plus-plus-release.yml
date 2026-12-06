@@ -1,14 +1,19 @@
 name: Codex++ release
+run-name: >-
+  ${{ github.event_name == 'workflow_dispatch'
+      && (inputs.source_run_id && format('Recover Codex++ from run {0}', inputs.source_run_id)
+          || format('Build Codex++ at {0}', github.ref))
+      || '' }}
 
 on:
   workflow_dispatch:
     inputs:
       source_run_id:
-        description: Failed Codex++ release workflow run to recover
-        required: true
+        description: Failed release run to recover (leave blank to build from the selected tag)
+        required: false
         type: string
       release_tag:
-        description: Existing Codex++ release tag owned by the source run
+        description: Selected Codex++ release tag, or the tag of the run being recovered
         required: true
         type: string
   push:
@@ -52,14 +57,15 @@ jobs:
           INPUT_SOURCE_RUN_ID: ${{ inputs.source_run_id }}
         run: |
           set -euo pipefail
+          release_tag="$GITHUB_REF_NAME"
+          source_run_id="$GITHUB_RUN_ID"
+          recovery=false
           if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" ]]; then
             release_tag="$INPUT_RELEASE_TAG"
-            source_run_id="$INPUT_SOURCE_RUN_ID"
-            recovery=true
-          else
-            release_tag="$GITHUB_REF_NAME"
-            source_run_id="$GITHUB_RUN_ID"
-            recovery=false
+            if [[ -n "$INPUT_SOURCE_RUN_ID" ]]; then
+              source_run_id="$INPUT_SOURCE_RUN_ID"
+              recovery=true
+            fi
           fi
 
           [[ "$source_run_id" =~ ^[0-9]+$ ]] || {
@@ -67,11 +73,20 @@ jobs:
             exit 1
           }
           version="${release_tag#codex-plus-plus-v}"
-          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+-fork\.[0-9]+$ ]] || {
+          [[ "$release_tag" == codex-plus-plus-v* && "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+-fork\.[0-9]+$ ]] || {
             echo "Invalid Codex++ release tag: ${release_tag}"
             exit 1
           }
 
+          if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" ]]; then
+            tag_sha="$(gh api "repos/${GITHUB_REPOSITORY}/commits/refs/tags/${release_tag}" --jq .sha)"
+            if [[ "$recovery" == "false" && ( "$GITHUB_REF" != "refs/tags/$release_tag" || "$GITHUB_SHA" != "$tag_sha" ) ]]; then
+              echo "Select the release tag ${release_tag} at ${tag_sha} to start a new build"
+              exit 1
+            fi
+          fi
+
+          run_sha="$GITHUB_SHA"
           if [[ "$recovery" == "true" ]]; then
             workflow_id="$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/codex-plus-plus-release.yml" --jq .id)"
             run="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${source_run_id}")"
@@ -79,14 +94,18 @@ jobs:
             run_status="$(jq -r .status <<<"$run")"
             run_conclusion="$(jq -r .conclusion <<<"$run")"
             run_event="$(jq -r .event <<<"$run")"
+            run_title="$(jq -r .display_title <<<"$run")"
             run_tag="$(jq -r .head_branch <<<"$run")"
             run_sha="$(jq -r .head_sha <<<"$run")"
-            tag_sha="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${release_tag}" --jq .sha)"
-            [[ "$run_workflow_id" == "$workflow_id" && "$run_status" == "completed" && "$run_conclusion" == "failure" && "$run_event" == "push" && "$run_tag" == "$release_tag" && "$run_sha" == "$tag_sha" ]] || {
+            if [[ "$run_event" != "push" && ( "$run_event" != "workflow_dispatch" || "$run_title" != "Build Codex++ at refs/tags/$release_tag" ) ]]; then
+              echo "Run ${source_run_id} did not start a full Codex++ release build"
+              exit 1
+            fi
+            [[ "$run_workflow_id" == "$workflow_id" && "$run_status" == "completed" && "$run_conclusion" == "failure" && "$run_tag" == "$release_tag" && "$run_sha" == "$tag_sha" ]] || {
               echo "Run ${source_run_id} is not a failed Codex++ release for ${release_tag} at ${tag_sha}"
               exit 1
             }
-            workspace_manifest="$(gh api --method GET "repos/${GITHUB_REPOSITORY}/contents/codex-rs/Cargo.toml" -f "ref=${release_tag}" --jq .content | base64 --decode)"
+            workspace_manifest="$(gh api --method GET "repos/${GITHUB_REPOSITORY}/contents/codex-rs/Cargo.toml" -f "ref=${run_sha}" --jq .content | base64 --decode)"
           else
             workspace_manifest="$(cat codex-rs/Cargo.toml)"
           fi
@@ -98,7 +117,7 @@ jobs:
             exit 1
           }
 
-          echo "source_sha=${run_sha:-$GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+          echo "source_sha=$run_sha" >> "$GITHUB_OUTPUT"
           echo "recovery=$recovery" >> "$GITHUB_OUTPUT"
           echo "release_tag=$release_tag" >> "$GITHUB_OUTPUT"
           echo "source_run_id=$source_run_id" >> "$GITHUB_OUTPUT"
