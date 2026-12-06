@@ -102,19 +102,26 @@ class RetryTest(unittest.TestCase):
         )
         self.assertEqual(api.posts, [f"{ROOT}/actions/runs/100/rerun-failed-jobs"])
 
-    def test_retries_a_manual_tag_build_even_after_a_recovery_dispatch(self):
+    def test_retries_manual_tag_build_after_recovery_and_rejected_dispatches(self):
         api = FakeGitHub()
         build = api.runs[0]
         build.update(
             event="workflow_dispatch",
             display_title=f"Build Codex++ at refs/tags/{build['head_branch']}",
         )
-        api.runs.append(
-            source_run(
-                id=101,
-                event="workflow_dispatch",
-                display_title="Recover Codex++ from run 100",
-            )
+        api.runs.extend(
+            [
+                source_run(
+                    id=101,
+                    event="workflow_dispatch",
+                    display_title="Recover Codex++ from run 100",
+                ),
+                source_run(
+                    id=102,
+                    event="workflow_dispatch",
+                    display_title="Invalid Codex++ release dispatch",
+                ),
+            ]
         )
         self.assertEqual(self.run_controller(api)["run"], 100)
         self.assertEqual(api.posts, [f"{ROOT}/actions/runs/100/rerun-failed-jobs"])

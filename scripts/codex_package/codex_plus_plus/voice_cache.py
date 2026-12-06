@@ -8,6 +8,7 @@ from urllib.parse import quote
 
 
 def find_cache(repository: str, name: str, current_run: int) -> int | None:
+    build_workflow = f"{repository}/.github/workflows/codex-plus-plus-build.yml"
     pages = json.loads(
         subprocess.check_output(
             [
@@ -34,11 +35,26 @@ def find_cache(repository: str, name: str, current_run: int) -> int | None:
                     text=True,
                 )
             )
+            tag = run["head_branch"] or ""
             if (
-                run["event"] == "push"
-                and run["path"] == ".github/workflows/codex-plus-plus-release.yml"
-                and run["conclusion"] == "success"
-                and (run["head_branch"] or "").startswith("codex-plus-plus-v")
+                run["path"] != ".github/workflows/codex-plus-plus-release.yml"
+                or run["conclusion"] != "success"
+                or not tag.startswith("codex-plus-plus-v")
+            ):
+                continue
+            if run["event"] == "push":
+                return run_id
+
+            # Use GitHub's reusable-build provenance to confirm the dispatch ran on the tag.
+            tag_ref = f"refs/tags/{tag}"
+            if (
+                run["event"] == "workflow_dispatch"
+                and run.get("display_title") == f"Build Codex++ at {tag_ref}"
+                and any(
+                    workflow["ref"] == tag_ref
+                    and workflow["path"] == f"{build_workflow}@{run['head_sha']}"
+                    for workflow in run.get("referenced_workflows") or ()
+                )
             ):
                 return run_id
     return None

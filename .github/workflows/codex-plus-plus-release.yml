@@ -2,7 +2,9 @@ name: Codex++ release
 run-name: >-
   ${{ github.event_name == 'workflow_dispatch'
       && (inputs.source_run_id && format('Recover Codex++ from run {0}', inputs.source_run_id)
-          || format('Build Codex++ at {0}', github.ref))
+          || (github.ref == format('refs/tags/{0}', inputs.release_tag)
+              && format('Build Codex++ at refs/tags/{0}', inputs.release_tag))
+          || 'Invalid Codex++ release dispatch')
       || '' }}
 
 on:
