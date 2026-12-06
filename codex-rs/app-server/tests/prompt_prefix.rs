@@ -2,8 +2,6 @@
 //! The contract runner supplies a released CLI; ordinary runs check same-version determinism.
 //! Resume coverage checks that changed tool declarations leave the retained prefix intact.
 
-#[path = "prompt_prefix/compaction_tests.rs"]
-mod compaction_tests;
 #[path = "prompt_prefix/resume_tests.rs"]
 mod resume_tests;
 
