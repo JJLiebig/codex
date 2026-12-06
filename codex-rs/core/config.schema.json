@@ -8397,10 +8397,6 @@
       "description": "Legacy fallback for `tui.disable_paste_burst`. Prefer the setting under `[tui]`.",
       "type": "boolean"
     },
-    "disable_unnecessary_updates": {
-      "description": "Suppress time-driven progress updates; enabled by default.",
-      "type": "boolean"
-    },
     "experimental_compact_prompt_file": {
       "$ref": "#/definitions/AbsolutePathBuf"
     },
@@ -9239,10 +9235,6 @@
         }
       ],
       "description": "Goal-related settings."
-    },
-    "gpt_6_2_task_guidance": {
-      "description": "Add task guidance to model-supplied GPT-6.2 Sol and Astra prompts.",
-      "type": "boolean"
     },
     "hide_agent_reasoning": {
       "default": false,

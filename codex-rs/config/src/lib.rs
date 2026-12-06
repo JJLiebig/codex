@@ -104,8 +104,6 @@ pub use codex_plus_plus::ModelCapacityRetryMode;
 pub use codex_plus_plus::ToolActivityPresentation;
 pub use codex_plus_plus::WeeklyUsageWindowAutoStart;
 pub use codex_plus_plus::codex_plus_plus_dcg_nux_shown;
-pub use codex_plus_plus::disable_unnecessary_updates;
-pub use codex_plus_plus::gpt_6_2_task_guidance;
 pub use codex_protocol::config_types::ProfileV2Name;
 pub use codex_protocol::config_types::ProfileV2NameParseError;
 pub use codex_protocol::config_types::ToolExposureSurface;
