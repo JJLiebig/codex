@@ -299,6 +299,10 @@ async fn run_compact_task_inner_impl(
         &[initial_input_for_turn.into()],
         turn_context.model_info().truncation_policy.into(),
     );
+    let (has_pending_herdr_mail, can_trim) = crate::codex_plus_plus::herdr_mail::local_retry_filter(
+        history.annotated_items(),
+        turn_context.herdr_mail_enabled,
+    );
     let mut fallback_instructions = sess.get_prompt_base_instructions().await;
     if let Some(text) = history
         .raw_items()
@@ -369,14 +373,20 @@ async fn run_compact_task_inner_impl(
                 break response;
             }
             Err(e) if matches!(e.details(), CodexErrorDetails::ContextWindowExceeded) => {
-                if turn_input_len > 1 {
-                    // Trim from the beginning to preserve cache (prefix-based) and keep recent messages intact.
+                if turn_input_len > 1 && history.remove_first_item_matching(&can_trim) {
                     error!(
-                        "Context window exceeded while compacting; removing oldest history item. Error: {e}"
+                        "Context window exceeded while compacting; removing oldest eligible history item. Error: {e}"
                     );
-                    history.remove_first_item();
                     retries = 0;
                     continue;
+                }
+                if has_pending_herdr_mail {
+                    sess.send_event(
+                        &turn_context,
+                        EventMsg::Warning(codex_protocol::protocol::WarningEvent {
+                            message: "Herdr mail is still pending. Shorten it or switch to a model with a larger context window.".into(),
+                        }),
+                    ).await;
                 }
                 sess.set_total_tokens_full(turn_context.as_ref()).await;
                 return Err(e);

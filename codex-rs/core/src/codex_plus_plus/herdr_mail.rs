@@ -82,6 +82,33 @@ pub(crate) fn is_mail(envelope: &ResponseItemEnvelope, legacy_enabled: bool) -> 
         && legacy_text(&envelope.item).is_some_and(|text| herdr_mail::parse(text).is_some())
 }
 
+fn pending_mail(
+    history: &[ResponseItemEnvelope],
+    legacy_enabled: bool,
+) -> impl Fn(&ResponseItemEnvelope) -> bool + use<> {
+    let sampled_through = crate::context_manager::sampled_through(history);
+    move |item| {
+        history_sequence(item).is_none_or(|sequence| sequence > sampled_through)
+            && is_mail(item, legacy_enabled)
+    }
+}
+
+/// Preserve pending mail and the final compaction prompt while retrying a rejected request.
+pub(crate) fn local_retry_filter(
+    history: &[ResponseItemEnvelope],
+    legacy_enabled: bool,
+) -> (bool, impl Fn(&ResponseItemEnvelope) -> bool + use<>) {
+    let pending = pending_mail(history, legacy_enabled);
+    let has_pending = history.iter().any(&pending);
+    let prompt = history
+        .last()
+        .and_then(history_sequence)
+        .filter(|_| has_pending);
+    (has_pending, move |item| {
+        prompt.is_none_or(|prompt| Some(prompt) != history_sequence(item)) && !pending(item)
+    })
+}
+
 /// Keep complete, unsampled deliveries even if the compactor trimmed its input
 /// or consumed the ordinary quote budget. The caller holds the history lock.
 pub(crate) fn restore_pending_mail(
@@ -89,15 +116,14 @@ pub(crate) fn restore_pending_mail(
     history: &[ResponseItemEnvelope],
     legacy_enabled: bool,
 ) {
-    let sampled_through = crate::context_manager::sampled_through(history);
+    let pending = pending_mail(history, legacy_enabled);
     let retained_sequences: std::collections::BTreeSet<_> =
         retained.iter().filter_map(history_sequence).collect();
     let mut pending = history
         .iter()
         .filter(|item| {
-            history_sequence(item).is_none_or(|sequence| {
-                sequence > sampled_through && !retained_sequences.contains(&sequence)
-            }) && is_mail(item, legacy_enabled)
+            pending(item)
+                && history_sequence(item).is_none_or(|seq| !retained_sequences.contains(&seq))
         })
         .peekable();
     let Some(first) = pending.peek() else {

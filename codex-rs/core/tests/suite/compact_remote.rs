@@ -442,21 +442,7 @@ async fn herdr_mail_keeps_the_prefix_until_compaction_and_carries_pending_mail_w
         ],
     )
     .await;
-    let builder = || {
-        test_codex()
-            .with_auth(CodexAuth::create_dummy_chatgpt_auth_for_testing())
-            .with_config(move |config| {
-                if !remote {
-                    config.model_provider.capabilities =
-                        Some(codex_model_provider_info::ModelProviderCapabilities {
-                            remote_compaction: Some(
-                                codex_model_provider_info::RemoteCompactionSupport::Unsupported,
-                            ),
-                            ..Default::default()
-                        });
-                }
-            })
-    };
+    let builder = || herdr_mail_test_builder(remote);
     let initial = builder().build_with_auto_env(&server).await?;
     initial.submit_text_turn(ordinary).await?;
     initial.submit_text_turn(legacy).await?;
@@ -611,6 +597,144 @@ async fn herdr_mail_keeps_the_prefix_until_compaction_and_carries_pending_mail_w
         );
     }
     assert!(messages(after_resume).starts_with(&messages(checkpoint)));
+    Ok(())
+}
+
+fn herdr_mail_test_builder(remote: bool) -> TestCodexBuilder {
+    test_codex()
+        .with_auth(CodexAuth::create_dummy_chatgpt_auth_for_testing())
+        .with_config(move |config| {
+            if !remote {
+                config.model_provider.capabilities =
+                    Some(codex_model_provider_info::ModelProviderCapabilities {
+                        remote_compaction: Some(
+                            codex_model_provider_info::RemoteCompactionSupport::Unsupported,
+                        ),
+                        ..Default::default()
+                    });
+            }
+        })
+}
+
+#[test_case(false; "combined_prompt_fits_after_trimming")]
+#[test_case(true; "pending_mail_never_fits")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_compaction_retries_without_discarding_rejected_herdr_mail(
+    mail_does_not_fit: bool,
+) -> Result<()> {
+    use codex_protocol::codex_plus_plus::herdr_mail;
+    use codex_protocol::items::TurnItem;
+    use codex_protocol::turn_input::TurnInput;
+
+    skip_if_no_network!(Ok(()));
+    let server = wiremock::MockServer::start().await;
+    let earlier = "Earlier human context to trim on retry";
+    let mail = "<hc from=\"t4 worker\">Keep this exact pending delivery.</hc>";
+    let body = "Keep this exact pending delivery.";
+    let mock = responses::mount_response_handler(&server, move |request| {
+        if request.body_contains_text(body)
+            && (mail_does_not_fit || request.body_contains_text(earlier))
+        {
+            ResponseTemplate::new(/*s*/ 400).set_body_json(json!({
+                "error": {
+                    "type": "invalid_request_error",
+                    "code": "context_length_exceeded",
+                    "message": "Your input exceeds the context window of this model.",
+                    "param": "input",
+                },
+            }))
+        } else {
+            responses::sse_response(sse(vec![
+                responses::ev_assistant_message("summary", "summary"),
+                responses::ev_completed("response"),
+            ]))
+        }
+    })
+    .await;
+
+    let test = herdr_mail_test_builder(/*remote*/ false)
+        .build_with_auto_env(&server)
+        .await?;
+    test.submit_text_turn(earlier).await?;
+    test.codex
+        .start_turn_if_idle(TurnInputRequest::new(TurnInput::UserInput {
+            content: vec![UserInput::Text {
+                text: mail.into(),
+                text_elements: Vec::new(),
+            }],
+            client_id: Some(format!(
+                "{}{}",
+                herdr_mail::CLIENT_ID_PREFIX,
+                uuid::Uuid::new_v4()
+            )),
+        }))
+        .await?;
+    wait_for_turn_complete(&test.codex).await;
+    let before_compact = mock.requests().len();
+    assert_eq!(
+        before_compact, 2,
+        "normal inference must stop after provider rejection"
+    );
+
+    test.codex.submit(Op::Compact).await?;
+    if mail_does_not_fit {
+        let guidance = wait_for_event_match(&test.codex, |event| match event {
+            EventMsg::Warning(warning) if warning.message.contains("Herdr mail") => {
+                Some(Ok(warning.message.clone()))
+            }
+            EventMsg::TurnComplete(_) => Some(Err(anyhow::anyhow!(
+                "expected pending-mail recovery guidance"
+            ))),
+            _ => None,
+        })
+        .await?;
+        assert!(guidance.contains("Shorten it or switch"));
+        wait_for_event(&test.codex, |event| {
+            matches!(event, EventMsg::Error(error)
+            if error.codex_error_info == Some(CodexErrorInfo::ContextWindowExceeded))
+        })
+        .await;
+    }
+    wait_for_turn_complete(&test.codex).await;
+    test.codex.shutdown_and_wait().await?;
+
+    let requests = mock.requests();
+    let attempts = &requests[before_compact..];
+    assert!(
+        attempts.len() >= 2,
+        "compaction should retry without older history"
+    );
+    for attempt in attempts {
+        assert!(attempt.body_contains_text(codex_core::compact::SUMMARIZATION_PROMPT));
+        let deliveries = attempt.inputs_of_type("agent_message");
+        assert_eq!(deliveries.len(), 1);
+        assert_eq!(deliveries[0]["content"][0]["text"], body);
+    }
+    assert!(
+        attempts
+            .windows(2)
+            .all(|pair| pair[0].input().len() > pair[1].input().len())
+    );
+
+    let path = test
+        .session_configured
+        .rollout_path
+        .context("rollout path")?;
+    let rollout = fs::read_to_string(path)?
+        .lines()
+        .map(codex_rollout::parse_rollout_line)
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    assert_eq!(
+        rollout
+            .iter()
+            .any(|line| matches!(line.item, RolloutItem::Compacted(_))),
+        !mail_does_not_fit,
+        "an exhausted retry must not install a replacement window",
+    );
+    assert!(rollout.iter().any(|line| matches!(&line.item,
+        RolloutItem::EventMsg(EventMsg::ItemCompleted(event))
+            if matches!(&event.item, TurnItem::UserMessage(item) if item.message() == mail)
+    )));
     Ok(())
 }
 
