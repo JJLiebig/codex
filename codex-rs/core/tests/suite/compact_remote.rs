@@ -731,8 +731,8 @@ async fn local_compaction_retries_without_discarding_rejected_herdr_mail(
         !mail_does_not_fit,
         "an exhausted retry must not install a replacement window",
     );
-    assert!(rollout.iter().any(|line| matches!(&line.item,
-        RolloutItem::EventMsg(EventMsg::ItemCompleted(event))
+    assert!(rollout.iter().any(|line| matches!(line.item.event_msg(),
+        Some(EventMsg::ItemCompleted(event))
             if matches!(&event.item, TurnItem::UserMessage(item) if item.message() == mail)
     )));
     Ok(())
