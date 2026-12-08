@@ -585,7 +585,7 @@ async fn herdr_mail_preserves_prefixes_and_bounds_model_copies(remote: bool) -> 
     let saved = fs::read_to_string(path)?;
     assert!(saved.lines().any(|line| {
         codex_rollout::parse_rollout_line(line).is_ok_and(|line| {
-            matches!(line.item, RolloutItem::Compacted(item) if item.replacement_history
+            matches!(line.item, RolloutItem::Compacted(item) if item.replacement_history.as_ref()
             .is_some_and(|history| history.iter().any(|entry| {
                 entry.item.id().is_some_and(|id| id.to_string() == "msg_herdr-pending")
                     && entry.metadata.as_ref().is_some_and(|metadata| metadata.herdr_mail)
