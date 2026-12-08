@@ -383,10 +383,9 @@ async fn run_compact_task_inner_impl(
                 if has_pending_herdr_mail {
                     sess.send_event(
                         &turn_context,
-                        EventMsg::Warning(codex_protocol::protocol::WarningEvent {
-                            message: "Herdr mail is still pending. Rewind before the delivery and shorten it, or switch to a model with a larger context window.".into(),
-                        }),
-                    ).await;
+                        crate::codex_plus_plus::herdr_mail::overflow_warning(&turn_context),
+                    )
+                    .await;
                 }
                 sess.set_total_tokens_full(turn_context.as_ref()).await;
                 return Err(e);

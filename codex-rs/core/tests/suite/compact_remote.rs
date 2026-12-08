@@ -616,13 +616,16 @@ fn herdr_mail_test_builder(remote: bool) -> TestCodexBuilder {
         })
 }
 
-#[test_case(false; "combined_prompt_fits_after_trimming")]
-#[test_case(true; "pending_mail_never_fits")]
+#[test_case(false, ThreadHistoryMode::Legacy; "combined_prompt_fits_after_trimming")]
+#[test_case(true, ThreadHistoryMode::Legacy; "legacy_pending_mail_never_fits")]
+#[test_case(true, ThreadHistoryMode::Paginated; "paginated_pending_mail_never_fits")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn local_compaction_retries_without_discarding_rejected_herdr_mail(
     mail_does_not_fit: bool,
+    history_mode: ThreadHistoryMode,
 ) -> Result<()> {
     use codex_protocol::codex_plus_plus::herdr_mail;
+    use codex_protocol::items::TurnItem;
     use codex_protocol::turn_input::TurnInput;
 
     skip_if_no_network!(Ok(()));
@@ -652,6 +655,7 @@ async fn local_compaction_retries_without_discarding_rejected_herdr_mail(
     .await;
 
     let test = herdr_mail_test_builder(/*remote*/ false)
+        .with_history_mode(history_mode)
         .build_with_auto_env(&server)
         .await?;
     test.submit_text_turn(earlier).await?;
@@ -687,7 +691,11 @@ async fn local_compaction_retries_without_discarding_rejected_herdr_mail(
             _ => None,
         })
         .await?;
-        assert!(guidance.contains("Rewind before the delivery and shorten it"));
+        assert!(guidance.contains("larger context window"));
+        assert_eq!(
+            guidance.contains("Rewind"),
+            history_mode == ThreadHistoryMode::Paginated
+        );
         wait_for_event(&test.codex, |event| {
             matches!(event, EventMsg::Error(error)
             if error.codex_error_info == Some(CodexErrorInfo::ContextWindowExceeded))
@@ -730,9 +738,13 @@ async fn local_compaction_retries_without_discarding_rejected_herdr_mail(
         !mail_does_not_fit,
         "an exhausted retry must not install a replacement window",
     );
-    assert!(rollout.iter().any(|line| matches!(line.item.event_msg(),
-        Some(EventMsg::UserMessage(event)) if event.message == mail
-    )));
+    assert!(rollout.iter().any(|line| match line.item.event_msg() {
+        Some(EventMsg::UserMessage(event)) => event.message == mail,
+        Some(EventMsg::ItemCompleted(event)) => {
+            matches!(&event.item, TurnItem::UserMessage(item) if item.message() == mail)
+        }
+        _ => false,
+    }));
     Ok(())
 }
 

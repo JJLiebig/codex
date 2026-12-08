@@ -4,6 +4,11 @@ use codex_protocol::codex_plus_plus::herdr_mail;
 use codex_protocol::models::AgentMessageInputContent;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::ResponseItem;
+use codex_protocol::protocol::EventMsg;
+use codex_protocol::protocol::ThreadHistoryMode;
+use codex_protocol::protocol::WarningEvent;
+
+use crate::session::turn_context::TurnContext;
 
 pub(crate) fn enabled(client: Option<&str>, version: Option<&str>) -> bool {
     client == Some("codex-tui")
@@ -106,6 +111,17 @@ pub(crate) fn local_retry_filter(
         .filter(|_| has_pending);
     (has_pending, move |item| {
         prompt.is_none_or(|prompt| Some(prompt) != history_sequence(item)) && !pending(item)
+    })
+}
+
+pub(crate) fn overflow_warning(turn: &TurnContext) -> EventMsg {
+    let message = if turn.history_mode == ThreadHistoryMode::Paginated && !turn.config.ephemeral {
+        "Herdr mail is still pending. Rewind before the delivery and shorten it, or switch to a model with a larger context window."
+    } else {
+        "Herdr mail is still pending. Switch to a model with a larger context window."
+    };
+    EventMsg::Warning(WarningEvent {
+        message: message.into(),
     })
 }
 
