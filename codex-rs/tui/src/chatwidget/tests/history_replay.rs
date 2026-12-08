@@ -13,6 +13,33 @@ use codex_protocol::permissions::NetworkSandboxPolicy;
 use pretty_assertions::assert_eq;
 
 #[tokio::test]
+async fn herdr_sender_is_displayed_live_and_after_resume() {
+    let inputs = [codex_app_server_protocol::UserInput::Text {
+        text: "<hc from=\"remote/t12 reviewer\">Finished review.</hc>".to_owned(),
+        text_elements: Vec::new(),
+    }];
+    let client_id = "herdr-mail:00000000-0000-0000-0000-000000000001";
+    let mut rendered = Vec::new();
+    for replay in [false, true] {
+        let (mut chat, mut rx, _ops) = make_chatwidget_manual(/*model_override*/ None).await;
+        chat.on_committed_user_message(&inputs, Some(client_id), replay, "turn");
+        rendered.push(
+            drain_insert_history(&mut rx)
+                .into_iter()
+                .flatten()
+                .map(|line| line.to_string())
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
+    }
+    assert_eq!(rendered[0], rendered[1]);
+    insta::assert_snapshot!(rendered[0].trim(), @r"
+    › Herdr · remote/t12 reviewer
+      Finished review.
+    ");
+}
+
+#[tokio::test]
 async fn resumed_initial_messages_render_history() {
     let (mut chat, mut rx, _ops) = make_chatwidget_manual(/*model_override*/ None).await;
     chat.set_feature_enabled(Feature::CliDaybreak, /*enabled*/ false);

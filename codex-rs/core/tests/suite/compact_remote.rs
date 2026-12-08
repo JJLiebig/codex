@@ -246,13 +246,17 @@ fn is_retained_user_message(item: &ResponseItem, retained_text: &str) -> bool {
     )
 }
 
-fn annotate_retained_user_in_rollout(path: &Path, retained_text: &str) -> Result<()> {
+fn update_user_rollout_metadata(
+    path: &Path,
+    retained_text: &str,
+    update: impl FnOnce(&mut CodexHarnessMetadata),
+) -> Result<()> {
     let mut rollout = fs::read_to_string(path)?
         .lines()
         .filter(|line| !line.trim().is_empty())
         .map(codex_rollout::parse_rollout_line)
         .collect::<std::result::Result<Vec<_>, _>>()?;
-    rollout
+    let envelope = rollout
         .iter_mut()
         .find_map(|line| match &mut line.item {
             RolloutItem::ResponseItem(envelope)
@@ -262,8 +266,8 @@ fn annotate_retained_user_in_rollout(path: &Path, retained_text: &str) -> Result
             }
             _ => None,
         })
-        .context("persisted user response missing from rollout")?
-        .metadata = Some(CodexHarnessMetadata::default());
+        .context("persisted user response missing from rollout")?;
+    update(envelope.metadata.get_or_insert_default());
 
     let contents = rollout
         .iter()
@@ -353,7 +357,9 @@ async fn remote_compact_v2_retains_metadata_from_resumed_history() -> Result<()>
         .clone()
         .context("rollout path")?;
     initial.codex.shutdown_and_wait().await?;
-    annotate_retained_user_in_rollout(&rollout_path, retained_text)?;
+    update_user_rollout_metadata(&rollout_path, retained_text, |metadata| {
+        *metadata = CodexHarnessMetadata::default();
+    })?;
 
     let resumed = builder()
         .resume(&server, home, rollout_path.clone())
@@ -392,6 +398,271 @@ async fn remote_compact_v2_retains_metadata_from_resumed_history() -> Result<()>
     assert!(requests[2].body_contains_text("continue after compaction"));
 
     Ok(())
+}
+
+#[test_case(false; "local")]
+#[test_case(true; "remote")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn herdr_mail_preserves_prefixes_and_bounds_model_copies(remote: bool) -> Result<()> {
+    use codex_protocol::codex_plus_plus::herdr_mail;
+    use codex_protocol::turn_input::TurnInput;
+    use std::io::Write;
+
+    skip_if_no_network!(Ok(()));
+    let server = wiremock::MockServer::start().await;
+    let ordinary = "<hc from=\"t8\">A whole envelope retained as an ordinary instruction</hc>";
+    let legacy = "<hc from=\"t1 reporter\">Legacy worker report</hc>";
+    let author = "t2 reviewer";
+    let reach = "hc send t2 when done or stuck";
+    let body_bytes = 39_999 - author.len() - reach.len() - herdr_mail::RECIPIENT.len();
+    let exact = format!(
+        "{}{}",
+        "π".repeat(body_bytes / 2),
+        "x".repeat(body_bytes % 2)
+    );
+    let oversize = format!("Peer starts. {} Peer ends.", "复🧪".repeat(7_000));
+    let tagged = format!(
+        "<hc from=\"{author}\" reach=\"{reach}\">{exact}</hc>\n<hc from=\"t3 worker\">{oversize}</hc>\n<hc>t4 exited</hc>"
+    );
+    let pending_neighbor = format!("<hc>{exact}</hc>");
+    let pending =
+        format!("<hc from=\"t5 caller\">Pending old mail. {oversize}</hc>\n{pending_neighbor}");
+    let following = "An ordinary pending prompt after the legacy batch";
+    let response = |id: &str| {
+        sse(vec![
+            responses::ev_assistant_message(id, "acknowledged"),
+            responses::ev_completed(id),
+        ])
+    };
+    let compact = if remote {
+        sse(vec![
+            json!({"type": "response.output_item.done", "item": {
+                "type": "compaction", "encrypted_content": "HERDR_COMPACTION_CHECKPOINT",
+            }}),
+            responses::ev_completed("compact"),
+        ])
+    } else {
+        response("compact")
+    };
+    let mock = responses::mount_sse_sequence(
+        &server,
+        vec![
+            response("initial"),
+            response("legacy"),
+            response("peer"),
+            compact.clone(),
+            compact,
+            response("after"),
+            response("continue"),
+        ],
+    )
+    .await;
+    let builder = || herdr_mail_test_builder(remote).with_history_mode(ThreadHistoryMode::Legacy);
+    let initial = builder().build_with_auto_env(&server).await?;
+    initial
+        .codex
+        .start_turn_if_idle(TurnInputRequest::user_input(vec![
+            UserInput::Text {
+                text: ordinary.into(),
+                text_elements: Vec::new(),
+            },
+            UserInput::Skill {
+                name: "test-skill".into(),
+                path: initial.cwd.path().join("SKILL.md"),
+            },
+        ]))
+        .await?;
+    wait_for_turn_complete(&initial.codex).await;
+    initial.submit_text_turn(legacy).await?;
+    let home = initial.home.clone();
+    let path = initial
+        .session_configured
+        .rollout_path
+        .clone()
+        .context("rollout path")?;
+    initial.codex.shutdown_and_wait().await?;
+    update_user_rollout_metadata(&path, legacy, |metadata| metadata.herdr_mail = None)?;
+
+    let resumed = builder()
+        .resume(&server, home.clone(), path.clone())
+        .await?;
+    resumed
+        .codex
+        .start_turn_if_idle(TurnInputRequest::new(TurnInput::UserInput {
+            content: vec![UserInput::Text {
+                text: tagged.clone(),
+                text_elements: Vec::new(),
+            }],
+            client_id: Some(format!(
+                "{}{}",
+                herdr_mail::CLIENT_ID_PREFIX,
+                uuid::Uuid::new_v4()
+            )),
+        }))
+        .await?;
+    wait_for_turn_complete(&resumed.codex).await;
+    resumed.codex.shutdown_and_wait().await?;
+    let rollout = fs::read_to_string(&path)?;
+    assert!(rollout.lines().any(|line| matches!(
+        codex_rollout::parse_rollout_line(line).ok().as_ref().and_then(|line| line.item.event_msg()),
+        Some(EventMsg::UserMessage(event)) if event.message == tagged
+    )));
+    let last =
+        codex_rollout::parse_rollout_line(rollout.lines().last().context("last rollout line")?)?;
+    let line = |text, ordinal_offset, suffix| codex_history::RolloutLine {
+        timestamp: last.timestamp.clone(),
+        ordinal: last.ordinal.map(|ordinal| ordinal + ordinal_offset),
+        item: RolloutItem::ResponseItem(
+            ResponseItem::Message {
+                id: Some(codex_protocol::ResponseItemId::with_suffix("msg", suffix)),
+                role: "user".into(),
+                content: vec![input_text(text)],
+                phase: None,
+                status: None,
+                encrypted_content: None,
+                internal_chat_message_metadata_passthrough: None,
+            }
+            .into(),
+        ),
+    };
+    let pending_rollout = serde_json::to_string(&line(pending.clone(), 1, "herdr-pending"))?;
+    let following_rollout = serde_json::to_string(&line(following.into(), 2, "following"))?;
+    writeln!(
+        fs::OpenOptions::new().append(true).open(&path)?,
+        "{pending_rollout}\n{following_rollout}",
+    )?;
+    let resumed = builder()
+        .resume(&server, home.clone(), path.clone())
+        .await?;
+    resumed
+        .codex
+        .set_app_server_client_info(
+            Some("codex-tui".into()),
+            Some(format!("1.0.0{}", herdr_mail::CLIENT_VERSION_SUFFIX)),
+        )
+        .await?;
+    resumed.codex.submit(Op::Compact).await?;
+    wait_for_turn_complete(&resumed.codex).await;
+    resumed.codex.submit(Op::Compact).await?;
+    wait_for_turn_complete(&resumed.codex).await;
+    resumed.submit_text_turn("Continue after compact").await?;
+    resumed.codex.shutdown_and_wait().await?;
+    let resumed = builder().resume(&server, home, path.clone()).await?;
+    resumed.submit_text_turn("Continue after resume").await?;
+    resumed.codex.shutdown_and_wait().await?;
+
+    let requests = mock.requests();
+    let [
+        human,
+        legacy_turn,
+        first_peer,
+        compactor,
+        second_compactor,
+        checkpoint,
+        after_resume,
+    ] = requests.as_slice()
+    else {
+        anyhow::bail!("expected seven requests, got {}", requests.len());
+    };
+    let messages = |request: &responses::ResponsesRequest| {
+        request
+            .input()
+            .into_iter()
+            .filter(|item| item["type"] == "agent_message" || item["role"] == "user")
+            .collect::<Vec<_>>()
+    };
+    for pair in [human, legacy_turn, first_peer, compactor].windows(2) {
+        assert!(messages(pair[1]).starts_with(&messages(pair[0])));
+    }
+    let peer = first_peer.inputs_of_type("agent_message");
+    assert_eq!(peer.len(), 3);
+    assert_eq!(peer[0]["author"], author);
+    let exact_text = format!("{reach}\n{exact}");
+    assert!(peer[0]["content"][0]["text"] == exact_text);
+    assert_eq!(
+        author.len() + exact_text.len() + herdr_mail::RECIPIENT.len(),
+        40_000
+    );
+    let truncated = peer[1]["content"][0]["text"]
+        .as_str()
+        .context("peer text")?;
+    assert!(truncated.starts_with("Peer starts.") && truncated.ends_with("Peer ends."));
+    assert!(truncated.contains("…Herdr mail truncated…"));
+    assert!(truncated.len() + "t3 worker".len() + herdr_mail::RECIPIENT.len() <= 40_000);
+    assert_eq!(peer[2]["author"], "Herdr");
+    assert!(compactor.body_contains_text(&pending));
+
+    for request in [second_compactor, checkpoint, after_resume] {
+        assert!(request.body_contains_text(ordinary));
+        assert!(!request.body_contains_text("Legacy worker report"));
+        let copies = request.inputs_of_type("agent_message");
+        let [first, second] = copies.as_slice() else {
+            anyhow::bail!("expected two ordered deliveries from one pending legacy item");
+        };
+        let input = request.input();
+        let batch_and_following = input
+            .iter()
+            .filter(|item| item["type"] == "agent_message" || item["id"] == "msg_following")
+            .collect::<Vec<_>>();
+        assert_eq!(batch_and_following.len(), 3);
+        assert_eq!(&batch_and_following[..2], &[first, second]);
+        assert_eq!(first["author"], "t5 caller");
+        assert_eq!(second["author"], "Herdr");
+        let (first_text, second_text) = (
+            first["content"][0]["text"]
+                .as_str()
+                .context("first pending text")?,
+            second["content"][0]["text"]
+                .as_str()
+                .context("second pending text")?,
+        );
+        assert!(first_text.starts_with("Pending old mail. Peer starts."));
+        assert!(first_text.contains("…Herdr mail truncated…"));
+        assert!(first_text.ends_with("Peer ends."));
+        assert!(
+            second_text == exact,
+            "the neighboring delivery must stay whole"
+        );
+        for (copy, text) in [(first, first_text), (second, second_text)] {
+            let bytes = copy["author"].as_str().context("sender")?.len()
+                + copy["recipient"].as_str().context("recipient")?.len()
+                + text.len();
+            assert!(codex_utils_string::approx_tokens_from_byte_count(bytes) <= 10_000);
+        }
+        assert_eq!(
+            request.body_json().get("prompt_cache_key"),
+            human.body_json().get("prompt_cache_key")
+        );
+    }
+    assert!(messages(after_resume).starts_with(&messages(checkpoint)));
+    let saved = fs::read_to_string(path)?;
+    assert!(saved.lines().any(|line| line == pending_rollout));
+    assert!(saved.lines().any(|line| {
+        codex_rollout::parse_rollout_line(line).is_ok_and(|line| {
+            matches!(line.item, RolloutItem::Compacted(item) if item.replacement_history.as_ref()
+            .is_some_and(|history| history.iter().filter(|entry| {
+                matches!(entry.item, ResponseItem::AgentMessage { .. })
+                    && entry.metadata.as_ref().and_then(|metadata| metadata.herdr_mail) == Some(true)
+            }).count() == 2))
+        })
+    }));
+    Ok(())
+}
+
+fn herdr_mail_test_builder(remote: bool) -> TestCodexBuilder {
+    test_codex()
+        .with_auth(CodexAuth::create_dummy_chatgpt_auth_for_testing())
+        .with_config(move |config| {
+            if !remote {
+                config.model_provider.capabilities =
+                    Some(codex_model_provider_info::ModelProviderCapabilities {
+                        remote_compaction: Some(
+                            codex_model_provider_info::RemoteCompactionSupport::Unsupported,
+                        ),
+                        ..Default::default()
+                    });
+            }
+        })
 }
 
 #[test_case(false; "feature_disabled")]

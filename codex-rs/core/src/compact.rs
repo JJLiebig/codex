@@ -416,7 +416,11 @@ async fn run_compact_task_inner_impl(
     };
     let summary_text = format!("{SUMMARY_PREFIX}\n{summary_suffix}");
 
-    let mut new_history = build_compacted_history(&history_snapshot, &summary_text);
+    let mut new_history = build_compacted_history_excluding_herdr(
+        &history_snapshot,
+        &summary_text,
+        turn_context.herdr_mail_enabled,
+    );
     if let Some(summary_item) = new_history.last_mut() {
         // This replacement history skips `record_conversation_items`; only the appended summary
         // belongs to this compaction turn.
@@ -746,11 +750,20 @@ pub(crate) fn build_compacted_history(
     history: &ContextManager,
     summary_text: &str,
 ) -> Vec<ResponseItemEnvelope> {
+    build_compacted_history_excluding_herdr(history, summary_text, /*legacy_herdr_mail*/ false)
+}
+
+fn build_compacted_history_excluding_herdr(
+    history: &ContextManager,
+    summary_text: &str,
+    legacy_herdr_mail: bool,
+) -> Vec<ResponseItemEnvelope> {
     build_compacted_history_with_limit(
         history.annotated_items(),
         summary_text,
         COMPACT_USER_MESSAGE_MAX_TOKENS,
         &history.file_audio_durations,
+        legacy_herdr_mail,
     )
 }
 
@@ -759,6 +772,7 @@ fn build_compacted_history_with_limit(
     summary_text: &str,
     max_tokens: usize,
     audio_durations: &FileAudioDurations,
+    legacy_herdr_mail: bool,
 ) -> Vec<ResponseItemEnvelope> {
     // An injected user message can qualify under both budgets. Its position
     // identifies the occurrence even if another message has the same client ID.
@@ -773,6 +787,9 @@ fn build_compacted_history_with_limit(
         for (position, message) in annotated_user_messages(items).rev() {
             if remaining == 0 {
                 break;
+            }
+            if crate::codex_plus_plus::herdr_mail::is_mail(&items[position], legacy_herdr_mail) {
+                continue;
             }
             let tokens = approx_token_count(&message.message);
             let ResponseItem::Message {

@@ -1518,7 +1518,13 @@ fn input_for_extensions<'a>(input: impl IntoIterator<Item = &'a TurnInput>) -> V
     input
         .into_iter()
         .filter_map(|item| match item {
-            TurnInput::UserInput { content, .. } => Some(content.as_slice()),
+            TurnInput::UserInput {
+                content, client_id, ..
+            } => (!crate::codex_plus_plus::herdr_mail::is_literal_peer_input(
+                content,
+                client_id.as_deref(),
+            ))
+            .then_some(content.as_slice()),
             TurnInput::ResponseItem(_)
             | TurnInput::FunctionCallOutput(_)
             | TurnInput::InterAgentCommunication(_) => None,

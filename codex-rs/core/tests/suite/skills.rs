@@ -12,6 +12,7 @@ use codex_extension_api::ExtensionRegistryBuilder;
 use codex_extension_api::SkillInvocationContributor;
 use codex_extension_api::SkillInvocationInput;
 use codex_extension_api::SkillInvocationKind;
+use codex_protocol::codex_plus_plus::herdr_mail::CLIENT_ID_PREFIX;
 use codex_protocol::config_types::CollaborationMode;
 use codex_protocol::config_types::ModeKind;
 use codex_protocol::config_types::Settings;
@@ -31,6 +32,7 @@ use core_test_support::responses::ev_assistant_message;
 use core_test_support::responses::ev_completed;
 use core_test_support::responses::ev_response_created;
 use core_test_support::responses::mount_sse_once;
+use core_test_support::responses::mount_sse_sequence;
 use core_test_support::responses::sse;
 use core_test_support::responses::start_mock_server;
 use core_test_support::skip_if_no_network;
@@ -121,14 +123,32 @@ async fn user_turn_includes_skill_instructions() -> Result<()> {
         .unwrap_or_else(|_| test.config.cwd.join(".agents/skills/demo/SKILL.md"))
         .to_path_buf();
 
-    let mock = mount_sse_once(
+    let mock = mount_sse_sequence(
         &server,
-        sse(vec![
-            ev_response_created("resp-1"),
-            ev_assistant_message("msg-1", "done"),
-            ev_completed("resp-1"),
-        ]),
+        ["peer", "human"]
+            .map(|id| {
+                sse(vec![
+                    ev_response_created(id),
+                    ev_assistant_message(id, "done"),
+                    ev_completed(id),
+                ])
+            })
+            .to_vec(),
     )
+    .await;
+    let peer = "A peer mentioned $demo in a report.";
+    test.codex
+        .start_turn_if_idle(TurnInputRequest::new(TurnInput::UserInput {
+            content: vec![UserInput::Text {
+                text: format!("<hc from=\"t1 reporter\">{peer}</hc>"),
+                text_elements: Vec::new(),
+            }],
+            client_id: Some(format!("{CLIENT_ID_PREFIX}{}", uuid::Uuid::new_v4())),
+        }))
+        .await?;
+    core_test_support::wait_for_event(test.codex.as_ref(), |event| {
+        matches!(event, EventMsg::TurnComplete(_))
+    })
     .await;
 
     let session_model = test.session_configured.model.clone();
@@ -168,7 +188,14 @@ async fn user_turn_includes_skill_instructions() -> Result<()> {
     })
     .await;
 
-    let request = mock.single_request();
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(
+        requests[0].inputs_of_type("agent_message")[0]["content"][0]["text"],
+        peer
+    );
+    assert!(!requests[0].body_contains_text(skill_body));
+    let request = &requests[1];
     let user_texts = request.message_input_texts("user");
     let skill_path_str = skill_path.to_string_lossy();
     assert!(

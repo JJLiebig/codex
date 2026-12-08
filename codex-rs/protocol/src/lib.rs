@@ -65,5 +65,7 @@ pub mod shell_environment;
 pub mod turn_input;
 pub mod user_input;
 
+pub mod codex_plus_plus;
+
 #[path = "codex_plus_plus/legacy_error.rs"]
 mod legacy_error;

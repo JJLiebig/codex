@@ -618,6 +618,7 @@ fn build_v2_compacted_history(
     features: &Features,
     image_budget: RetainedImageBudget,
     audio_durations: &FileAudioDurations,
+    legacy_herdr_mail: bool,
 ) -> (Vec<ResponseItemEnvelope>, usize) {
     debug_assert_eq!(prompt_input.len(), prompt_input_metadata.len());
     let prompt_input = prompt_input
@@ -633,8 +634,9 @@ fn build_v2_compacted_history(
     let retained = select_retained_items(
         &prompt_input,
         |item| {
-            is_retained_for_remote_compaction_v2(item, features, quote_guardian_replies)
-                || pending_sequence.is_some_and(|first| is_retained_pending_mail(item, first))
+            !crate::codex_plus_plus::herdr_mail::is_mail(item, legacy_herdr_mail)
+                && (is_retained_for_remote_compaction_v2(item, features, quote_guardian_replies)
+                    || pending_sequence.is_some_and(|first| is_retained_pending_mail(item, first)))
         },
         ResponseItemEnvelope::is_always_retained,
         RETAINED_MESSAGE_TOKEN_BUDGET,
@@ -1082,6 +1084,7 @@ mod tests {
             &Features::with_defaults(),
             RetainedImageBudget::Disabled,
             &FileAudioDurations::default(),
+            /*legacy_herdr_mail*/ false,
         )
     }
 
@@ -1211,6 +1214,7 @@ mod tests {
                 &features,
                 RetainedImageBudget::Disabled,
                 &FileAudioDurations::default(),
+                /*legacy_herdr_mail*/ false,
             );
             let mut expected = vec![
                 ResponseItemEnvelope {

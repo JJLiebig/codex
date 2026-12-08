@@ -1415,7 +1415,7 @@ impl ChatWidget {
                     mention_bindings: mention_bindings_from_user_inputs(items, &display.message),
                     pending_pastes: Vec::new(),
                 });
-            self.on_user_message_display(display);
+            self.on_user_message_display_with_id(display, client_id);
             return;
         }
 
@@ -1450,7 +1450,7 @@ impl ChatWidget {
                         pending.user_message,
                         &pending.history_record,
                     );
-                    self.on_user_message_display(pending_display);
+                    self.on_user_message_display_with_id(pending_display, Some(&pending.client_id));
                 }
                 // Later receipts carry the wire media, which may differ from the local attachment.
                 self.last_rendered_user_message_display = Some(display);
@@ -1460,7 +1460,7 @@ impl ChatWidget {
             && !self.review.is_review_mode
             && self.last_rendered_user_message_display.as_ref() != Some(&display)
         {
-            self.on_user_message_display(display);
+            self.on_user_message_display_with_id(display, client_id);
         }
         if let Some(client_id) = client_id
             && self
@@ -1475,6 +1475,14 @@ impl ChatWidget {
     }
 
     fn on_user_message_display(&mut self, display: UserMessageDisplay) {
+        self.on_user_message_display_with_id(display, /*client_id*/ None);
+    }
+
+    fn on_user_message_display_with_id(
+        &mut self,
+        display: UserMessageDisplay,
+        client_id: Option<&str>,
+    ) {
         self.last_rendered_user_message_display = Some(display.clone());
         self.last_rendered_user_message_client_id = None;
         if !display.message.trim().is_empty()
@@ -1489,7 +1497,8 @@ impl ChatWidget {
                     display.local_images,
                     display.remote_image_urls,
                 )
-                .with_async_replies(display.replies, self.config.cwd.as_path()),
+                .with_async_replies(display.replies, self.config.cwd.as_path())
+                .with_herdr_mail(client_id),
             );
         }
     }

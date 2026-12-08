@@ -382,7 +382,6 @@ use crate::windows_sandbox::local_binding_policy_for_sandbox;
 use codex_core_plugins::PluginCommandAttribution;
 use codex_core_plugins::PluginsManager;
 use codex_git_utils::get_git_repo_root;
-use codex_history::CodexHarnessMetadata;
 use codex_history::CompactedItem;
 use codex_history::CompactionResumeMetadata;
 use codex_history::DynamicToolsSnapshot;
@@ -5227,6 +5226,20 @@ impl Session {
                     if let Some(previous) = state.history.world_state_baseline() {
                         world_state_baseline.retain_input_context(previous);
                     }
+                    crate::codex_plus_plus::herdr_mail::restore_pending_mail(
+                        &mut items,
+                        state.history.annotated_items(),
+                        crate::codex_plus_plus::herdr_mail::enabled(
+                            state
+                                .session_configuration
+                                .app_server_client_name
+                                .as_deref(),
+                            state
+                                .session_configuration
+                                .app_server_client_version
+                                .as_deref(),
+                        ),
+                    );
                     let context = world_state_baseline
                         .restore_input_context(state.history.annotated_items(), &mut items);
                     if !context.is_empty() {
@@ -6370,18 +6383,13 @@ impl Session {
                 codex_history::HEARTBEAT_CONTENT_KIND.to_owned(),
             )]);
         }
+        let items = crate::codex_plus_plus::herdr_mail::model_items(
+            client_id.as_deref(),
+            response_item,
+            metadata.acceptance_order,
+        );
         let (prepared_items, image_preparations) = self
-            .prepare_conversation_items_for_history(
-                turn_context,
-                model_info,
-                vec![ResponseItemEnvelope {
-                    item: response_item,
-                    metadata: metadata.acceptance_order.map(|order| CodexHarnessMetadata {
-                        user_input_order: Some(order),
-                        ..Default::default()
-                    }),
-                }],
-            )
+            .prepare_conversation_items_for_history(turn_context, model_info, items)
             .await;
         apply_prepared_image_file_ids(
             &mut user_message_item,

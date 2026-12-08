@@ -34,7 +34,7 @@ impl ChatWidget {
                         pending.user_message.clone(),
                         &pending.history_record,
                     );
-                    self.on_user_message_display(display);
+                    self.on_user_message_display_with_id(display, Some(client_id));
                     self.last_rendered_user_message_client_id = Some(pending.client_id);
                     self.safety_buffering_prompt = Some(pending.user_message);
                     self.safety_buffering_source = pending.source;

@@ -272,12 +272,15 @@ impl ChatWidget {
                     (user_message, history_record)
                 })
         } else {
-            // Reply envelopes must remain separate messages so other clients can read them.
+            // Reply and Herdr envelopes must remain separate from unrelated submissions.
             let count = self
                 .input_queue
                 .rejected_steers_queue
                 .iter()
-                .position(|message| crate::async_question_reply::parse(&message.text).is_some())
+                .position(|message| {
+                    crate::async_question_reply::parse(&message.text).is_some()
+                        || crate::codex_plus_plus::herdr_mail::separate_queued_submission(message)
+                })
                 .map(|index| index.max(/*other*/ 1))
                 .unwrap_or(self.input_queue.rejected_steers_queue.len());
             let rejected_messages = self
@@ -506,11 +509,11 @@ impl ChatWidget {
                 .pending_steers
                 .drain(..)
                 .collect::<Vec<_>>();
-            if pending_steers
-                .iter()
-                .any(|pending| pending.source == UserMessageSource::QuestionAnswer)
-            {
-                // Keep answers intact when an interrupt retries uncommitted input.
+            if pending_steers.iter().any(|pending| {
+                pending.source == UserMessageSource::QuestionAnswer
+                    || crate::codex_plus_plus::herdr_mail::is_marked(&pending.client_id)
+            }) {
+                // Keep replies and Herdr deliveries intact when retrying uncommitted input.
                 for pending in pending_steers {
                     self.input_queue
                         .rejected_steers_queue

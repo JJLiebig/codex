@@ -27,6 +27,7 @@ pub(crate) enum UserMessagePresentation {
     #[default]
     Typed,
     Spoken,
+    HerdrMail,
     /// Render each submitted answer as Markdown beneath its question caption.
     AsyncReplies {
         /// Keep the decoded pairs so the two-row limit applies only to question captions.
@@ -195,13 +196,23 @@ impl UserHistoryCell {
         self
     }
 
+    pub(crate) fn with_herdr_mail(mut self, client_id: Option<&str>) -> Self {
+        if client_id.is_some_and(crate::codex_plus_plus::herdr_mail::is_marked) {
+            self.presentation = UserMessagePresentation::HerdrMail;
+        }
+        self
+    }
+
     pub(crate) fn is_spoken(&self) -> bool {
         matches!(self.presentation, UserMessagePresentation::Spoken)
     }
 
     pub(crate) fn uses_markdown(&self) -> bool {
         // Inline elements use byte ranges in the literal prompt.
-        matches!(self.presentation, UserMessagePresentation::Typed) && self.text_elements.is_empty()
+        matches!(
+            self.presentation,
+            UserMessagePresentation::Typed | UserMessagePresentation::HerdrMail
+        ) && self.text_elements.is_empty()
     }
 
     pub(crate) fn has_visible_content(&self) -> bool {
@@ -247,7 +258,13 @@ impl HistoryCell for UserHistoryCell {
     }
 
     fn transcript_hyperlink_lines(&self, width: u16) -> Vec<HyperlinkLine> {
-        let sanitized_message = sanitize_user_text((&self.message).into());
+        let message = if matches!(self.presentation, UserMessagePresentation::HerdrMail) {
+            crate::codex_plus_plus::herdr_mail::display_text(&self.message)
+                .map_or_else(|| Cow::Borrowed(self.message.as_str()), Cow::Owned)
+        } else {
+            Cow::Borrowed(self.message.as_str())
+        };
+        let sanitized_message = sanitize_user_text(message);
         // Speech transcripts can begin with whitespace; the marker already supplies its separator.
         let message = if self.is_spoken() {
             sanitized_message.trim_start()

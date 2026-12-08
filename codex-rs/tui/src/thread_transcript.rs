@@ -272,7 +272,10 @@ fn item_to_cells(
                 item.local_image_paths(),
                 item.image_urls(),
             );
-            cells.push(Arc::new(cell.with_async_replies(replies, cwd)));
+            cells.push(Arc::new(
+                cell.with_async_replies(replies, cwd)
+                    .with_herdr_mail(item.client_id.as_deref()),
+            ));
         }
         ThreadItemPayload::AgentMessage {
             text,
