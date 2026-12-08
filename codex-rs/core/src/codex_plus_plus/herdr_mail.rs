@@ -32,13 +32,13 @@ pub(crate) fn model_items(
     acceptance_order: Option<u64>,
 ) -> Vec<ResponseItemEnvelope> {
     let deliveries = legacy_text(&item).and_then(herdr_mail::parse);
-    let mut metadata = acceptance_order.map(|order| CodexHarnessMetadata {
-        user_input_order: Some(order),
-        ..Default::default()
-    });
-    if deliveries.is_some() {
-        metadata.get_or_insert_default().herdr_mail = Some(false);
-    }
+    let metadata = |is_mail, order| {
+        Some(CodexHarnessMetadata {
+            herdr_mail: Some(is_mail),
+            user_input_order: order,
+            ..Default::default()
+        })
+    };
     // The TUI attaches this private marker to the submission itself so a
     // steer can originate from a different client than the active turn.
     if client_id
@@ -62,16 +62,18 @@ pub(crate) fn model_items(
                     }],
                     internal_chat_message_metadata_passthrough: None,
                 },
-                metadata: Some(CodexHarnessMetadata {
-                    herdr_mail: Some(true),
-                    user_input_order: if index == 0 { acceptance_order } else { None },
-                    ..Default::default()
-                }),
+                metadata: metadata(
+                    /*is_mail*/ true,
+                    if index == 0 { acceptance_order } else { None },
+                ),
             })
             .map(bound_model_copy)
             .collect();
     }
-    vec![ResponseItemEnvelope { item, metadata }]
+    vec![ResponseItemEnvelope {
+        item,
+        metadata: metadata(/*is_mail*/ false, acceptance_order),
+    }]
 }
 
 fn bound_model_copy(mut envelope: ResponseItemEnvelope) -> ResponseItemEnvelope {
@@ -98,15 +100,23 @@ fn bound_model_copy(mut envelope: ResponseItemEnvelope) -> ResponseItemEnvelope 
             let [ContentItem::InputText { text }] = content.as_mut_slice() else {
                 return envelope;
             };
-            (text, budget)
+            if let Some(deliveries) = herdr_mail::parse(text)
+                && deliveries.iter().any(|mail| mail.envelope.len() > budget)
+            {
+                *text = deliveries
+                    .iter()
+                    .map(|mail| truncate_middle_with_marker(mail.envelope, budget, TRUNCATED))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                // A shortened old envelope may no longer parse on the next compaction.
+                envelope.metadata.get_or_insert_default().herdr_mail = Some(true);
+            }
+            return envelope;
         }
         _ => return envelope,
     };
     if text.len() > budget {
         *text = truncate_middle_with_marker(text, budget, TRUNCATED);
-        // Old envelopes can lose their full tag syntax during truncation. Preserve
-        // their attribution in harness metadata for the next checkpoint.
-        envelope.metadata.get_or_insert_default().herdr_mail = Some(true);
     }
     envelope
 }
@@ -169,7 +179,7 @@ pub(crate) fn restore_pending_mail(
     };
     let first = first
         .into_iter()
-        .chain(retained.get(checkpoint + 1).and_then(history_sequence))
+        .chain(retained[checkpoint + 1..].iter().find_map(history_sequence))
         .min();
     let checkpoint = retained.remove(checkpoint);
     let mut merged = Vec::with_capacity(retained.len());

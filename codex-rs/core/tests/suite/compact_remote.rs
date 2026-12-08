@@ -424,7 +424,8 @@ async fn herdr_mail_preserves_prefixes_and_bounds_model_copies(remote: bool) -> 
     let tagged = format!(
         "<hc from=\"{author}\" reach=\"{reach}\">{exact}</hc>\n<hc from=\"t3 worker\">{oversize}</hc>\n<hc>t4 exited</hc>"
     );
-    let pending = format!("<hc>Pending old mail. {oversize}</hc>");
+    let pending_neighbor = format!("<hc>{exact}</hc>");
+    let pending = format!("<hc>Pending old mail. {oversize}</hc>\n{pending_neighbor}");
     let response = |id: &str| {
         sse(vec![
             responses::ev_assistant_message(id, "acknowledged"),
@@ -599,7 +600,12 @@ async fn herdr_mail_preserves_prefixes_and_bounds_model_copies(remote: bool) -> 
         let text = pending_copy["content"][0]["text"]
             .as_str()
             .context("pending legacy text")?;
-        assert!(text.contains("…Herdr mail truncated…") && text.len() <= 40_000);
+        let (first, second) = text.rsplit_once('\n').context("pending legacy batch")?;
+        assert!(first.contains("…Herdr mail truncated…") && first.len() <= 40_000);
+        assert!(
+            second == pending_neighbor,
+            "a neighboring delivery within the limit must stay whole"
+        );
         assert_eq!(
             request.body_json().get("prompt_cache_key"),
             human.body_json().get("prompt_cache_key")

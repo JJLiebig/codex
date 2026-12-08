@@ -71,7 +71,7 @@ pub struct ResponseItemEnvelope {
 ///
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq, JsonSchema)]
 pub struct CodexHarnessMetadata {
-    /// Whether an envelope-shaped input was admitted as Codex++ Herdr mail.
+    /// Whether an input was admitted as Codex++ Herdr mail.
     /// Older inputs lack this provenance. Never model-visible.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub herdr_mail: Option<bool>,
