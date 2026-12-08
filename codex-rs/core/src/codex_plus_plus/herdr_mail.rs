@@ -31,16 +31,20 @@ pub(crate) fn model_items(
     item: ResponseItem,
     acceptance_order: Option<u64>,
 ) -> Vec<ResponseItemEnvelope> {
-    let metadata = acceptance_order.map(|order| CodexHarnessMetadata {
+    let deliveries = legacy_text(&item).and_then(herdr_mail::parse);
+    let mut metadata = acceptance_order.map(|order| CodexHarnessMetadata {
         user_input_order: Some(order),
         ..Default::default()
     });
+    if deliveries.is_some() {
+        metadata.get_or_insert_default().herdr_mail = Some(false);
+    }
     // The TUI attaches this private marker to the submission itself so a
     // steer can originate from a different client than the active turn.
     if client_id
         .and_then(|id| id.strip_prefix(herdr_mail::CLIENT_ID_PREFIX))
         .is_some_and(|id| uuid::Uuid::try_parse(id).is_ok())
-        && let Some(deliveries) = legacy_text(&item).and_then(herdr_mail::parse)
+        && let Some(deliveries) = deliveries
     {
         return deliveries
             .into_iter()
@@ -59,7 +63,7 @@ pub(crate) fn model_items(
                     internal_chat_message_metadata_passthrough: None,
                 },
                 metadata: Some(CodexHarnessMetadata {
-                    herdr_mail: true,
+                    herdr_mail: Some(true),
                     user_input_order: if index == 0 { acceptance_order } else { None },
                     ..Default::default()
                 }),
@@ -102,7 +106,7 @@ fn bound_model_copy(mut envelope: ResponseItemEnvelope) -> ResponseItemEnvelope 
         *text = truncate_middle_with_marker(text, budget, TRUNCATED);
         // Old envelopes can lose their full tag syntax during truncation. Preserve
         // their attribution in harness metadata for the next checkpoint.
-        envelope.metadata.get_or_insert_default().herdr_mail = true;
+        envelope.metadata.get_or_insert_default().herdr_mail = Some(true);
     }
     envelope
 }
@@ -111,12 +115,12 @@ pub(crate) fn is_mail(envelope: &ResponseItemEnvelope, legacy_enabled: bool) -> 
     if envelope.has_explicit_retention_pin() {
         return false;
     }
-    if envelope
+    if let Some(admitted_as_mail) = envelope
         .metadata
         .as_ref()
-        .is_some_and(|metadata| metadata.herdr_mail)
+        .and_then(|metadata| metadata.herdr_mail)
     {
-        return true;
+        return admitted_as_mail;
     }
     legacy_enabled
         && !envelope

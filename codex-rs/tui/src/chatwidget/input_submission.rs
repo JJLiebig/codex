@@ -331,14 +331,25 @@ impl ChatWidget {
             });
         }
 
+        let client_user_message_id = crate::codex_plus_plus::herdr_mail::client_message_id(
+            &items,
+            source == UserMessageSource::Prompt
+                && history_record == UserMessageHistoryRecord::UserMessageText
+                && mention_bindings.is_empty(),
+        );
+        let herdr_delivery = crate::codex_plus_plus::herdr_mail::is_marked(&client_user_message_id);
         if !self.bottom_pane.task_mentions_enabled() {
             mention_bindings
                 .retain(|binding| crate::task_mentions::valid_thread_path(&binding.path).is_none());
         }
 
         let reply_text = crate::async_question_reply::display_text(&text);
-        let mentions =
-            collect_tool_mentions(reply_text.as_deref().unwrap_or(&text), &HashMap::new());
+        let mention_text = if herdr_delivery {
+            ""
+        } else {
+            reply_text.as_deref().unwrap_or(&text)
+        };
+        let mentions = collect_tool_mentions(mention_text, &HashMap::new());
         let bound_names: HashSet<String> = mention_bindings
             .iter()
             .filter(|binding| binding.sigil == '$')
@@ -473,7 +484,9 @@ impl ChatWidget {
             return (false, None);
         }
 
-        self.maybe_apply_ide_context(&mut items);
+        if !herdr_delivery {
+            self.maybe_apply_ide_context(&mut items);
+        }
         crate::task_mentions::apply_task_references(&mut items, &mention_bindings, self.thread_id);
 
         let collaboration_mode = if self.collaboration_modes_enabled() {
@@ -485,11 +498,6 @@ impl ChatWidget {
         };
         let submitted_image_display = (render_in_history && !local_images.is_empty())
             .then(|| Self::user_message_display_from_inputs(&items));
-        let client_user_message_id = crate::codex_plus_plus::herdr_mail::client_message_id(
-            &items,
-            source == UserMessageSource::Prompt
-                && history_record == UserMessageHistoryRecord::UserMessageText,
-        );
         crate::startup_recovery::bind_submission(&text, &client_user_message_id);
         let pending_steer = (!render_in_history).then(|| PendingSteer {
             client_id: client_user_message_id.clone(),

@@ -246,13 +246,17 @@ fn is_retained_user_message(item: &ResponseItem, retained_text: &str) -> bool {
     )
 }
 
-fn annotate_retained_user_in_rollout(path: &Path, retained_text: &str) -> Result<()> {
+fn update_user_rollout_metadata(
+    path: &Path,
+    retained_text: &str,
+    update: impl FnOnce(&mut CodexHarnessMetadata),
+) -> Result<()> {
     let mut rollout = fs::read_to_string(path)?
         .lines()
         .filter(|line| !line.trim().is_empty())
         .map(codex_rollout::parse_rollout_line)
         .collect::<std::result::Result<Vec<_>, _>>()?;
-    rollout
+    let envelope = rollout
         .iter_mut()
         .find_map(|line| match &mut line.item {
             RolloutItem::ResponseItem(envelope)
@@ -262,8 +266,8 @@ fn annotate_retained_user_in_rollout(path: &Path, retained_text: &str) -> Result
             }
             _ => None,
         })
-        .context("persisted user response missing from rollout")?
-        .metadata = Some(CodexHarnessMetadata::default());
+        .context("persisted user response missing from rollout")?;
+    update(envelope.metadata.get_or_insert_default());
 
     let contents = rollout
         .iter()
@@ -353,7 +357,9 @@ async fn remote_compact_v2_retains_metadata_from_resumed_history() -> Result<()>
         .clone()
         .context("rollout path")?;
     initial.codex.shutdown_and_wait().await?;
-    annotate_retained_user_in_rollout(&rollout_path, retained_text)?;
+    update_user_rollout_metadata(&rollout_path, retained_text, |metadata| {
+        *metadata = CodexHarnessMetadata::default();
+    })?;
 
     let resumed = builder()
         .resume(&server, home, rollout_path.clone())
@@ -404,12 +410,16 @@ async fn herdr_mail_preserves_prefixes_and_bounds_model_copies(remote: bool) -> 
 
     skip_if_no_network!(Ok(()));
     let server = wiremock::MockServer::start().await;
-    let ordinary = "Keep the human instruction.\n<hc from=\"t8\">A quoted example</hc>";
+    let ordinary = "<hc from=\"t8\">A whole envelope retained as an ordinary instruction</hc>";
     let legacy = "<hc from=\"t1 reporter\">Legacy worker report</hc>";
     let author = "t2 reviewer";
     let reach = "hc send t2 when done or stuck";
     let body_bytes = 39_999 - author.len() - reach.len() - herdr_mail::RECIPIENT.len();
-    let exact = format!("{}{}", "π".repeat(body_bytes / 2), "x".repeat(body_bytes % 2));
+    let exact = format!(
+        "{}{}",
+        "π".repeat(body_bytes / 2),
+        "x".repeat(body_bytes % 2)
+    );
     let oversize = format!("Peer starts. {} Peer ends.", "复🧪".repeat(7_000));
     let tagged = format!(
         "<hc from=\"{author}\" reach=\"{reach}\">{exact}</hc>\n<hc from=\"t3 worker\">{oversize}</hc>\n<hc>t4 exited</hc>"
@@ -445,7 +455,20 @@ async fn herdr_mail_preserves_prefixes_and_bounds_model_copies(remote: bool) -> 
     .await;
     let builder = || herdr_mail_test_builder(remote).with_history_mode(ThreadHistoryMode::Legacy);
     let initial = builder().build_with_auto_env(&server).await?;
-    initial.submit_text_turn(ordinary).await?;
+    initial
+        .codex
+        .start_turn_if_idle(TurnInputRequest::user_input(vec![
+            UserInput::Text {
+                text: ordinary.into(),
+                text_elements: Vec::new(),
+            },
+            UserInput::Skill {
+                name: "test-skill".into(),
+                path: initial.cwd.path().join("SKILL.md"),
+            },
+        ]))
+        .await?;
+    wait_for_turn_complete(&initial.codex).await;
     initial.submit_text_turn(legacy).await?;
     let home = initial.home.clone();
     let path = initial
@@ -454,6 +477,7 @@ async fn herdr_mail_preserves_prefixes_and_bounds_model_copies(remote: bool) -> 
         .clone()
         .context("rollout path")?;
     initial.codex.shutdown_and_wait().await?;
+    update_user_rollout_metadata(&path, legacy, |metadata| metadata.herdr_mail = None)?;
 
     let resumed = builder()
         .resume(&server, home.clone(), path.clone())
@@ -588,7 +612,7 @@ async fn herdr_mail_preserves_prefixes_and_bounds_model_copies(remote: bool) -> 
             matches!(line.item, RolloutItem::Compacted(item) if item.replacement_history.as_ref()
             .is_some_and(|history| history.iter().any(|entry| {
                 entry.item.id().is_some_and(|id| id.to_string() == "msg_herdr-pending")
-                    && entry.metadata.as_ref().is_some_and(|metadata| metadata.herdr_mail)
+                    && entry.metadata.as_ref().and_then(|metadata| metadata.herdr_mail) == Some(true)
             })))
         })
     }));

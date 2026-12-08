@@ -71,9 +71,10 @@ pub struct ResponseItemEnvelope {
 ///
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq, JsonSchema)]
 pub struct CodexHarnessMetadata {
-    /// A peer delivery admitted by the Codex++ Herdr TUI. Never model-visible.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub herdr_mail: bool,
+    /// Whether an envelope-shaped input was admitted as Codex++ Herdr mail.
+    /// Older inputs lack this provenance. Never model-visible.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub herdr_mail: Option<bool>,
 
     /// Realtime provenance for an accepted ordinary turn input. Never model-visible.
     #[serde(default, skip_serializing_if = "Option::is_none")]
