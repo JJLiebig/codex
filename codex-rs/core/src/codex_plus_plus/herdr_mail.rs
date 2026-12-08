@@ -4,6 +4,7 @@ use codex_protocol::codex_plus_plus::herdr_mail;
 use codex_protocol::models::AgentMessageInputContent;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::ResponseItem;
+use codex_user_input::ResolvedUserInput;
 use codex_utils_string::approx_bytes_for_tokens;
 use codex_utils_string::truncate_middle_with_marker;
 
@@ -26,12 +27,29 @@ fn legacy_text(item: &ResponseItem) -> Option<&str> {
     }
 }
 
+fn marked_deliveries<'a>(
+    client_id: Option<&str>,
+    text: &'a str,
+) -> Option<Vec<herdr_mail::Delivery<'a>>> {
+    let submission_id = client_id?.strip_prefix(herdr_mail::CLIENT_ID_PREFIX)?;
+    uuid::Uuid::try_parse(submission_id).ok()?;
+    herdr_mail::parse(text)
+}
+
+pub(crate) fn is_literal_peer_input(
+    content: &[ResolvedUserInput],
+    client_id: Option<&str>,
+) -> bool {
+    matches!(content, [ResolvedUserInput::Text { text, .. }]
+        if marked_deliveries(client_id, text).is_some())
+}
+
 pub(crate) fn model_items(
     client_id: Option<&str>,
     item: ResponseItem,
     acceptance_order: Option<u64>,
 ) -> Vec<ResponseItemEnvelope> {
-    let deliveries = legacy_text(&item).and_then(herdr_mail::parse);
+    let deliveries = legacy_text(&item).and_then(|text| marked_deliveries(client_id, text));
     let metadata = |is_mail, order| {
         Some(CodexHarnessMetadata {
             herdr_mail: Some(is_mail),
@@ -41,11 +59,7 @@ pub(crate) fn model_items(
     };
     // The TUI attaches this private marker to the submission itself so a
     // steer can originate from a different client than the active turn.
-    if client_id
-        .and_then(|id| id.strip_prefix(herdr_mail::CLIENT_ID_PREFIX))
-        .is_some_and(|id| uuid::Uuid::try_parse(id).is_ok())
-        && let Some(deliveries) = deliveries
-    {
+    if let Some(deliveries) = deliveries {
         return deliveries
             .into_iter()
             .enumerate()
