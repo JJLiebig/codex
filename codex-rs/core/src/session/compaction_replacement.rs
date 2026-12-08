@@ -50,6 +50,11 @@ impl<'a> PrefixCompactionInstallation<'a> {
         }
         let current = state.history.annotated_items();
         let (replaced, suffix) = current.split_at(self.prefix.len);
+        crate::codex_plus_plus::herdr_mail::restore_pending_mail(
+            &mut items,
+            replaced,
+            self.turn_context.herdr_mail_enabled,
+        );
         let mut initial_context = self.initial_context;
         // The unchanged suffix already contains updates through this baseline.
         if let Some(previous) = state.history.world_state_baseline() {

@@ -1415,7 +1415,7 @@ impl ChatWidget {
                     mention_bindings: mention_bindings_from_user_inputs(items, &display.message),
                     pending_pastes: Vec::new(),
                 });
-            self.on_user_message_display(display);
+            self.on_user_message_display_with_id(display, client_id);
             return;
         }
 
@@ -1450,7 +1450,7 @@ impl ChatWidget {
                         pending.user_message,
                         &pending.history_record,
                     );
-                    self.on_user_message_display(pending_display);
+                    self.on_user_message_display_with_id(pending_display, Some(&pending.client_id));
                 }
                 // Later receipts carry the wire media, which may differ from the local attachment.
                 self.last_rendered_user_message_display = Some(display);
@@ -1460,7 +1460,7 @@ impl ChatWidget {
             && !self.review.is_review_mode
             && self.last_rendered_user_message_display.as_ref() != Some(&display)
         {
-            self.on_user_message_display(display);
+            self.on_user_message_display_with_id(display, client_id);
         }
         if let Some(client_id) = client_id
             && self
@@ -1475,7 +1475,20 @@ impl ChatWidget {
     }
 
     fn on_user_message_display(&mut self, display: UserMessageDisplay) {
+        self.on_user_message_display_with_id(display, /*client_id*/ None);
+    }
+
+    fn on_user_message_display_with_id(
+        &mut self,
+        mut display: UserMessageDisplay,
+        client_id: Option<&str>,
+    ) {
         self.last_rendered_user_message_display = Some(display.clone());
+        if let Some(text) =
+            crate::codex_plus_plus::herdr_mail::display_text(&display.message, client_id)
+        {
+            display.message = text;
+        }
         self.last_rendered_user_message_client_id = None;
         if !display.message.trim().is_empty()
             || !display.text_elements.is_empty()

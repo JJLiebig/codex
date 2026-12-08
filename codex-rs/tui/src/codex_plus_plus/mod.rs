@@ -83,3 +83,5 @@ pub(crate) async fn start_dcg_update_detection(
         tokio::spawn(manager.reconcile_and_detect());
     }
 }
+
+pub(crate) mod herdr_mail;

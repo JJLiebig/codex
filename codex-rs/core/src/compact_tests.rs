@@ -277,6 +277,7 @@ fn compact_items(items: &[ResponseItemEnvelope], summary: &str) -> Vec<ResponseI
         summary,
         COMPACT_USER_MESSAGE_MAX_TOKENS,
         &FileAudioDurations::default(),
+        /*legacy_herdr_mail*/ false,
     )
 }
 
@@ -590,6 +591,7 @@ fn build_token_limited_compacted_history_truncates_overlong_user_messages(
         "SUMMARY",
         max_tokens,
         &FileAudioDurations::default(),
+        /*legacy_herdr_mail*/ false,
     );
     assert_eq!(history.len(), 2);
 
@@ -677,6 +679,7 @@ fn local_compaction_keeps_an_ordinary_user_beside_a_pinned_user() {
         "summary",
         /*max_tokens*/ 1,
         &FileAudioDurations::default(),
+        /*legacy_herdr_mail*/ false,
     );
     assert_eq!(&compacted[..2], &[ordinary, pin]);
 }

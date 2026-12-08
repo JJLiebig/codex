@@ -394,6 +394,189 @@ async fn remote_compact_v2_retains_metadata_from_resumed_history() -> Result<()>
     Ok(())
 }
 
+#[test_case(false; "local")]
+#[test_case(true; "remote")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn herdr_mail_keeps_the_prefix_until_compaction_and_carries_pending_mail_whole(
+    remote: bool,
+) -> Result<()> {
+    use codex_protocol::codex_plus_plus::herdr_mail;
+    use codex_protocol::models::AgentMessageInputContent;
+    use codex_protocol::turn_input::TurnInput;
+
+    skip_if_no_network!(Ok(()));
+    let server = wiremock::MockServer::start().await;
+    let ordinary = "Keep the human instruction.\n<hc from=\"t8\">A quoted example</hc>";
+    let legacy = "<hc from=\"t1 reporter\">Legacy worker report</hc>";
+    let tagged = "<hc from=\"remote/t2 reviewer\">Peer review finished.</hc>\n<hc>t3 exited</hc>";
+    let pending = "Pending delivery, keep the full text. ".repeat(8_000);
+    let response = |id: &str| {
+        sse(vec![
+            responses::ev_assistant_message(id, "acknowledged"),
+            responses::ev_completed(id),
+        ])
+    };
+    let compact_response = if remote {
+        sse(vec![
+            json!({
+                "type": "response.output_item.done",
+                "item": {
+                    "type": "compaction",
+                    "encrypted_content": "HERDR_COMPACTION_CHECKPOINT",
+                },
+            }),
+            responses::ev_completed("compact"),
+        ])
+    } else {
+        response("compact")
+    };
+    let mock = responses::mount_sse_sequence(
+        &server,
+        vec![
+            response("initial"),
+            response("legacy"),
+            response("peer"),
+            compact_response,
+            response("after"),
+            response("continue"),
+        ],
+    )
+    .await;
+    let builder = || {
+        let auth = if remote {
+            CodexAuth::create_dummy_chatgpt_auth_for_testing()
+        } else {
+            CodexAuth::from_api_key("test-api-key")
+        };
+        test_codex().with_auth(auth)
+    };
+    let initial = builder().build_with_auto_env(&server).await?;
+    initial.submit_text_turn(ordinary).await?;
+    initial.submit_text_turn(legacy).await?;
+    let home = initial.home.clone();
+    let rollout = initial
+        .session_configured
+        .rollout_path
+        .clone()
+        .context("rollout path")?;
+    initial.codex.shutdown_and_wait().await?;
+
+    let resumed = builder()
+        .resume(&server, home.clone(), rollout.clone())
+        .await?;
+    resumed
+        .codex
+        .set_app_server_client_info(
+            Some("codex-tui".into()),
+            Some(format!("1.0.0{}", herdr_mail::CLIENT_VERSION_SUFFIX)),
+        )
+        .await?;
+    resumed
+        .codex
+        .start_turn_if_idle(TurnInputRequest::new(TurnInput::UserInput {
+            content: vec![UserInput::Text {
+                text: tagged.into(),
+                text_elements: Vec::new(),
+            }],
+            client_id: Some(format!(
+                "{}{}",
+                herdr_mail::CLIENT_ID_PREFIX,
+                uuid::Uuid::new_v4()
+            )),
+        }))
+        .await?;
+    wait_for_turn_complete(&resumed.codex).await;
+    resumed
+        .codex
+        .inject_response_items_with_retention(vec![ResponseItem::AgentMessage {
+            id: None,
+            author: "t4 worker".into(),
+            recipient: herdr_mail::RECIPIENT.into(),
+            content: vec![AgentMessageInputContent::InputText {
+                text: pending.clone(),
+            }],
+            internal_chat_message_metadata_passthrough: None,
+        }])
+        .await?;
+    resumed.codex.submit(Op::Compact).await?;
+    wait_for_turn_complete(&resumed.codex).await;
+    resumed.submit_text_turn("Continue after compact").await?;
+    resumed.codex.shutdown_and_wait().await?;
+    let resumed = builder().resume(&server, home, rollout).await?;
+    resumed.submit_text_turn("Continue after resume").await?;
+    resumed.codex.shutdown_and_wait().await?;
+
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 6);
+    let [
+        human,
+        legacy_turn,
+        first_peer,
+        compactor,
+        checkpoint,
+        after_resume,
+    ] = requests.as_slice()
+    else {
+        unreachable!()
+    };
+    let messages = |request: &responses::ResponsesRequest| {
+        request
+            .input()
+            .into_iter()
+            .filter(|item| item["type"] == "agent_message" || item["role"] == "user")
+            .collect::<Vec<_>>()
+    };
+    let human_input = messages(human);
+    let legacy_input = messages(legacy_turn);
+    let peer_input = messages(first_peer);
+    let compact_input = messages(compactor);
+    assert!(legacy_input.starts_with(&human_input));
+    assert!(peer_input.starts_with(&legacy_input));
+    assert!(compact_input.starts_with(&peer_input));
+    assert_eq!(
+        first_peer
+            .inputs_of_type("agent_message")
+            .iter()
+            .map(|item| (&item["author"], &item["content"][0]["text"]))
+            .collect::<Vec<_>>(),
+        vec![
+            (
+                &json!("remote/t2 reviewer"),
+                &json!("Peer review finished.")
+            ),
+            (&json!("Herdr"), &json!("t3 exited")),
+        ]
+    );
+    assert!(first_peer.body_contains_text(legacy));
+    assert!(!first_peer.body_contains_text(tagged));
+
+    if remote {
+        assert_eq!(checkpoint.inputs_of_type("compaction").len(), 1);
+    } else {
+        assert!(checkpoint.body_contains_text(codex_core::compact::SUMMARY_PREFIX));
+    }
+    let expected_pending = compactor
+        .inputs_of_type("agent_message")
+        .pop()
+        .context("pending mail")?;
+    assert_eq!(expected_pending["content"][0]["text"], pending);
+    for request in [checkpoint, after_resume] {
+        assert_eq!(
+            request.inputs_of_type("agent_message"),
+            vec![expected_pending.clone()]
+        );
+        assert!(request.body_contains_text(ordinary));
+        assert!(!request.body_contains_text("Legacy worker report"));
+        assert!(!request.body_contains_text("Peer review finished."));
+        assert_eq!(
+            request.body_json().get("prompt_cache_key"),
+            human.body_json().get("prompt_cache_key")
+        );
+    }
+    assert!(messages(after_resume).starts_with(&messages(checkpoint)));
+    Ok(())
+}
+
 #[test_case(false; "feature_disabled")]
 #[test_case(true; "feature_enabled")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

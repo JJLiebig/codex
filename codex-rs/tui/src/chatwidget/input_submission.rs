@@ -485,7 +485,11 @@ impl ChatWidget {
         };
         let submitted_image_display = (render_in_history && !local_images.is_empty())
             .then(|| Self::user_message_display_from_inputs(&items));
-        let client_user_message_id = uuid::Uuid::new_v4().to_string();
+        let client_user_message_id = crate::codex_plus_plus::herdr_mail::client_message_id(
+            &items,
+            source == UserMessageSource::Prompt
+                && history_record == UserMessageHistoryRecord::UserMessageText,
+        );
         crate::startup_recovery::bind_submission(&text, &client_user_message_id);
         let pending_steer = (!render_in_history).then(|| PendingSteer {
             client_id: client_user_message_id.clone(),
@@ -542,10 +546,10 @@ impl ChatWidget {
         let render_before_submit =
             render_in_history && matches!(&self.codex_op_target, CodexOpTarget::AppEvent);
         if render_before_submit {
-            self.on_user_message_display(user_message_display_for_history(
-                submitted_message.clone(),
-                &history_record,
-            ));
+            self.on_user_message_display_with_id(
+                user_message_display_for_history(submitted_message.clone(), &history_record),
+                Some(&client_user_message_id),
+            );
         }
 
         // The app submits recourse turns directly to the verified fork.
@@ -611,10 +615,10 @@ impl ChatWidget {
             self.safety_buffering_prompt = Some(submitted_message.clone());
             self.safety_buffering_source = source;
             if !render_before_submit {
-                self.on_user_message_display(user_message_display_for_history(
-                    submitted_message,
-                    &history_record,
-                ));
+                self.on_user_message_display_with_id(
+                    user_message_display_for_history(submitted_message, &history_record),
+                    Some(&client_user_message_id),
+                );
             }
         }
 

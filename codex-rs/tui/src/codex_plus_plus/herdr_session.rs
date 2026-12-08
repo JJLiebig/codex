@@ -12,11 +12,7 @@ use crate::session_state::ThreadSessionState;
 
 pub(crate) fn set_primary_session(session: Option<&ThreadSessionState>) {
     static IN_HERDR: OnceLock<bool> = OnceLock::new();
-    if *IN_HERDR.get_or_init(|| {
-        ["HC_TERMINAL_ID", "HC_TERMINAL_SOCKET"]
-            .iter()
-            .all(|key| std::env::var_os(key).is_some_and(|value| !value.is_empty()))
-    }) {
+    if *IN_HERDR.get_or_init(codex_protocol::codex_plus_plus::herdr_mail::in_herdr) {
         // A native rollout destination marks a persistable thread, not proof it has been written.
         SESSION_STATUS_STATE.set_herdr_session(
             session.and_then(|session| session.rollout_path.as_ref().map(|_| session.thread_id)),
