@@ -6386,7 +6386,6 @@ impl Session {
             )]);
         }
         let items = crate::codex_plus_plus::herdr_mail::model_items(
-            turn_context.herdr_mail_enabled,
             client_id.as_deref(),
             response_item,
             metadata.acceptance_order,

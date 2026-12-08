@@ -257,11 +257,6 @@ fn item_to_cells(
                     .collect(),
             };
             let message = item.message();
-            let message = crate::codex_plus_plus::herdr_mail::display_text(
-                &message,
-                item.client_id.as_deref(),
-            )
-            .unwrap_or(message);
             let replies = crate::async_question_reply::parse(&message).unwrap_or_default();
             let (message, elements) = if replies.is_empty() {
                 (message, item.text_elements())
@@ -277,7 +272,10 @@ fn item_to_cells(
                 item.local_image_paths(),
                 item.image_urls(),
             );
-            cells.push(Arc::new(cell.with_async_replies(replies, cwd)));
+            cells.push(Arc::new(
+                cell.with_async_replies(replies, cwd)
+                    .with_herdr_mail(item.client_id.as_deref()),
+            ));
         }
         ThreadItemPayload::AgentMessage {
             text,

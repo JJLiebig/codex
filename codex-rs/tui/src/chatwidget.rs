@@ -1480,15 +1480,10 @@ impl ChatWidget {
 
     fn on_user_message_display_with_id(
         &mut self,
-        mut display: UserMessageDisplay,
+        display: UserMessageDisplay,
         client_id: Option<&str>,
     ) {
         self.last_rendered_user_message_display = Some(display.clone());
-        if let Some(text) =
-            crate::codex_plus_plus::herdr_mail::display_text(&display.message, client_id)
-        {
-            display.message = text;
-        }
         self.last_rendered_user_message_client_id = None;
         if !display.message.trim().is_empty()
             || !display.text_elements.is_empty()
@@ -1502,7 +1497,8 @@ impl ChatWidget {
                     display.local_images,
                     display.remote_image_urls,
                 )
-                .with_async_replies(display.replies, self.config.cwd.as_path()),
+                .with_async_replies(display.replies, self.config.cwd.as_path())
+                .with_herdr_mail(client_id),
             );
         }
     }

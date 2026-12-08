@@ -36,10 +36,7 @@ pub(crate) fn separate_queued_submission(message: &crate::chatwidget::UserMessag
         && herdr_mail::parse(&message.text).is_some()
 }
 
-pub(crate) fn display_text(text: &str, client_id: Option<&str>) -> Option<String> {
-    if !client_id.is_some_and(is_marked) {
-        return None;
-    }
+pub(crate) fn display_text(text: &str) -> Option<String> {
     let deliveries = herdr_mail::parse(text)?;
     Some(
         deliveries

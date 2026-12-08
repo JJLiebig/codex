@@ -443,12 +443,19 @@ async fn herdr_mail_keeps_the_prefix_until_compaction_and_carries_pending_mail_w
     )
     .await;
     let builder = || {
-        let auth = if remote {
-            CodexAuth::create_dummy_chatgpt_auth_for_testing()
-        } else {
-            CodexAuth::from_api_key("test-api-key")
-        };
-        test_codex().with_auth(auth)
+        test_codex()
+            .with_auth(CodexAuth::create_dummy_chatgpt_auth_for_testing())
+            .with_config(move |config| {
+                if !remote {
+                    config.model_provider.capabilities =
+                        Some(codex_model_provider_info::ModelProviderCapabilities {
+                            remote_compaction: Some(
+                                codex_model_provider_info::RemoteCompactionSupport::Unsupported,
+                            ),
+                            ..Default::default()
+                        });
+                }
+            })
     };
     let initial = builder().build_with_auto_env(&server).await?;
     initial.submit_text_turn(ordinary).await?;
@@ -466,13 +473,6 @@ async fn herdr_mail_keeps_the_prefix_until_compaction_and_carries_pending_mail_w
         .await?;
     resumed
         .codex
-        .set_app_server_client_info(
-            Some("codex-tui".into()),
-            Some(format!("1.0.0{}", herdr_mail::CLIENT_VERSION_SUFFIX)),
-        )
-        .await?;
-    resumed
-        .codex
         .start_turn_if_idle(TurnInputRequest::new(TurnInput::UserInput {
             content: vec![UserInput::Text {
                 text: tagged.into(),
@@ -486,17 +486,48 @@ async fn herdr_mail_keeps_the_prefix_until_compaction_and_carries_pending_mail_w
         }))
         .await?;
     wait_for_turn_complete(&resumed.codex).await;
+    resumed.codex.shutdown_and_wait().await?;
+    let last = fs::read_to_string(&rollout)?
+        .lines()
+        .last()
+        .map(codex_rollout::parse_rollout_line)
+        .transpose()?
+        .context("last rollout line")?;
+    let pending_line = codex_history::RolloutLine {
+        timestamp: last.timestamp,
+        ordinal: last.ordinal.map(|ordinal| ordinal + 1),
+        item: RolloutItem::ResponseItem(codex_history::ResponseItemEnvelope {
+            item: ResponseItem::AgentMessage {
+                id: Some(codex_protocol::ResponseItemId::with_suffix(
+                    "amsg",
+                    "herdr-pending",
+                )),
+                author: "t4 worker".into(),
+                recipient: herdr_mail::RECIPIENT.into(),
+                content: vec![AgentMessageInputContent::InputText {
+                    text: pending.clone(),
+                }],
+                internal_chat_message_metadata_passthrough: None,
+            },
+            metadata: Some(CodexHarnessMetadata {
+                herdr_mail: true,
+                ..Default::default()
+            }),
+        }),
+    };
+    use std::io::Write;
+    let mut file = fs::OpenOptions::new().append(true).open(&rollout)?;
+    writeln!(file, "{}", serde_json::to_string(&pending_line)?)?;
+    drop(file);
+    let resumed = builder()
+        .resume(&server, home.clone(), rollout.clone())
+        .await?;
     resumed
         .codex
-        .inject_response_items_with_retention(vec![ResponseItem::AgentMessage {
-            id: None,
-            author: "t4 worker".into(),
-            recipient: herdr_mail::RECIPIENT.into(),
-            content: vec![AgentMessageInputContent::InputText {
-                text: pending.clone(),
-            }],
-            internal_chat_message_metadata_passthrough: None,
-        }])
+        .set_app_server_client_info(
+            Some("codex-tui".into()),
+            Some(format!("1.0.0{}", herdr_mail::CLIENT_VERSION_SUFFIX)),
+        )
         .await?;
     resumed.codex.submit(Op::Compact).await?;
     wait_for_turn_complete(&resumed.codex).await;
@@ -559,12 +590,18 @@ async fn herdr_mail_keeps_the_prefix_until_compaction_and_carries_pending_mail_w
         .inputs_of_type("agent_message")
         .pop()
         .context("pending mail")?;
-    assert_eq!(expected_pending["content"][0]["text"], pending);
+    assert!(
+        expected_pending["content"][0]["text"] == pending,
+        "compaction request must include the complete pending body"
+    );
     for request in [checkpoint, after_resume] {
-        assert_eq!(
-            request.inputs_of_type("agent_message"),
-            vec![expected_pending.clone()]
+        let mail = request.inputs_of_type("agent_message");
+        assert_eq!(mail.len(), 1);
+        assert!(
+            mail[0] == expected_pending,
+            "pending mail changed at the checkpoint"
         );
+
         assert!(request.body_contains_text(ordinary));
         assert!(!request.body_contains_text("Legacy worker report"));
         assert!(!request.body_contains_text("Peer review finished."));

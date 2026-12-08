@@ -21,7 +21,6 @@ fn legacy_text(item: &ResponseItem) -> Option<&str> {
 }
 
 pub(crate) fn model_items(
-    enabled: bool,
     client_id: Option<&str>,
     item: ResponseItem,
     acceptance_order: Option<u64>,
@@ -30,10 +29,11 @@ pub(crate) fn model_items(
         user_input_order: Some(order),
         ..Default::default()
     });
-    if enabled
-        && client_id
-            .and_then(|id| id.strip_prefix(herdr_mail::CLIENT_ID_PREFIX))
-            .is_some_and(|id| uuid::Uuid::try_parse(id).is_ok())
+    // The TUI attaches this private marker to the submission itself so a
+    // steer can originate from a different client than the active turn.
+    if client_id
+        .and_then(|id| id.strip_prefix(herdr_mail::CLIENT_ID_PREFIX))
+        .is_some_and(|id| uuid::Uuid::try_parse(id).is_ok())
         && let Some(deliveries) = legacy_text(&item).and_then(herdr_mail::parse)
     {
         return deliveries
@@ -52,7 +52,11 @@ pub(crate) fn model_items(
                     }],
                     internal_chat_message_metadata_passthrough: None,
                 },
-                metadata: if index == 0 { metadata.clone() } else { None },
+                metadata: Some(CodexHarnessMetadata {
+                    herdr_mail: true,
+                    user_input_order: if index == 0 { acceptance_order } else { None },
+                    ..Default::default()
+                }),
             })
             .collect();
     }
@@ -60,13 +64,17 @@ pub(crate) fn model_items(
 }
 
 pub(crate) fn is_mail(envelope: &ResponseItemEnvelope, legacy_enabled: bool) -> bool {
-    if matches!(&envelope.item, ResponseItem::AgentMessage { recipient, .. }
-        if recipient == herdr_mail::RECIPIENT)
+    if envelope.has_explicit_retention_pin() {
+        return false;
+    }
+    if envelope
+        .metadata
+        .as_ref()
+        .is_some_and(|metadata| metadata.herdr_mail)
     {
         return true;
     }
     legacy_enabled
-        && !envelope.has_explicit_retention_pin()
         && !envelope
             .metadata
             .as_ref()
