@@ -1993,7 +1993,7 @@ fn remove_first_item_removes_matching_output_for_function_call() {
         },
     ];
     let mut h = create_history_with_items(items);
-    assert!(h.remove_first_item_matching(|_| true));
+    h.remove_first_item();
     assert_eq!(raw_items(&h), vec![]);
 }
 
@@ -2021,7 +2021,7 @@ fn remove_first_item_removes_matching_call_for_output() {
         },
     ];
     let mut h = create_history_with_items(items);
-    assert!(h.remove_first_item_matching(|_| true));
+    h.remove_first_item();
     assert_eq!(raw_items(&h), vec![]);
 }
 
@@ -2052,7 +2052,7 @@ fn remove_first_item_handles_local_shell_pair() {
         },
     ];
     let mut h = create_history_with_items(items);
-    assert!(h.remove_first_item_matching(|_| true));
+    h.remove_first_item();
     assert_eq!(raw_items(&h), vec![]);
 }
 
@@ -2668,7 +2668,7 @@ fn remove_first_item_handles_custom_tool_pair() {
         },
     ];
     let mut h = create_history_with_items(items);
-    assert!(h.remove_first_item_matching(|_| true));
+    h.remove_first_item();
     assert_eq!(raw_items(&h), vec![]);
 }
 

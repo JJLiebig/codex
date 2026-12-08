@@ -4,11 +4,12 @@ use codex_protocol::codex_plus_plus::herdr_mail;
 use codex_protocol::models::AgentMessageInputContent;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::ResponseItem;
-use codex_protocol::protocol::EventMsg;
-use codex_protocol::protocol::ThreadHistoryMode;
-use codex_protocol::protocol::WarningEvent;
+use codex_utils_string::approx_bytes_for_tokens;
+use codex_utils_string::truncate_middle_with_marker;
 
-use crate::session::turn_context::TurnContext;
+use crate::compact_pending_input::MAX_RETAINED_AGENT_MESSAGE_TOKENS;
+
+const TRUNCATED: &str = "…Herdr mail truncated…";
 
 pub(crate) fn enabled(client: Option<&str>, version: Option<&str>) -> bool {
     client == Some("codex-tui")
@@ -63,9 +64,47 @@ pub(crate) fn model_items(
                     ..Default::default()
                 }),
             })
+            .map(bound_model_copy)
             .collect();
     }
     vec![ResponseItemEnvelope { item, metadata }]
+}
+
+fn bound_model_copy(mut envelope: ResponseItemEnvelope) -> ResponseItemEnvelope {
+    // Use the same byte-based token estimate as native pending agent mail.
+    // Charge sender and recipient as well as the text, including reach and the marker.
+    let budget = approx_bytes_for_tokens(MAX_RETAINED_AGENT_MESSAGE_TOKENS as usize);
+    let (text, budget) = match &mut envelope.item {
+        ResponseItem::AgentMessage {
+            author,
+            recipient,
+            content,
+            ..
+        } => {
+            let sender_budget = budget.saturating_sub(recipient.len() + TRUNCATED.len());
+            if author.len() > sender_budget {
+                *author = truncate_middle_with_marker(author, sender_budget, TRUNCATED);
+            }
+            let [AgentMessageInputContent::InputText { text }] = content.as_mut_slice() else {
+                return envelope;
+            };
+            (text, budget.saturating_sub(author.len() + recipient.len()))
+        }
+        ResponseItem::Message { content, .. } => {
+            let [ContentItem::InputText { text }] = content.as_mut_slice() else {
+                return envelope;
+            };
+            (text, budget)
+        }
+        _ => return envelope,
+    };
+    if text.len() > budget {
+        *text = truncate_middle_with_marker(text, budget, TRUNCATED);
+        // Old envelopes can lose their full tag syntax during truncation. Preserve
+        // their attribution in harness metadata for the next checkpoint.
+        envelope.metadata.get_or_insert_default().herdr_mail = true;
+    }
+    envelope
 }
 
 pub(crate) fn is_mail(envelope: &ResponseItemEnvelope, legacy_enabled: bool) -> bool {
@@ -87,44 +126,6 @@ pub(crate) fn is_mail(envelope: &ResponseItemEnvelope, legacy_enabled: bool) -> 
         && legacy_text(&envelope.item).is_some_and(|text| herdr_mail::parse(text).is_some())
 }
 
-fn pending_mail(
-    history: &[ResponseItemEnvelope],
-    legacy_enabled: bool,
-) -> impl Fn(&ResponseItemEnvelope) -> bool + use<> {
-    let sampled_through = crate::context_manager::sampled_through(history);
-    move |item| {
-        history_sequence(item).is_none_or(|sequence| sequence > sampled_through)
-            && is_mail(item, legacy_enabled)
-    }
-}
-
-/// Preserve pending mail and the final compaction prompt while retrying a rejected request.
-pub(crate) fn local_retry_filter(
-    history: &[ResponseItemEnvelope],
-    legacy_enabled: bool,
-) -> (bool, impl Fn(&ResponseItemEnvelope) -> bool + use<>) {
-    let pending = pending_mail(history, legacy_enabled);
-    let has_pending = history.iter().any(&pending);
-    let prompt = history
-        .last()
-        .and_then(history_sequence)
-        .filter(|_| has_pending);
-    (has_pending, move |item| {
-        prompt.is_none_or(|prompt| Some(prompt) != history_sequence(item)) && !pending(item)
-    })
-}
-
-pub(crate) fn overflow_warning(turn: &TurnContext) -> EventMsg {
-    let message = if turn.history_mode == ThreadHistoryMode::Paginated && !turn.config.ephemeral {
-        "Herdr mail is still pending. Rewind before the delivery and shorten it, or switch to a model with a larger context window."
-    } else {
-        "Herdr mail is still pending. Switch to a model with a larger context window."
-    };
-    EventMsg::Warning(WarningEvent {
-        message: message.into(),
-    })
-}
-
 /// Keep complete, unsampled deliveries even if the compactor trimmed its input
 /// or consumed the ordinary quote budget. The caller holds the history lock.
 pub(crate) fn restore_pending_mail(
@@ -132,14 +133,15 @@ pub(crate) fn restore_pending_mail(
     history: &[ResponseItemEnvelope],
     legacy_enabled: bool,
 ) {
-    let pending = pending_mail(history, legacy_enabled);
+    let sampled_through = crate::context_manager::sampled_through(history);
     let retained_sequences: std::collections::BTreeSet<_> =
         retained.iter().filter_map(history_sequence).collect();
     let mut pending = history
         .iter()
         .filter(|item| {
-            pending(item)
-                && history_sequence(item).is_none_or(|seq| !retained_sequences.contains(&seq))
+            history_sequence(item).is_none_or(|sequence| {
+                sequence > sampled_through && !retained_sequences.contains(&sequence)
+            }) && is_mail(item, legacy_enabled)
         })
         .peekable();
     let Some(first) = pending.peek() else {
@@ -158,7 +160,7 @@ pub(crate) fn restore_pending_mail(
     });
     let Some(checkpoint) = checkpoint else {
         // The token-budget window reset has no summary.
-        retained.extend(pending.cloned());
+        retained.extend(pending.cloned().map(bound_model_copy));
         return;
     };
     let first = first
@@ -171,11 +173,11 @@ pub(crate) fn restore_pending_mail(
         while let Some(next) = pending.next_if(|next| {
             history_sequence(next) <= history_sequence(&item) && history_sequence(&item).is_some()
         }) {
-            merged.push(next.clone());
+            merged.push(bound_model_copy(next.clone()));
         }
         merged.push(item);
     }
-    merged.extend(pending.cloned());
+    merged.extend(pending.cloned().map(bound_model_copy));
     *retained = crate::compact_pending_input::insert_summary(merged, checkpoint, first);
 }
 

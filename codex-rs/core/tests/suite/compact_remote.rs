@@ -397,34 +397,35 @@ async fn remote_compact_v2_retains_metadata_from_resumed_history() -> Result<()>
 #[test_case(false; "local")]
 #[test_case(true; "remote")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn herdr_mail_keeps_the_prefix_until_compaction_and_carries_pending_mail_whole(
-    remote: bool,
-) -> Result<()> {
+async fn herdr_mail_preserves_prefixes_and_bounds_model_copies(remote: bool) -> Result<()> {
     use codex_protocol::codex_plus_plus::herdr_mail;
-    use codex_protocol::models::AgentMessageInputContent;
     use codex_protocol::turn_input::TurnInput;
+    use std::io::Write;
 
     skip_if_no_network!(Ok(()));
     let server = wiremock::MockServer::start().await;
     let ordinary = "Keep the human instruction.\n<hc from=\"t8\">A quoted example</hc>";
     let legacy = "<hc from=\"t1 reporter\">Legacy worker report</hc>";
-    let tagged = "<hc from=\"remote/t2 reviewer\">Peer review finished.</hc>\n<hc>t3 exited</hc>";
-    let pending = "Pending delivery, keep the full text. ".repeat(8_000);
+    let author = "t2 reviewer";
+    let reach = "hc send t2 when done or stuck";
+    let body_bytes = 39_999 - author.len() - reach.len() - herdr_mail::RECIPIENT.len();
+    let exact = format!("{}{}", "π".repeat(body_bytes / 2), "x".repeat(body_bytes % 2));
+    let oversize = format!("Peer starts. {} Peer ends.", "复🧪".repeat(7_000));
+    let tagged = format!(
+        "<hc from=\"{author}\" reach=\"{reach}\">{exact}</hc>\n<hc from=\"t3 worker\">{oversize}</hc>\n<hc>t4 exited</hc>"
+    );
+    let pending = format!("<hc>Pending old mail. {oversize}</hc>");
     let response = |id: &str| {
         sse(vec![
             responses::ev_assistant_message(id, "acknowledged"),
             responses::ev_completed(id),
         ])
     };
-    let compact_response = if remote {
+    let compact = if remote {
         sse(vec![
-            json!({
-                "type": "response.output_item.done",
-                "item": {
-                    "type": "compaction",
-                    "encrypted_content": "HERDR_COMPACTION_CHECKPOINT",
-                },
-            }),
+            json!({"type": "response.output_item.done", "item": {
+                "type": "compaction", "encrypted_content": "HERDR_COMPACTION_CHECKPOINT",
+            }}),
             responses::ev_completed("compact"),
         ])
     } else {
@@ -436,18 +437,18 @@ async fn herdr_mail_keeps_the_prefix_until_compaction_and_carries_pending_mail_w
             response("initial"),
             response("legacy"),
             response("peer"),
-            compact_response,
+            compact,
             response("after"),
             response("continue"),
         ],
     )
     .await;
-    let builder = || herdr_mail_test_builder(remote);
+    let builder = || herdr_mail_test_builder(remote).with_history_mode(ThreadHistoryMode::Legacy);
     let initial = builder().build_with_auto_env(&server).await?;
     initial.submit_text_turn(ordinary).await?;
     initial.submit_text_turn(legacy).await?;
     let home = initial.home.clone();
-    let rollout = initial
+    let path = initial
         .session_configured
         .rollout_path
         .clone()
@@ -455,13 +456,13 @@ async fn herdr_mail_keeps_the_prefix_until_compaction_and_carries_pending_mail_w
     initial.codex.shutdown_and_wait().await?;
 
     let resumed = builder()
-        .resume(&server, home.clone(), rollout.clone())
+        .resume(&server, home.clone(), path.clone())
         .await?;
     resumed
         .codex
         .start_turn_if_idle(TurnInputRequest::new(TurnInput::UserInput {
             content: vec![UserInput::Text {
-                text: tagged.into(),
+                text: tagged.clone(),
                 text_elements: Vec::new(),
             }],
             client_id: Some(format!(
@@ -473,40 +474,39 @@ async fn herdr_mail_keeps_the_prefix_until_compaction_and_carries_pending_mail_w
         .await?;
     wait_for_turn_complete(&resumed.codex).await;
     resumed.codex.shutdown_and_wait().await?;
-    let last = fs::read_to_string(&rollout)?
-        .lines()
-        .last()
-        .map(codex_rollout::parse_rollout_line)
-        .transpose()?
-        .context("last rollout line")?;
+    let rollout = fs::read_to_string(&path)?;
+    assert!(rollout.lines().any(|line| matches!(
+        codex_rollout::parse_rollout_line(line).ok().as_ref().and_then(|line| line.item.event_msg()),
+        Some(EventMsg::UserMessage(event)) if event.message == tagged
+    )));
+    let last =
+        codex_rollout::parse_rollout_line(rollout.lines().last().context("last rollout line")?)?;
     let pending_line = codex_history::RolloutLine {
         timestamp: last.timestamp,
         ordinal: last.ordinal.map(|ordinal| ordinal + 1),
-        item: RolloutItem::ResponseItem(codex_history::ResponseItemEnvelope {
-            item: ResponseItem::AgentMessage {
+        item: RolloutItem::ResponseItem(
+            ResponseItem::Message {
                 id: Some(codex_protocol::ResponseItemId::with_suffix(
-                    "amsg",
+                    "msg",
                     "herdr-pending",
                 )),
-                author: "t4 worker".into(),
-                recipient: herdr_mail::RECIPIENT.into(),
-                content: vec![AgentMessageInputContent::InputText {
-                    text: pending.clone(),
-                }],
+                role: "user".into(),
+                content: vec![input_text(pending.clone())],
+                phase: None,
+                status: None,
+                encrypted_content: None,
                 internal_chat_message_metadata_passthrough: None,
-            },
-            metadata: Some(CodexHarnessMetadata {
-                herdr_mail: true,
-                ..Default::default()
-            }),
-        }),
+            }
+            .into(),
+        ),
     };
-    use std::io::Write;
-    let mut file = fs::OpenOptions::new().append(true).open(&rollout)?;
-    writeln!(file, "{}", serde_json::to_string(&pending_line)?)?;
-    drop(file);
+    writeln!(
+        fs::OpenOptions::new().append(true).open(&path)?,
+        "{}",
+        serde_json::to_string(&pending_line)?
+    )?;
     let resumed = builder()
-        .resume(&server, home.clone(), rollout.clone())
+        .resume(&server, home.clone(), path.clone())
         .await?;
     resumed
         .codex
@@ -519,12 +519,11 @@ async fn herdr_mail_keeps_the_prefix_until_compaction_and_carries_pending_mail_w
     wait_for_turn_complete(&resumed.codex).await;
     resumed.submit_text_turn("Continue after compact").await?;
     resumed.codex.shutdown_and_wait().await?;
-    let resumed = builder().resume(&server, home, rollout).await?;
+    let resumed = builder().resume(&server, home, path.clone()).await?;
     resumed.submit_text_turn("Continue after resume").await?;
     resumed.codex.shutdown_and_wait().await?;
 
     let requests = mock.requests();
-    assert_eq!(requests.len(), 6);
     let [
         human,
         legacy_turn,
@@ -534,7 +533,7 @@ async fn herdr_mail_keeps_the_prefix_until_compaction_and_carries_pending_mail_w
         after_resume,
     ] = requests.as_slice()
     else {
-        unreachable!()
+        anyhow::bail!("expected six requests, got {}", requests.len());
     };
     let messages = |request: &responses::ResponsesRequest| {
         request
@@ -543,60 +542,56 @@ async fn herdr_mail_keeps_the_prefix_until_compaction_and_carries_pending_mail_w
             .filter(|item| item["type"] == "agent_message" || item["role"] == "user")
             .collect::<Vec<_>>()
     };
-    let human_input = messages(human);
-    let legacy_input = messages(legacy_turn);
-    let peer_input = messages(first_peer);
-    let compact_input = messages(compactor);
-    assert!(legacy_input.starts_with(&human_input));
-    assert!(peer_input.starts_with(&legacy_input));
-    assert!(compact_input.starts_with(&peer_input));
-    assert_eq!(
-        first_peer
-            .inputs_of_type("agent_message")
-            .iter()
-            .map(|item| (&item["author"], &item["content"][0]["text"]))
-            .collect::<Vec<_>>(),
-        vec![
-            (
-                &json!("remote/t2 reviewer"),
-                &json!("Peer review finished.")
-            ),
-            (&json!("Herdr"), &json!("t3 exited")),
-        ]
-    );
-    assert!(first_peer.body_contains_text(legacy));
-    assert!(!first_peer.body_contains_text(tagged));
-
-    if remote {
-        assert_eq!(checkpoint.inputs_of_type("compaction").len(), 1);
-    } else {
-        assert!(checkpoint.body_contains_text(codex_core::compact::SUMMARY_PREFIX));
+    for pair in [human, legacy_turn, first_peer, compactor].windows(2) {
+        assert!(messages(pair[1]).starts_with(&messages(pair[0])));
     }
-    let expected_pending = compactor
-        .inputs_of_type("agent_message")
-        .pop()
-        .context("pending mail")?;
-    assert!(
-        expected_pending["content"][0]["text"] == pending,
-        "compaction request must include the complete pending body"
+    let peer = first_peer.inputs_of_type("agent_message");
+    assert_eq!(peer.len(), 3);
+    assert_eq!(peer[0]["author"], author);
+    let exact_text = format!("{reach}\n{exact}");
+    assert!(peer[0]["content"][0]["text"] == exact_text);
+    assert_eq!(
+        author.len() + exact_text.len() + herdr_mail::RECIPIENT.len(),
+        40_000
     );
-    for request in [checkpoint, after_resume] {
-        let mail = request.inputs_of_type("agent_message");
-        assert_eq!(mail.len(), 1);
-        assert!(
-            mail[0] == expected_pending,
-            "pending mail changed at the checkpoint"
-        );
+    let truncated = peer[1]["content"][0]["text"]
+        .as_str()
+        .context("peer text")?;
+    assert!(truncated.starts_with("Peer starts.") && truncated.ends_with("Peer ends."));
+    assert!(truncated.contains("…Herdr mail truncated…"));
+    assert!(truncated.len() + "t3 worker".len() + herdr_mail::RECIPIENT.len() <= 40_000);
+    assert_eq!(peer[2]["author"], "Herdr");
+    assert!(compactor.body_contains_text(&pending));
 
+    for request in [checkpoint, after_resume] {
+        assert!(request.inputs_of_type("agent_message").is_empty());
         assert!(request.body_contains_text(ordinary));
         assert!(!request.body_contains_text("Legacy worker report"));
-        assert!(!request.body_contains_text("Peer review finished."));
+        let pending_copy = request
+            .input()
+            .into_iter()
+            .find(|item| item["id"] == "msg_herdr-pending")
+            .context("pending legacy message missing from the new window")?;
+        let text = pending_copy["content"][0]["text"]
+            .as_str()
+            .context("pending legacy text")?;
+        assert!(text.contains("…Herdr mail truncated…") && text.len() <= 40_000);
         assert_eq!(
             request.body_json().get("prompt_cache_key"),
             human.body_json().get("prompt_cache_key")
         );
     }
     assert!(messages(after_resume).starts_with(&messages(checkpoint)));
+    let saved = fs::read_to_string(path)?;
+    assert!(saved.lines().any(|line| {
+        codex_rollout::parse_rollout_line(line).is_ok_and(|line| {
+            matches!(line.item, RolloutItem::Compacted(item) if item.replacement_history
+            .is_some_and(|history| history.iter().any(|entry| {
+                entry.item.id().is_some_and(|id| id.to_string() == "msg_herdr-pending")
+                    && entry.metadata.as_ref().is_some_and(|metadata| metadata.herdr_mail)
+            })))
+        })
+    }));
     Ok(())
 }
 
@@ -614,138 +609,6 @@ fn herdr_mail_test_builder(remote: bool) -> TestCodexBuilder {
                     });
             }
         })
-}
-
-#[test_case(false, ThreadHistoryMode::Legacy; "combined_prompt_fits_after_trimming")]
-#[test_case(true, ThreadHistoryMode::Legacy; "legacy_pending_mail_never_fits")]
-#[test_case(true, ThreadHistoryMode::Paginated; "paginated_pending_mail_never_fits")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn local_compaction_retries_without_discarding_rejected_herdr_mail(
-    mail_does_not_fit: bool,
-    history_mode: ThreadHistoryMode,
-) -> Result<()> {
-    use codex_protocol::codex_plus_plus::herdr_mail;
-    use codex_protocol::items::TurnItem;
-    use codex_protocol::turn_input::TurnInput;
-
-    skip_if_no_network!(Ok(()));
-    let server = wiremock::MockServer::start().await;
-    let earlier = "Earlier human context to trim on retry";
-    let mail = "<hc from=\"t4 worker\">Keep this exact pending delivery.</hc>";
-    let body = "Keep this exact pending delivery.";
-    let mock = responses::mount_response_handler(&server, move |request| {
-        if request.body_contains_text(body)
-            && (mail_does_not_fit || request.body_contains_text(earlier))
-        {
-            ResponseTemplate::new(/*s*/ 400).set_body_json(json!({
-                "error": {
-                    "type": "invalid_request_error",
-                    "code": "context_length_exceeded",
-                    "message": "Your input exceeds the context window of this model.",
-                    "param": "input",
-                },
-            }))
-        } else {
-            responses::sse_response(sse(vec![
-                responses::ev_assistant_message("summary", "summary"),
-                responses::ev_completed("response"),
-            ]))
-        }
-    })
-    .await;
-
-    let test = herdr_mail_test_builder(/*remote*/ false)
-        .with_history_mode(history_mode)
-        .build_with_auto_env(&server)
-        .await?;
-    test.submit_text_turn(earlier).await?;
-    test.codex
-        .start_turn_if_idle(TurnInputRequest::new(TurnInput::UserInput {
-            content: vec![UserInput::Text {
-                text: mail.into(),
-                text_elements: Vec::new(),
-            }],
-            client_id: Some(format!(
-                "{}{}",
-                herdr_mail::CLIENT_ID_PREFIX,
-                uuid::Uuid::new_v4()
-            )),
-        }))
-        .await?;
-    wait_for_turn_complete(&test.codex).await;
-    let before_compact = mock.requests().len();
-    assert_eq!(
-        before_compact, 2,
-        "normal inference must stop after provider rejection"
-    );
-
-    test.codex.submit(Op::Compact).await?;
-    if mail_does_not_fit {
-        let guidance = wait_for_event_match(&test.codex, |event| match event {
-            EventMsg::Warning(warning) if warning.message.contains("Herdr mail") => {
-                Some(Ok(warning.message.clone()))
-            }
-            EventMsg::TurnComplete(_) => Some(Err(anyhow::anyhow!(
-                "expected pending-mail recovery guidance"
-            ))),
-            _ => None,
-        })
-        .await?;
-        assert!(guidance.contains("larger context window"));
-        assert_eq!(
-            guidance.contains("Rewind"),
-            history_mode == ThreadHistoryMode::Paginated
-        );
-        wait_for_event(&test.codex, |event| {
-            matches!(event, EventMsg::Error(error)
-            if error.codex_error_info == Some(CodexErrorInfo::ContextWindowExceeded))
-        })
-        .await;
-    }
-    wait_for_turn_complete(&test.codex).await;
-    test.codex.shutdown_and_wait().await?;
-
-    let requests = mock.requests();
-    let attempts = &requests[before_compact..];
-    assert!(
-        attempts.len() >= 2,
-        "compaction should retry without older history"
-    );
-    for attempt in attempts {
-        assert!(attempt.body_contains_text(codex_core::compact::SUMMARIZATION_PROMPT));
-        let deliveries = attempt.inputs_of_type("agent_message");
-        assert_eq!(deliveries.len(), 1);
-        assert_eq!(deliveries[0]["content"][0]["text"], body);
-    }
-    assert!(
-        attempts
-            .windows(2)
-            .all(|pair| pair[0].input().len() > pair[1].input().len())
-    );
-
-    let path = test
-        .session_configured
-        .rollout_path
-        .context("rollout path")?;
-    let rollout = fs::read_to_string(path)?
-        .lines()
-        .map(codex_rollout::parse_rollout_line)
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    assert_eq!(
-        rollout
-            .iter()
-            .any(|line| matches!(line.item, RolloutItem::Compacted(_))),
-        !mail_does_not_fit,
-        "an exhausted retry must not install a replacement window",
-    );
-    assert!(rollout.iter().any(|line| match line.item.event_msg() {
-        Some(EventMsg::UserMessage(event)) => event.message == mail,
-        Some(EventMsg::ItemCompleted(event)) => {
-            matches!(&event.item, TurnItem::UserMessage(item) if item.message() == mail)
-        }
-        _ => false,
-    }));
-    Ok(())
 }
 
 #[test_case(false; "feature_disabled")]
