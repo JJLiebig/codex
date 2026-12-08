@@ -425,7 +425,8 @@ async fn herdr_mail_preserves_prefixes_and_bounds_model_copies(remote: bool) -> 
         "<hc from=\"{author}\" reach=\"{reach}\">{exact}</hc>\n<hc from=\"t3 worker\">{oversize}</hc>\n<hc>t4 exited</hc>"
     );
     let pending_neighbor = format!("<hc>{exact}</hc>");
-    let pending = format!("<hc>Pending old mail. {oversize}</hc>\n{pending_neighbor}");
+    let pending =
+        format!("<hc from=\"t5 caller\">Pending old mail. {oversize}</hc>\n{pending_neighbor}");
     let response = |id: &str| {
         sse(vec![
             responses::ev_assistant_message(id, "acknowledged"),
@@ -525,10 +526,10 @@ async fn herdr_mail_preserves_prefixes_and_bounds_model_copies(remote: bool) -> 
             .into(),
         ),
     };
+    let pending_rollout = serde_json::to_string(&pending_line)?;
     writeln!(
         fs::OpenOptions::new().append(true).open(&path)?,
-        "{}",
-        serde_json::to_string(&pending_line)?
+        "{pending_rollout}",
     )?;
     let resumed = builder()
         .resume(&server, home.clone(), path.clone())
@@ -589,23 +590,35 @@ async fn herdr_mail_preserves_prefixes_and_bounds_model_copies(remote: bool) -> 
     assert!(compactor.body_contains_text(&pending));
 
     for request in [checkpoint, after_resume] {
-        assert!(request.inputs_of_type("agent_message").is_empty());
         assert!(request.body_contains_text(ordinary));
         assert!(!request.body_contains_text("Legacy worker report"));
-        let pending_copy = request
-            .input()
-            .into_iter()
-            .find(|item| item["id"] == "msg_herdr-pending")
-            .context("pending legacy message missing from the new window")?;
-        let text = pending_copy["content"][0]["text"]
-            .as_str()
-            .context("pending legacy text")?;
-        let (first, second) = text.rsplit_once('\n').context("pending legacy batch")?;
-        assert!(first.contains("…Herdr mail truncated…") && first.len() <= 40_000);
-        assert!(
-            second == pending_neighbor,
-            "a neighboring delivery within the limit must stay whole"
+        let copies = request.inputs_of_type("agent_message");
+        let [first, second] = copies.as_slice() else {
+            anyhow::bail!("expected two ordered deliveries from one pending legacy item");
+        };
+        assert_eq!(first["author"], "t5 caller");
+        assert_eq!(second["author"], "Herdr");
+        let (first_text, second_text) = (
+            first["content"][0]["text"]
+                .as_str()
+                .context("first pending text")?,
+            second["content"][0]["text"]
+                .as_str()
+                .context("second pending text")?,
         );
+        assert!(first_text.starts_with("Pending old mail. Peer starts."));
+        assert!(first_text.contains("…Herdr mail truncated…"));
+        assert!(first_text.ends_with("Peer ends."));
+        assert!(
+            second_text == exact,
+            "the neighboring delivery must stay whole"
+        );
+        for (copy, text) in [(first, first_text), (second, second_text)] {
+            let bytes = copy["author"].as_str().context("sender")?.len()
+                + copy["recipient"].as_str().context("recipient")?.len()
+                + text.len();
+            assert!(codex_utils_string::approx_tokens_from_byte_count(bytes) <= 10_000);
+        }
         assert_eq!(
             request.body_json().get("prompt_cache_key"),
             human.body_json().get("prompt_cache_key")
@@ -613,13 +626,14 @@ async fn herdr_mail_preserves_prefixes_and_bounds_model_copies(remote: bool) -> 
     }
     assert!(messages(after_resume).starts_with(&messages(checkpoint)));
     let saved = fs::read_to_string(path)?;
+    assert!(saved.lines().any(|line| line == pending_rollout));
     assert!(saved.lines().any(|line| {
         codex_rollout::parse_rollout_line(line).is_ok_and(|line| {
             matches!(line.item, RolloutItem::Compacted(item) if item.replacement_history.as_ref()
-            .is_some_and(|history| history.iter().any(|entry| {
-                entry.item.id().is_some_and(|id| id.to_string() == "msg_herdr-pending")
+            .is_some_and(|history| history.iter().filter(|entry| {
+                matches!(entry.item, ResponseItem::AgentMessage { .. })
                     && entry.metadata.as_ref().and_then(|metadata| metadata.herdr_mail) == Some(true)
-            })))
+            }).count() == 2))
         })
     }));
     Ok(())

@@ -15,7 +15,6 @@ pub struct Delivery<'a> {
     pub sender: &'a str,
     pub reach: Option<&'a str>,
     pub body: &'a str,
-    pub envelope: &'a str,
 }
 
 pub fn parse(input: &str) -> Option<Vec<Delivery<'_>>> {
@@ -65,7 +64,6 @@ pub fn parse(input: &str) -> Option<Vec<Delivery<'_>>> {
             sender,
             reach,
             body,
-            envelope: &rest[..rest.len() - remaining.len()],
         });
         rest = remaining.trim_start();
     }

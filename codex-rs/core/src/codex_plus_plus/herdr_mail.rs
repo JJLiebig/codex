@@ -1,5 +1,6 @@
 use codex_history::CodexHarnessMetadata;
 use codex_history::ResponseItemEnvelope;
+use codex_protocol::ResponseItemId;
 use codex_protocol::codex_plus_plus::herdr_mail;
 use codex_protocol::models::AgentMessageInputContent;
 use codex_protocol::models::ContentItem;
@@ -11,6 +12,8 @@ use codex_utils_string::truncate_middle_with_marker;
 use crate::compact_pending_input::MAX_RETAINED_AGENT_MESSAGE_TOKENS;
 
 const TRUNCATED: &str = "…Herdr mail truncated…";
+const MODEL_COPY_BUDGET: usize =
+    approx_bytes_for_tokens(MAX_RETAINED_AGENT_MESSAGE_TOKENS as usize);
 
 pub(crate) fn enabled(client: Option<&str>, version: Option<&str>) -> bool {
     client == Some("codex-tui")
@@ -50,89 +53,78 @@ pub(crate) fn model_items(
     acceptance_order: Option<u64>,
 ) -> Vec<ResponseItemEnvelope> {
     let deliveries = legacy_text(&item).and_then(|text| marked_deliveries(client_id, text));
-    let metadata = |is_mail, order| {
-        Some(CodexHarnessMetadata {
-            herdr_mail: Some(is_mail),
-            user_input_order: order,
-            ..Default::default()
-        })
+    let metadata = CodexHarnessMetadata {
+        herdr_mail: Some(false),
+        user_input_order: acceptance_order,
+        ..Default::default()
     };
     // The TUI attaches this private marker to the submission itself so a
     // steer can originate from a different client than the active turn.
     if let Some(deliveries) = deliveries {
-        return deliveries
-            .into_iter()
-            .enumerate()
-            .map(|(index, delivery)| ResponseItemEnvelope {
-                item: ResponseItem::AgentMessage {
-                    id: if index == 0 { item.id().cloned() } else { None },
-                    author: delivery.sender.to_owned(),
-                    recipient: herdr_mail::RECIPIENT.to_owned(),
-                    content: vec![AgentMessageInputContent::InputText {
-                        text: match delivery.reach {
-                            Some(reach) => format!("{reach}\n{}", delivery.body),
-                            None => delivery.body.to_owned(),
-                        },
-                    }],
-                    internal_chat_message_metadata_passthrough: None,
-                },
-                metadata: metadata(
-                    /*is_mail*/ true,
-                    if index == 0 { acceptance_order } else { None },
-                ),
-            })
-            .map(bound_model_copy)
-            .collect();
+        return agent_model_items(deliveries, metadata, item.id().cloned());
     }
     vec![ResponseItemEnvelope {
         item,
-        metadata: metadata(/*is_mail*/ false, acceptance_order),
+        metadata: Some(metadata),
     }]
 }
 
-fn bound_model_copy(mut envelope: ResponseItemEnvelope) -> ResponseItemEnvelope {
+fn agent_model_items(
+    deliveries: Vec<herdr_mail::Delivery<'_>>,
+    mut first_metadata: CodexHarnessMetadata,
+    mut first_id: Option<ResponseItemId>,
+) -> Vec<ResponseItemEnvelope> {
+    let mail_metadata = CodexHarnessMetadata {
+        herdr_mail: Some(true),
+        ..Default::default()
+    };
+    first_metadata.herdr_mail = Some(true);
+    let metadata = std::iter::once(first_metadata).chain(std::iter::repeat(mail_metadata));
     // Use the same byte-based token estimate as native pending agent mail.
     // Charge sender and recipient as well as the text, including reach and the marker.
-    let budget = approx_bytes_for_tokens(MAX_RETAINED_AGENT_MESSAGE_TOKENS as usize);
-    let (text, budget) = match &mut envelope.item {
-        ResponseItem::AgentMessage {
-            author,
-            recipient,
-            content,
-            ..
-        } => {
-            let sender_budget = budget.saturating_sub(recipient.len() + TRUNCATED.len());
-            if author.len() > sender_budget {
-                *author = truncate_middle_with_marker(author, sender_budget, TRUNCATED);
-            }
-            let [AgentMessageInputContent::InputText { text }] = content.as_mut_slice() else {
-                return envelope;
+    let available = MODEL_COPY_BUDGET - herdr_mail::RECIPIENT.len();
+    deliveries
+        .into_iter()
+        .zip(metadata)
+        .map(|(delivery, metadata)| {
+            let author = truncate_middle_with_marker(
+                delivery.sender,
+                available - TRUNCATED.len(),
+                TRUNCATED,
+            );
+            let text = match delivery.reach {
+                Some(reach) => format!("{reach}\n{}", delivery.body),
+                None => delivery.body.to_owned(),
             };
-            (text, budget.saturating_sub(author.len() + recipient.len()))
-        }
-        ResponseItem::Message { content, .. } => {
-            let [ContentItem::InputText { text }] = content.as_mut_slice() else {
-                return envelope;
-            };
-            if let Some(deliveries) = herdr_mail::parse(text)
-                && deliveries.iter().any(|mail| mail.envelope.len() > budget)
-            {
-                *text = deliveries
-                    .iter()
-                    .map(|mail| truncate_middle_with_marker(mail.envelope, budget, TRUNCATED))
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                // A shortened old envelope may no longer parse on the next compaction.
-                envelope.metadata.get_or_insert_default().herdr_mail = Some(true);
+            let text = truncate_middle_with_marker(&text, available - author.len(), TRUNCATED);
+            ResponseItemEnvelope {
+                item: ResponseItem::AgentMessage {
+                    id: first_id.take(),
+                    author,
+                    recipient: herdr_mail::RECIPIENT.to_owned(),
+                    content: vec![AgentMessageInputContent::InputText { text }],
+                    internal_chat_message_metadata_passthrough: None,
+                },
+                metadata: Some(metadata),
             }
-            return envelope;
-        }
-        _ => return envelope,
-    };
-    if text.len() > budget {
-        *text = truncate_middle_with_marker(text, budget, TRUNCATED);
+        })
+        .collect()
+}
+
+fn restored_model_items(envelope: &ResponseItemEnvelope) -> Vec<ResponseItemEnvelope> {
+    // The old transcript stays intact. A replacement checkpoint is the first
+    // place an oversized legacy item may become separate native deliveries.
+    if let Some(text) = legacy_text(&envelope.item)
+        && text.len() > MODEL_COPY_BUDGET
+        && let Some(deliveries) = herdr_mail::parse(text)
+    {
+        return agent_model_items(
+            deliveries,
+            envelope.metadata.clone().unwrap_or_default(),
+            /*first_id*/ None,
+        );
     }
-    envelope
+    vec![envelope.clone()]
 }
 
 pub(crate) fn is_mail(envelope: &ResponseItemEnvelope, legacy_enabled: bool) -> bool {
@@ -188,7 +180,7 @@ pub(crate) fn restore_pending_mail(
     });
     let Some(checkpoint) = checkpoint else {
         // The token-budget window reset has no summary.
-        retained.extend(pending.cloned().map(bound_model_copy));
+        retained.extend(pending.flat_map(restored_model_items));
         return;
     };
     let first = first
@@ -201,11 +193,11 @@ pub(crate) fn restore_pending_mail(
         while let Some(next) = pending.next_if(|next| {
             history_sequence(next) <= history_sequence(&item) && history_sequence(&item).is_some()
         }) {
-            merged.push(bound_model_copy(next.clone()));
+            merged.extend(restored_model_items(next));
         }
         merged.push(item);
     }
-    merged.extend(pending.cloned().map(bound_model_copy));
+    merged.extend(pending.flat_map(restored_model_items));
     *retained = crate::compact_pending_input::insert_summary(merged, checkpoint, first);
 }
 
