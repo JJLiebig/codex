@@ -384,7 +384,7 @@ async fn run_compact_task_inner_impl(
                     sess.send_event(
                         &turn_context,
                         EventMsg::Warning(codex_protocol::protocol::WarningEvent {
-                            message: "Herdr mail is still pending. Shorten it or switch to a model with a larger context window.".into(),
+                            message: "Herdr mail is still pending. Rewind before the delivery and shorten it, or switch to a model with a larger context window.".into(),
                         }),
                     ).await;
                 }

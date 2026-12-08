@@ -623,7 +623,6 @@ async fn local_compaction_retries_without_discarding_rejected_herdr_mail(
     mail_does_not_fit: bool,
 ) -> Result<()> {
     use codex_protocol::codex_plus_plus::herdr_mail;
-    use codex_protocol::items::TurnItem;
     use codex_protocol::turn_input::TurnInput;
 
     skip_if_no_network!(Ok(()));
@@ -688,7 +687,7 @@ async fn local_compaction_retries_without_discarding_rejected_herdr_mail(
             _ => None,
         })
         .await?;
-        assert!(guidance.contains("Shorten it or switch"));
+        assert!(guidance.contains("Rewind before the delivery and shorten it"));
         wait_for_event(&test.codex, |event| {
             matches!(event, EventMsg::Error(error)
             if error.codex_error_info == Some(CodexErrorInfo::ContextWindowExceeded))
@@ -732,8 +731,7 @@ async fn local_compaction_retries_without_discarding_rejected_herdr_mail(
         "an exhausted retry must not install a replacement window",
     );
     assert!(rollout.iter().any(|line| matches!(line.item.event_msg(),
-        Some(EventMsg::ItemCompleted(event))
-            if matches!(&event.item, TurnItem::UserMessage(item) if item.message() == mail)
+        Some(EventMsg::UserMessage(event)) if event.message == mail
     )));
     Ok(())
 }
