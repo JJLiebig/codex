@@ -1,3 +1,6 @@
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+
 use codex_history::CodexHarnessMetadata;
 use codex_history::ResponseItemEnvelope;
 use codex_protocol::ResponseItemId;
@@ -154,20 +157,19 @@ pub(crate) fn restore_pending_mail(
     legacy_enabled: bool,
 ) {
     let sampled_through = crate::context_manager::sampled_through(history);
-    let retained_sequences: std::collections::BTreeSet<_> =
-        retained.iter().filter_map(history_sequence).collect();
+    let retained_sequences: BTreeSet<_> = retained.iter().filter_map(history_sequence).collect();
     let mut pending = history
         .iter()
-        .filter(|item| {
+        .enumerate()
+        .filter(|(_, item)| {
             history_sequence(item).is_none_or(|sequence| {
                 sequence > sampled_through && !retained_sequences.contains(&sequence)
             }) && is_mail(item, legacy_enabled)
         })
         .peekable();
-    let Some(first) = pending.peek() else {
+    if pending.peek().is_none() {
         return;
-    };
-    let first = history_sequence(first);
+    }
     let checkpoint = retained.iter().rposition(|item| match &item.item {
         ResponseItem::Compaction { .. } | ResponseItem::ContextCompaction { .. } => true,
         ResponseItem::Message { role, content, .. } if role == "user" => {
@@ -180,25 +182,34 @@ pub(crate) fn restore_pending_mail(
     });
     let Some(checkpoint) = checkpoint else {
         // The token-budget window reset has no summary.
-        retained.extend(pending.flat_map(restored_model_items));
+        retained.extend(pending.flat_map(|(_, item)| restored_model_items(item)));
         return;
     };
-    let first = first
-        .into_iter()
-        .chain(retained[checkpoint + 1..].iter().find_map(history_sequence))
-        .min();
-    let checkpoint = retained.remove(checkpoint);
+    // Sampling sequences identify source items. Their numeric order can differ
+    // from history order when a checkpoint split a pending legacy batch.
+    let source_positions: BTreeMap<_, _> = history
+        .iter()
+        .enumerate()
+        .filter_map(|(position, item)| Some((history_sequence(item)?, position)))
+        .collect();
+    let mut summary = Some(retained.remove(checkpoint));
     let mut merged = Vec::with_capacity(retained.len());
-    for item in std::mem::take(retained) {
-        while let Some(next) = pending.next_if(|next| {
-            history_sequence(next) <= history_sequence(&item) && history_sequence(&item).is_some()
-        }) {
+    for (index, item) in std::mem::take(retained).into_iter().enumerate() {
+        if index == checkpoint {
+            merged.extend(summary.take());
+        }
+        let position = history_sequence(&item).and_then(|sequence| source_positions.get(&sequence));
+        while let Some((_, next)) =
+            pending.next_if(|(next, _)| position.is_some_and(|position| next < position))
+        {
+            merged.extend(summary.take());
             merged.extend(restored_model_items(next));
         }
         merged.push(item);
     }
-    merged.extend(pending.flat_map(restored_model_items));
-    *retained = crate::compact_pending_input::insert_summary(merged, checkpoint, first);
+    merged.extend(summary);
+    merged.extend(pending.flat_map(|(_, item)| restored_model_items(item)));
+    *retained = merged;
 }
 
 fn history_sequence(item: &ResponseItemEnvelope) -> Option<u64> {

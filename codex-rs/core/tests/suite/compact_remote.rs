@@ -427,6 +427,7 @@ async fn herdr_mail_preserves_prefixes_and_bounds_model_copies(remote: bool) -> 
     let pending_neighbor = format!("<hc>{exact}</hc>");
     let pending =
         format!("<hc from=\"t5 caller\">Pending old mail. {oversize}</hc>\n{pending_neighbor}");
+    let following = "An ordinary pending prompt after the legacy batch";
     let response = |id: &str| {
         sse(vec![
             responses::ev_assistant_message(id, "acknowledged"),
@@ -449,6 +450,7 @@ async fn herdr_mail_preserves_prefixes_and_bounds_model_copies(remote: bool) -> 
             response("initial"),
             response("legacy"),
             response("peer"),
+            compact.clone(),
             compact,
             response("after"),
             response("continue"),
@@ -507,17 +509,14 @@ async fn herdr_mail_preserves_prefixes_and_bounds_model_copies(remote: bool) -> 
     )));
     let last =
         codex_rollout::parse_rollout_line(rollout.lines().last().context("last rollout line")?)?;
-    let pending_line = codex_history::RolloutLine {
-        timestamp: last.timestamp,
-        ordinal: last.ordinal.map(|ordinal| ordinal + 1),
+    let line = |text, ordinal_offset, suffix| codex_history::RolloutLine {
+        timestamp: last.timestamp.clone(),
+        ordinal: last.ordinal.map(|ordinal| ordinal + ordinal_offset),
         item: RolloutItem::ResponseItem(
             ResponseItem::Message {
-                id: Some(codex_protocol::ResponseItemId::with_suffix(
-                    "msg",
-                    "herdr-pending",
-                )),
+                id: Some(codex_protocol::ResponseItemId::with_suffix("msg", suffix)),
                 role: "user".into(),
-                content: vec![input_text(pending.clone())],
+                content: vec![input_text(text)],
                 phase: None,
                 status: None,
                 encrypted_content: None,
@@ -526,10 +525,11 @@ async fn herdr_mail_preserves_prefixes_and_bounds_model_copies(remote: bool) -> 
             .into(),
         ),
     };
-    let pending_rollout = serde_json::to_string(&pending_line)?;
+    let pending_rollout = serde_json::to_string(&line(pending.clone(), 1, "herdr-pending"))?;
+    let following_rollout = serde_json::to_string(&line(following.into(), 2, "following"))?;
     writeln!(
         fs::OpenOptions::new().append(true).open(&path)?,
-        "{pending_rollout}",
+        "{pending_rollout}\n{following_rollout}",
     )?;
     let resumed = builder()
         .resume(&server, home.clone(), path.clone())
@@ -541,6 +541,8 @@ async fn herdr_mail_preserves_prefixes_and_bounds_model_copies(remote: bool) -> 
             Some(format!("1.0.0{}", herdr_mail::CLIENT_VERSION_SUFFIX)),
         )
         .await?;
+    resumed.codex.submit(Op::Compact).await?;
+    wait_for_turn_complete(&resumed.codex).await;
     resumed.codex.submit(Op::Compact).await?;
     wait_for_turn_complete(&resumed.codex).await;
     resumed.submit_text_turn("Continue after compact").await?;
@@ -555,11 +557,12 @@ async fn herdr_mail_preserves_prefixes_and_bounds_model_copies(remote: bool) -> 
         legacy_turn,
         first_peer,
         compactor,
+        second_compactor,
         checkpoint,
         after_resume,
     ] = requests.as_slice()
     else {
-        anyhow::bail!("expected six requests, got {}", requests.len());
+        anyhow::bail!("expected seven requests, got {}", requests.len());
     };
     let messages = |request: &responses::ResponsesRequest| {
         request
@@ -589,13 +592,20 @@ async fn herdr_mail_preserves_prefixes_and_bounds_model_copies(remote: bool) -> 
     assert_eq!(peer[2]["author"], "Herdr");
     assert!(compactor.body_contains_text(&pending));
 
-    for request in [checkpoint, after_resume] {
+    for request in [second_compactor, checkpoint, after_resume] {
         assert!(request.body_contains_text(ordinary));
         assert!(!request.body_contains_text("Legacy worker report"));
         let copies = request.inputs_of_type("agent_message");
         let [first, second] = copies.as_slice() else {
             anyhow::bail!("expected two ordered deliveries from one pending legacy item");
         };
+        let input = request.input();
+        let batch_and_following = input
+            .iter()
+            .filter(|item| item["type"] == "agent_message" || item["id"] == "msg_following")
+            .collect::<Vec<_>>();
+        assert_eq!(batch_and_following.len(), 3);
+        assert_eq!(&batch_and_following[..2], &[first, second]);
         assert_eq!(first["author"], "t5 caller");
         assert_eq!(second["author"], "Herdr");
         let (first_text, second_text) = (
