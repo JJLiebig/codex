@@ -11,8 +11,10 @@ use codex_utils_path_uri::LegacyAppPathString;
 use codex_utils_path_uri::PathConvention;
 use codex_utils_path_uri::PathUri;
 use globset::Candidate;
+use globset::Glob;
 use globset::GlobBuilder;
 use globset::GlobMatcher;
+use globset::GlobSet;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::Serialize;
@@ -28,10 +30,12 @@ use crate::protocol::WritableRoot;
 mod deny_read_validator;
 mod enforcement;
 mod local_aliases;
+mod path_access;
 mod target;
 mod windows_glob;
 
 use local_aliases::LocalPolicyContext;
+use path_access::PathAccessMatcher;
 
 pub use deny_read_validator::DenyReadValidator;
 pub use deny_read_validator::DenyReadViolation;
@@ -41,10 +45,11 @@ pub use local_aliases::LocalFileSystemPolicyMatcher;
 pub use windows_glob::WindowsDenyReadGlobScan;
 pub use windows_glob::windows_deny_read_glob_scan;
 
-/// Selects native execution projection or an unresolved, lossless transport template.
+/// Selects local enforcement, a remote response, or a lossless transport template.
 #[derive(Clone, Copy)]
 pub(crate) enum LegacySandboxPolicyProjection<'a> {
     Cwd(&'a Path),
+    RemoteResponse(&'a Path),
     Template,
 }
 
@@ -53,13 +58,32 @@ const PROTECTED_METADATA_AGENTS_PATH_NAME: &str = ".agents";
 const PROTECTED_METADATA_CODEX_PATH_NAME: &str = ".codex";
 const PROTECTED_METADATA_AWS_PATH_NAME: &str = ".aws";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProtectedMetadata {
+    Git,
+    Agents,
+    Codex,
+    Aws,
+}
+
+impl ProtectedMetadata {
+    const ALL: [Self; 4] = [Self::Git, Self::Agents, Self::Codex, Self::Aws];
+
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Git => PROTECTED_METADATA_GIT_PATH_NAME,
+            Self::Agents => PROTECTED_METADATA_AGENTS_PATH_NAME,
+            Self::Codex => PROTECTED_METADATA_CODEX_PATH_NAME,
+            Self::Aws => PROTECTED_METADATA_AWS_PATH_NAME,
+        }
+    }
+}
+
 /// Top-level workspace metadata paths that stay protected under writable roots.
-pub const PROTECTED_METADATA_PATH_NAMES: &[&str] = &[
-    PROTECTED_METADATA_GIT_PATH_NAME,
-    PROTECTED_METADATA_AGENTS_PATH_NAME,
-    PROTECTED_METADATA_CODEX_PATH_NAME,
-    PROTECTED_METADATA_AWS_PATH_NAME,
-];
+pub const PROTECTED_METADATA_PATH_NAMES: &[&str] = &{
+    let [git, agents, codex, aws] = ProtectedMetadata::ALL;
+    [git.as_str(), agents.as_str(), codex.as_str(), aws.as_str()]
+};
 
 /// Returns true when a path basename is one of the protected workspace metadata names.
 pub fn is_protected_metadata_name(name: &OsStr) -> bool {
@@ -83,9 +107,11 @@ pub fn forbidden_agent_metadata_write(
     }
 
     with_local_policy_context(path, cwd, |path, context| {
-        file_system_sandbox_policy
-            .metadata_write_denial(path, context)
-            .filter(|_| !file_system_sandbox_policy.can_write_path(path, context))
+        let matching = PathAccessMatcher::new(Cow::Borrowed(file_system_sandbox_policy), *context);
+        matching
+            .metadata_write_denial(path)
+            .filter(|_| !matching.can_write_path(path))
+            .map(ProtectedMetadata::as_str)
     })?
 }
 
@@ -315,8 +341,63 @@ pub struct ReadDenyMatcher {
 /// Prepared PathUri deny roots and globs for repeated executor-owned read checks.
 struct PreparedReadDenyMatcher {
     denied_roots: Vec<PathUri>,
-    deny_read_matchers: Vec<GlobMatcher>,
+    deny_globs: Option<CompiledDenyGlobs>,
     invalid_pattern: bool,
+}
+
+enum CompiledDenyGlobs {
+    Set(GlobSet),
+    Individual(Vec<GlobMatcher>),
+}
+
+impl CompiledDenyGlobs {
+    fn compile(globs: &[Glob], convention: PathConvention) -> Option<Self> {
+        if globs.is_empty() {
+            return None;
+        }
+        // Windows rules are case-insensitive, so GlobSet uses regexes. Its case-sensitive
+        // filename shortcuts can disagree with individual matches on POSIX paths.
+        if convention == PathConvention::Windows
+            && let Ok(set) = GlobSet::new(globs)
+        {
+            return Some(Self::Set(set));
+        }
+        // A combined set can also exceed the regex size limit for individually valid rules.
+        Some(Self::Individual(
+            globs.iter().map(Glob::compile_matcher).collect(),
+        ))
+    }
+
+    fn is_match(&self, path: &PathUri, convention: PathConvention) -> bool {
+        let path = match convention {
+            PathConvention::Posix => path.decoded_path_bytes(),
+            PathConvention::Windows => Cow::Owned(
+                path.inferred_native_path_string()
+                    .replace('\\', "/")
+                    .into_bytes(),
+            ),
+        };
+        let candidate = Candidate::from_bytes(path.as_ref());
+        match self {
+            Self::Set(set) => set.is_match_candidate(&candidate),
+            Self::Individual(matchers) => matchers
+                .iter()
+                .any(|matcher| matcher.is_match_candidate(&candidate)),
+        }
+    }
+}
+
+fn read_check<P: ?Sized>(
+    denials: Option<ReadDenyMatcher>,
+    grants_read: impl Fn(&P) -> bool,
+    denies_read: impl Fn(&ReadDenyMatcher, &P) -> bool,
+) -> impl Fn(&P) -> bool {
+    move |path| {
+        grants_read(path)
+            && !denials
+                .as_ref()
+                .is_some_and(|matcher| denies_read(matcher, path))
+    }
 }
 
 impl ReadDenyMatcher {
@@ -1022,6 +1103,27 @@ impl FileSystemSandboxPolicy {
             .can_read()
     }
 
+    /// Checks native read grants and compiles explicit deny rules once for the supplied cwd.
+    pub fn local_read_path_matcher(&self, cwd: &Path) -> Result<impl Fn(&Path) -> bool, String> {
+        Ok(read_check(
+            ReadDenyMatcher::try_new_for_local_paths(self, cwd)?,
+            move |path| self.can_read_local_path_with_cwd(path, cwd),
+            ReadDenyMatcher::is_local_path_read_denied,
+        ))
+    }
+
+    /// Checks executor-owned paths lexically and denies reads when a deny glob is malformed.
+    pub fn read_path_matcher(
+        &self,
+        context: &FileSystemSandboxPolicyContext<'_>,
+    ) -> impl Fn(&PathUri) -> bool {
+        read_check(
+            ReadDenyMatcher::from_context(self, context),
+            move |path| self.can_read_path(path, context),
+            move |matcher, path| matcher.is_read_denied_uri(path, context),
+        )
+    }
+
     /// Native-path compatibility adapter for local executor boundaries.
     pub fn can_write_local_path_with_cwd(&self, path: &Path, cwd: &Path) -> bool {
         with_local_policy_context(path, cwd, |path, context| {
@@ -1037,43 +1139,7 @@ impl FileSystemSandboxPolicy {
         path: &PathUri,
         context: &FileSystemSandboxPolicyContext<'_>,
     ) -> FileSystemAccessMode {
-        match self.kind {
-            FileSystemSandboxKind::Unrestricted | FileSystemSandboxKind::ExternalSandbox => {
-                return FileSystemAccessMode::Write;
-            }
-            FileSystemSandboxKind::Restricted => {}
-        }
-
-        let Some(convention) = context.cwd.infer_path_convention() else {
-            return FileSystemAccessMode::Deny;
-        };
-        if path.infer_path_convention() != Some(convention)
-            || path.lexical_depth().is_none()
-            || context.cwd.lexical_depth().is_none()
-        {
-            return FileSystemAccessMode::Deny;
-        }
-
-        let Some(entries) = self.resolved_entries(context).into_iter().try_fold(
-            Vec::new(),
-            |mut entries, (root, access)| {
-                match root.lexical_depth() {
-                    Some(depth) => entries.push((root, access, depth)),
-                    None if root.is_opaque() => {}
-                    None => return None,
-                }
-                Some(entries)
-            },
-        ) else {
-            return FileSystemAccessMode::Deny;
-        };
-
-        entries
-            .into_iter()
-            .filter(|(root, _, _)| path.starts_with(root))
-            .max_by_key(|(_, access, depth)| (*depth, *access))
-            .map(|(_, access, _)| access)
-            .unwrap_or(FileSystemAccessMode::Deny)
+        PathAccessMatcher::new(Cow::Borrowed(self), *context).resolve_access(path)
     }
 
     pub fn can_write_path(
@@ -1081,38 +1147,7 @@ impl FileSystemSandboxPolicy {
         path: &PathUri,
         context: &FileSystemSandboxPolicyContext<'_>,
     ) -> bool {
-        if !self.resolve_access(path, context).can_write() {
-            return false;
-        }
-        self.has_full_disk_write_access_with_context(context)
-            || self.metadata_write_denial(path, context).is_none()
-    }
-
-    fn metadata_write_denial(
-        &self,
-        path: &PathUri,
-        context: &FileSystemSandboxPolicyContext<'_>,
-    ) -> Option<&'static str> {
-        if !matches!(self.kind, FileSystemSandboxKind::Restricted) {
-            return None;
-        }
-        let entries = self.resolved_entries(context);
-        let (protected, metadata_name) = entries
-            .iter()
-            .filter(|(_, access)| access.can_write())
-            .find_map(|(root, _)| {
-                PROTECTED_METADATA_PATH_NAMES
-                    .iter()
-                    .find_map(|metadata_name| {
-                        let protected = root.join_descendant(metadata_name).ok()?;
-                        path.starts_with(&protected)
-                            .then_some((protected, *metadata_name))
-                    })
-            })?;
-        (!entries.iter().any(|(root, access)| {
-            access.can_write() && path.starts_with(root) && root.starts_with(&protected)
-        }))
-        .then_some(metadata_name)
+        PathAccessMatcher::new(Cow::Borrowed(self), *context).can_write_path(path)
     }
 
     fn prepare_deny_read_matcher(
@@ -1135,11 +1170,11 @@ impl FileSystemSandboxPolicy {
         let Some(convention) = context.cwd.infer_path_convention() else {
             return Ok(PreparedReadDenyMatcher {
                 denied_roots,
-                deny_read_matchers: Vec::new(),
+                deny_globs: None,
                 invalid_pattern: true,
             });
         };
-        let mut deny_read_matchers = Vec::new();
+        let mut globs = Vec::new();
         let mut invalid_pattern = false;
         let patterns = match self.deny_read_globs(context) {
             Ok(patterns) => patterns,
@@ -1147,7 +1182,7 @@ impl FileSystemSandboxPolicy {
                 InvalidDenyReadGlobBehavior::FailClosed => {
                     return Ok(PreparedReadDenyMatcher {
                         denied_roots,
-                        deny_read_matchers: Vec::new(),
+                        deny_globs: None,
                         invalid_pattern: true,
                     });
                 }
@@ -1155,8 +1190,8 @@ impl FileSystemSandboxPolicy {
             },
         };
         for pattern in patterns {
-            match build_glob_matcher(&pattern, convention) {
-                Ok(matcher) => deny_read_matchers.push(matcher),
+            match build_read_deny_glob(&pattern, convention) {
+                Ok(glob) => globs.push(glob),
                 Err(err) => match invalid_glob_behavior {
                     InvalidDenyReadGlobBehavior::FailClosed => invalid_pattern = true,
                     InvalidDenyReadGlobBehavior::ReturnError => {
@@ -1167,7 +1202,7 @@ impl FileSystemSandboxPolicy {
         }
         Ok(PreparedReadDenyMatcher {
             denied_roots,
-            deny_read_matchers,
+            deny_globs: CompiledDenyGlobs::compile(&globs, convention),
             invalid_pattern,
         })
     }
@@ -1186,24 +1221,15 @@ impl FileSystemSandboxPolicy {
         {
             return true;
         }
-        if prepared.invalid_pattern {
-            return true;
-        }
-        prepared
-            .denied_roots
-            .iter()
-            .any(|root| path.starts_with(root))
-            || prepared.deny_read_matchers.iter().any(|matcher| {
-                let path = match convention {
-                    PathConvention::Posix => path.decoded_path_bytes(),
-                    PathConvention::Windows => Cow::Owned(
-                        path.inferred_native_path_string()
-                            .replace('\\', "/")
-                            .into_bytes(),
-                    ),
-                };
-                matcher.is_match_candidate(&Candidate::from_bytes(path.as_ref()))
-            })
+        prepared.invalid_pattern
+            || prepared
+                .denied_roots
+                .iter()
+                .any(|root| path.starts_with(root))
+            || prepared
+                .deny_globs
+                .as_ref()
+                .is_some_and(|globs| globs.is_match(path, convention))
     }
 
     fn deny_read_globs(
@@ -1921,7 +1947,8 @@ impl FileSystemSandboxPolicy {
             }
             FileSystemSandboxKind::Restricted => {
                 let cwd = match projection {
-                    LegacySandboxPolicyProjection::Cwd(cwd) => Some(cwd),
+                    LegacySandboxPolicyProjection::Cwd(cwd)
+                    | LegacySandboxPolicyProjection::RemoteResponse(cwd) => Some(cwd),
                     LegacySandboxPolicyProjection::Template => None,
                 };
                 let cwd_absolute =
@@ -1981,13 +2008,21 @@ impl FileSystemSandboxPolicy {
                     });
                 }
 
-                if workspace_root_writable {
+                // A compatibility response for a remote workspace must not use
+                // the local fallback, which resolves aliases on the wrong host.
+                if workspace_root_writable
+                    || (matches!(projection, LegacySandboxPolicyProjection::RemoteResponse(_))
+                        && !writable_roots.is_empty())
+                {
                     SandboxPolicy::WorkspaceWrite {
                         writable_roots: match projection {
-                            LegacySandboxPolicyProjection::Cwd(_) => dedup_absolute_paths(
-                                writable_roots,
-                                /*normalize_effective_paths*/ false,
-                            ),
+                            LegacySandboxPolicyProjection::Cwd(_)
+                            | LegacySandboxPolicyProjection::RemoteResponse(_) => {
+                                dedup_absolute_paths(
+                                    writable_roots,
+                                    /*normalize_effective_paths*/ false,
+                                )
+                            }
                             LegacySandboxPolicyProjection::Template => writable_roots,
                         },
                         network_access: network_policy.is_enabled(),
@@ -2276,7 +2311,7 @@ fn absolute_root_path_for_cwd(cwd: &AbsolutePathBuf) -> AbsolutePathBuf {
         .unwrap_or_else(|err| panic!("cwd root must be an absolute path: {err}"))
 }
 
-fn build_glob_matcher(pattern: &str, convention: PathConvention) -> Result<GlobMatcher, String> {
+fn build_read_deny_glob(pattern: &str, convention: PathConvention) -> Result<Glob, String> {
     // Keep `*` and `?` within a single path component and preserve an unclosed
     // `[` as a literal so matcher behavior stays aligned with config parsing.
     let pattern = if convention == PathConvention::Windows {
@@ -2290,7 +2325,6 @@ fn build_glob_matcher(pattern: &str, convention: PathConvention) -> Result<GlobM
         .backslash_escape(convention == PathConvention::Posix)
         .case_insensitive(convention == PathConvention::Windows)
         .build()
-        .map(|glob| glob.compile_matcher())
         .map_err(|err| err.to_string())
 }
 
@@ -2445,6 +2479,20 @@ pub fn compatibility_writable_roots_for_permission_profile(
         .get_writable_roots_with_cwd(cwd)
 }
 
+/// Project a remote thread for legacy clients without canonicalizing its fixed
+/// workspace roots on the controller. Execution still uses the effective profile.
+pub fn remote_compatibility_sandbox_policy(
+    permissions: &PermissionProfile,
+    cwd: &Path,
+) -> SandboxPolicy {
+    let (fs, network) = permissions.to_runtime_permissions();
+    fs.to_legacy_sandbox_policy_with_projection(
+        network,
+        LegacySandboxPolicyProjection::RemoteResponse(cwd),
+    )
+    .unwrap_or_else(|_| compatibility_sandbox_policy_for_permission_profile(permissions, cwd))
+}
+
 /// Builds a legacy sandbox policy, using the workspace-write fallback for
 /// profiles that cannot be expressed directly.
 pub fn compatibility_sandbox_policy_for_permission_profile(
@@ -2455,14 +2503,7 @@ pub fn compatibility_sandbox_policy_for_permission_profile(
         return policy;
     }
 
-    let (file_system_policy, network_policy) = permissions.to_runtime_permissions();
-    let cwd_abs = AbsolutePathBuf::from_absolute_path(cwd).ok();
-    let writable_roots = file_system_policy
-        .get_writable_roots_with_cwd(cwd)
-        .into_iter()
-        .map(|root| root.root)
-        .filter(|root| cwd_abs.as_ref() != Some(root))
-        .collect();
+    let (mut file_system_policy, network_policy) = permissions.to_runtime_permissions();
     let tmpdir_writable = std::env::var_os("TMPDIR")
         .filter(|tmpdir| !tmpdir.is_empty())
         .and_then(|tmpdir| AbsolutePathBuf::from_absolute_path(PathBuf::from(tmpdir)).ok())
@@ -2474,6 +2515,24 @@ pub fn compatibility_sandbox_policy_for_permission_profile(
         && slash_tmp.is_dir()
         && file_system_policy.can_write_local_path_with_cwd(slash_tmp, cwd);
 
+    // Represent implicit temp grants with the flags. Keep explicit path grants,
+    // even when a selected workspace happens to be the temp directory.
+    file_system_policy.entries.retain(|entry| {
+        !entry.access.can_write()
+            || !matches!(
+                entry.path,
+                FileSystemPath::Special {
+                    value: FileSystemSpecialPath::Tmpdir | FileSystemSpecialPath::SlashTmp
+                }
+            )
+    });
+    let cwd_abs = AbsolutePathBuf::from_absolute_path(cwd).ok();
+    let writable_roots = file_system_policy
+        .get_writable_roots_with_cwd(cwd)
+        .into_iter()
+        .map(|root| root.root)
+        .filter(|root| cwd_abs.as_ref() != Some(root))
+        .collect();
     SandboxPolicy::WorkspaceWrite {
         writable_roots,
         network_access: network_policy.is_enabled(),

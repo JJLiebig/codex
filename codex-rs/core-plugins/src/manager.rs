@@ -46,6 +46,7 @@ use crate::loader::plugin_is_eligible_for_target_marketplace;
 use crate::loader::refresh_curated_plugin_cache;
 use crate::loader::refresh_non_curated_plugin_cache_with_mode;
 use crate::loader::remote_installed_plugins_to_config;
+use crate::manifest::LoadedPluginManifest;
 use crate::manifest::PluginManifestFormat;
 use crate::manifest::PluginManifestInterface;
 use crate::marketplace::MarketplaceError;
@@ -63,6 +64,7 @@ use crate::marketplace::find_marketplace_plugin;
 use crate::marketplace::home_dir;
 use crate::marketplace::list_marketplace_manifests;
 use crate::marketplace::list_marketplaces_with_cache;
+use crate::marketplace::load_local_manifest;
 use crate::marketplace::plugin_interface_with_marketplace_category;
 use crate::marketplace_policy::MarketplacePolicy;
 use crate::marketplace_policy::configured_plugins_from_stack;
@@ -859,17 +861,71 @@ impl PluginsManager {
         remote_plugin_id: &str,
     ) -> Option<String> {
         let plugin_id = PluginId::parse(plugin_key).ok()?;
-        let installation = self.store.active_plugin_installation(&plugin_id)?;
+        let root = self.matching_remote_plugin_root(&plugin_id, remote_plugin_id)?;
+        root.as_path().file_name()?.to_str().map(str::to_owned)
+    }
+
+    fn matching_remote_plugin_root(
+        &self,
+        plugin_id: &PluginId,
+        remote_plugin_id: &str,
+    ) -> Option<AbsolutePathBuf> {
+        let installation = self.store.active_plugin_installation(plugin_id)?;
         if installation.persisted_remote_plugin_id().ok()?.as_deref() != Some(remote_plugin_id) {
             return None;
         }
         codex_utils_plugins::find_plugin_manifest_path(installation.root.as_path())?;
-        installation
-            .root
+        Some(installation.root)
+    }
+
+    /// Read the version and hook declarations from the same matching installed bundle.
+    pub fn local_remote_plugin_details(
+        &self,
+        plugin_key: &str,
+        remote_plugin_id: &str,
+    ) -> (Option<String>, Vec<PluginHookSummary>) {
+        let Ok(plugin_id) = PluginId::parse(plugin_key) else {
+            return (None, Vec::new());
+        };
+        let Some(root) = self.matching_remote_plugin_root(&plugin_id, remote_plugin_id) else {
+            return (None, Vec::new());
+        };
+        let version = root
             .as_path()
-            .file_name()?
-            .to_str()
-            .map(str::to_owned)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(str::to_owned);
+        let hooks = self
+            .store
+            .manifest_cache
+            .load(root.as_path())
+            .map(|manifest| self.plugin_hook_summaries(&root, &plugin_id, &manifest))
+            .unwrap_or_default();
+        (version, hooks)
+    }
+
+    fn plugin_hook_summaries(
+        &self,
+        root: &AbsolutePathBuf,
+        plugin_id: &PluginId,
+        manifest: &LoadedPluginManifest,
+    ) -> Vec<PluginHookSummary> {
+        let (sources, _) = load_plugin_hooks(
+            root,
+            plugin_id,
+            &self
+                .store
+                .plugin_data_root_for_format(plugin_id, manifest.format),
+            &manifest.manifest.paths,
+            manifest.format,
+        );
+        plugin_hook_declarations(&sources)
+            .into_iter()
+            .map(|hook| PluginHookSummary {
+                key: hook.key,
+                event_name: hook.event_name,
+            })
+            .collect()
     }
 
     pub fn runtime_auth_slot(&self) -> RuntimeAuthSlot {
@@ -2572,7 +2628,7 @@ impl PluginsManager {
         };
         if let Some(analytics_events_client) = analytics_events_client {
             analytics_events_client.track_plugin_install_failed(
-                plugin,
+                plugin.into(),
                 self.plugin_install_source,
                 error_type.to_string(),
                 sub_error_type,
@@ -2645,7 +2701,8 @@ impl PluginsManager {
         if let Some(analytics_events_client) = analytics_events_client {
             analytics_events_client.track_plugin_installed(
                 self.telemetry_metadata_for_installed_plugin(&result.plugin_id)
-                    .await,
+                    .await
+                    .into(),
             );
         }
 
@@ -3041,22 +3098,15 @@ impl PluginsManager {
                 "path does not exist or is not a directory".to_string(),
             ));
         }
-        let loaded_manifest =
-            if codex_utils_plugins::find_plugin_manifest_path(source_path.as_path()).is_some() {
-                self.store.manifest_cache.load(source_path.as_path())
-            } else {
-                plugin
-                    .manifest_fallback
-                    .as_ref()
-                    .and_then(|fallback| fallback.parse_for_plugin_root(source_path.as_path()))
-                    .map(|manifest| crate::manifest::LoadedPluginManifest {
-                        manifest,
-                        format: PluginManifestFormat::Legacy,
-                    })
-            }
-            .ok_or_else(|| {
-                MarketplaceError::InvalidPlugin("missing or invalid plugin.json".to_string())
-            })?;
+        let loaded_manifest = load_local_manifest(
+            &self.store.manifest_cache,
+            source_path.as_path(),
+            plugin.manifest_fallback.as_ref(),
+        )
+        .ok_or_else(|| {
+            MarketplaceError::InvalidPlugin("missing or invalid plugin.json".to_string())
+        })?;
+        let hooks = self.plugin_hook_summaries(&source_path, &plugin_id, &loaded_manifest);
         let manifest_format = loaded_manifest.format;
         let manifest = loaded_manifest.manifest;
         let description = manifest.description.clone();
@@ -3097,20 +3147,9 @@ impl PluginsManager {
                 .any(|skill| skill.path_to_skills_md == path_uri)
                 .then_some(path)
         });
-        let plugin_data_root = self.store.plugin_data_root(&plugin_id);
-        let (hook_sources, _hook_load_warnings) = if manifest_format == PluginManifestFormat::Legacy
-        {
-            load_plugin_hooks(&source_path, &plugin_id, &plugin_data_root, &manifest.paths)
-        } else {
-            (Vec::new(), Vec::new())
-        };
-        let hooks = plugin_hook_declarations(&hook_sources)
-            .into_iter()
-            .map(|hook| PluginHookSummary {
-                key: hook.key,
-                event_name: hook.event_name,
-            })
-            .collect();
+        let plugin_data_root = self
+            .store
+            .plugin_data_root_for_format(&plugin_id, manifest_format);
         let auth_mode = self.auth_mode();
         let mut app_declarations = if plugin_supports_apps(manifest_format, &plugin_id) {
             load_plugin_apps_from_manifest(source_path.as_path(), &manifest.paths).await
@@ -3118,12 +3157,12 @@ impl PluginsManager {
             Vec::new()
         };
         let mcp_data_root = (manifest_format == PluginManifestFormat::AgentPlugin)
-            .then(|| self.store.mcp_data_root(&plugin_id, manifest_format));
+            .then_some(plugin_data_root.as_path());
         let mut mcp_servers = load_plugin_mcp_servers_from_manifest_with_format(
             source_path.as_path(),
             &manifest.paths,
             /*plugin_policy*/ None,
-            mcp_data_root.as_deref(),
+            mcp_data_root,
             manifest_format,
         )
         .await;

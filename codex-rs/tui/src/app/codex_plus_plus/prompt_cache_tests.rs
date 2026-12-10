@@ -71,7 +71,7 @@ async fn prompt_cache_survives_background_completion_rebuild_and_switch() {
     );
     let reconnected_cache = app.prompt_cache_for_thread(first).await;
     app.clear_active_thread().await;
-    app.thread_event_channels.remove(&first);
+    app.threads.thread_event_channels.remove(&first);
     app.ensure_thread_channel(first)
         .store
         .lock()
@@ -117,6 +117,7 @@ async fn prompt_cache_survives_background_completion_rebuild_and_switch() {
     let mut resumed_store = crate::app::thread_events::ThreadEventStore::new(/*capacity*/ 8);
     resumed_store.set_turns(vec![codex_app_server_protocol::Turn {
         id: "previous".into(),
+        client_turn_id: None,
         root_turn_id: None,
         items_view: codex_app_server_protocol::TurnItemsView::Full,
         items: Vec::new(),
@@ -126,13 +127,12 @@ async fn prompt_cache_survives_background_completion_rebuild_and_switch() {
         completed_at: None,
         duration_ms: None,
     }]);
-    resumed_store.active = true;
     assert_eq!(
         resumed_store.prompt_cache.status(),
         "Unknown (no reported cache usage this session)"
     );
-    resumed_store.push_notification(
-        codex_app_server_protocol::ServerNotification::RawResponseCompleted(miss),
+    resumed_store.push_focused_notification(
+        &codex_app_server_protocol::ServerNotification::RawResponseCompleted(miss),
     );
     let (text, refresh_in) = resumed_store.prompt_cache.status_line();
     assert_eq!(

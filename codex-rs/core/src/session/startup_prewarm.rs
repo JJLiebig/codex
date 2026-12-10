@@ -13,6 +13,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 use tracing::Instrument;
+use tracing::Span;
 use tracing::info;
 use tracing::info_span;
 use tracing::instrument;
@@ -28,6 +29,7 @@ use codex_features::Feature;
 use codex_otel::STARTUP_PREWARM_AGE_AT_FIRST_TURN_METRIC;
 use codex_otel::STARTUP_PREWARM_DURATION_METRIC;
 use codex_otel::SessionTelemetry;
+use codex_otel::SpanLink;
 use codex_protocol::error::Result as CodexResult;
 use codex_protocol::models::BaseInstructions;
 use codex_protocol::models::ContentItem;
@@ -56,6 +58,7 @@ pub(crate) struct SessionStartupPrewarmHandle {
     task: AbortOnDropHandle<CodexResult<ModelClientSession>>,
     started_at: Instant,
     timeout: Duration,
+    producer_span_link: Option<SpanLink>,
 }
 
 pub(crate) enum SessionStartupPrewarmResolution {
@@ -72,11 +75,13 @@ impl SessionStartupPrewarmHandle {
         task: JoinHandle<CodexResult<ModelClientSession>>,
         started_at: Instant,
         timeout: Duration,
+        producer_span_link: Option<SpanLink>,
     ) -> Self {
         Self {
             task: AbortOnDropHandle::new(task),
             started_at,
             timeout,
+            producer_span_link,
         }
     }
 
@@ -85,7 +90,7 @@ impl SessionStartupPrewarmHandle {
         let _ = self.task.await;
     }
 
-    #[instrument(name = "startup_prewarm.resolve", level = "trace", skip_all)]
+    #[instrument(name = "startup_prewarm.resolve", level = "info", skip_all)]
     async fn resolve(
         self,
         session_telemetry: &SessionTelemetry,
@@ -96,9 +101,13 @@ impl SessionStartupPrewarmHandle {
             mut task,
             started_at,
             timeout,
+            producer_span_link,
         } = self;
         let age_at_first_turn = started_at.elapsed();
         let remaining = timeout.saturating_sub(age_at_first_turn);
+        if let Some(producer_span_link) = producer_span_link {
+            producer_span_link.add_to(&Span::current());
+        }
 
         let resolution = if task.is_finished() {
             Self::resolution_from_join_result(task.await, started_at)
@@ -267,8 +276,9 @@ impl Session {
             otel.name = "startup_prewarm",
             thread.id = %self.thread_id(),
             prewarm.input = input_label,
-        )
-        .or_current();
+        );
+        // Capture before or_current() can substitute the startup request span.
+        let producer_span_link = SpanLink::capture(&prewarm_span);
         let startup_prewarm = tokio::spawn(
             async move {
                 let result = schedule_startup_prewarm_inner(startup_prewarm_session, input).await;
@@ -285,12 +295,13 @@ impl Session {
                 );
                 result
             }
-            .instrument(prewarm_span),
+            .instrument(prewarm_span.or_current()),
         );
         state.set_session_startup_prewarm(SessionStartupPrewarmHandle::new(
             startup_prewarm,
             started_at,
             websocket_connect_timeout,
+            producer_span_link,
         ));
     }
 
@@ -468,12 +479,22 @@ async fn schedule_startup_prewarm_inner(
     };
     let prompt_input = if let Some(snapshot) = history {
         // Use the same history projection and tool metadata as a sampling request.
+        let durations = Arc::clone(&snapshot.file_audio_durations);
         let mut history = snapshot
             .for_prompt(
                 &step_context.settings.model_info.input_modalities,
                 session.services.image_store.as_ref(),
             )
             .await;
+        if (!restoring || history.iter().any(has_file_image))
+            && crate::compact_audio::applies(
+                &step_context.turn,
+                &step_context.settings.model_info.input_modalities,
+            )
+            && crate::compact_audio::request_exceeds_budget(&history, &durations)
+        {
+            return Ok(client_session);
+        }
         session
             .services
             .executed_tool_calls

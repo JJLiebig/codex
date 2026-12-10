@@ -344,11 +344,7 @@ impl PreparedMcpCall {
         self.config
             .mcp_server_catalog
             .server(self.server_key())
-            .is_some_and(|registration| {
-                registration
-                    .source()
-                    .is_host_owned_apps(self.server_name(), registration.config())
-            })
+            .is_some_and(crate::catalog::ResolvedMcpServer::is_host_owned_apps)
     }
 
     /// Whether this completed Apps call can supply its result body to the session.
@@ -522,12 +518,9 @@ impl PreparedMcpCall {
                         .call_tool(
                             tool_name.clone(),
                             arguments,
-                            |capabilities| {
-                                let meta = policy_meta(capabilities)?;
-                                admit()?;
-                                Ok(meta)
-                            },
+                            policy_meta,
                             remaining_timeout,
+                            admit,
                         )
                         .await
                         .with_context(|| {

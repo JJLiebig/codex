@@ -1,5 +1,7 @@
 //! Demand-driven discovery, cursor retry, and visible Show more behavior.
 
+#![cfg(test)]
+
 use super::*;
 use crate::app::agents_overview_discovery::AgentsOverviewDiscovery;
 use crate::app::backend_sessions::BackendSessions;
@@ -35,7 +37,7 @@ async fn deferred_subagent_backfill_replays_parked_request() -> Result<()> {
     let root_id = ThreadId::new();
     attach_thread(&mut app, root_id);
     app.primary_thread_id = Some(root_id);
-    app.active_thread_id = Some(root_id);
+    app.bind_thread_view(Some(root_id));
     let child_id = ThreadId::new();
     let backend_id = BackendId::new();
     let (mut cloud, mut commands, _events) =
@@ -52,7 +54,7 @@ async fn deferred_subagent_backfill_replays_parked_request() -> Result<()> {
             auto_resolution_ms: None,
         },
     };
-    app.agents_overview.dispatched_requests.insert(
+    app.threads.overview.dispatched_requests.insert(
         child_id,
         vec![BufferedServerRequest::new(
             request.clone(),
@@ -61,7 +63,8 @@ async fn deferred_subagent_backfill_replays_parked_request() -> Result<()> {
     );
     app.replay_agents_overview_requests(&cloud, root_id).await;
     assert!(
-        app.agents_overview
+        app.threads
+            .overview
             .dispatched_requests
             .contains_key(&child_id)
     );
@@ -93,7 +96,8 @@ async fn deferred_subagent_backfill_replays_parked_request() -> Result<()> {
     let (result, ()) = tokio::join!(backfill, serve_backfill);
     result?;
     assert!(
-        app.pending_app_server_requests
+        app.threads
+            .pending_app_server_requests
             .contains_server_request(&request)
     );
     Ok(())
@@ -173,8 +177,32 @@ async fn overview_refresh_grows_visible_history_and_preserves_the_show_more_curs
     assert!(!discovery.has_more());
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum CloudOpen {
+    Active,
+    Archived,
+    ResumeUnknownAfterUnarchive,
+}
+
 #[tokio::test]
 async fn overview_discovers_an_unopened_cloud_backend_and_finishes_its_pages() -> Result<()> {
+    Box::pin(open_discovered_cloud_thread(CloudOpen::Active)).await
+}
+
+#[tokio::test]
+async fn stale_cloud_row_opens_archived_history_until_user_restores_it() -> Result<()> {
+    Box::pin(open_discovered_cloud_thread(CloudOpen::Archived)).await
+}
+
+#[tokio::test]
+async fn archived_cloud_recovery_notification_cannot_repeat_an_ambiguous_resume() -> Result<()> {
+    Box::pin(open_discovered_cloud_thread(
+        CloudOpen::ResumeUnknownAfterUnarchive,
+    ))
+    .await
+}
+
+async fn open_discovered_cloud_thread(scenario: CloudOpen) -> Result<()> {
     let (mut app, mut events, _) = make_test_app_with_channels().await;
     crate::app::test_support::use_modal_agents_overview(&mut app);
     let foreground = Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
@@ -199,7 +227,7 @@ async fn overview_discovers_an_unopened_cloud_backend_and_finishes_its_pages() -
         row.updated_at += offset;
         row.recency_at = Some(row.updated_at);
         assert!(app.backend_registry.observe(local_owner, id));
-        app.agents_overview.threads.insert(id, Some(row));
+        app.threads.overview.threads.insert(id, Some(row));
     }
     let thread_id = ThreadId::new();
     let newer_id = ThreadId::new();
@@ -209,6 +237,7 @@ async fn overview_discovers_an_unopened_cloud_backend_and_finishes_its_pages() -
         "Cloud task",
         ThreadStatus::NotLoaded,
     );
+    thread.originator = Some("codex_cloud".to_string());
     thread.source = SessionSource::Custom("chatgpt".into());
     thread.cwd = test_path_buf("/tmp/second-project").abs().into();
     let saved_cwd = thread.cwd.clone();
@@ -228,18 +257,23 @@ async fn overview_discovers_an_unopened_cloud_backend_and_finishes_its_pages() -
             questions: None,
         }],
     )];
-    let newer_thread = overview_thread(
+    let mut newer_thread = overview_thread(
         newer_id,
         /*parent_thread_id*/ None,
         "New Cloud task",
         ThreadStatus::NotLoaded,
     );
+    newer_thread.originator = Some("codex_work_cca".to_string());
     let (cloud, mut commands, _server_events) =
         overview_session_stub(cloud_owner, ThreadParamsMode::Cloud);
     app.backend_registry.connect(&cloud);
+    let page_started = std::sync::Arc::new(tokio::sync::Notify::new());
+    let signal = page_started.clone();
     let serve = tokio::spawn(async move {
         let mut list_calls = 0;
         let mut attached = false;
+        let mut archived = scenario != CloudOpen::Active;
+        let mut attempts = 0;
         while let Some(command) = commands.recv().await {
             let reply = match command.operation {
                 CloudOperation::Request(request) => match *request {
@@ -251,6 +285,19 @@ async fn overview_discovers_an_unopened_cloud_backend_and_finishes_its_pages() -
                     ClientRequest::ThreadList { params, .. } => {
                         assert!(params.section_id.is_none());
                         assert_eq!(params.source_kinds, Some(Vec::new()));
+                        assert_eq!(
+                            params.originators,
+                            Some(vec![
+                                "codex_cloud".to_string(),
+                                "codex_work_cca".to_string()
+                            ])
+                        );
+                        if list_calls == 6 && scenario == CloudOpen::Archived {
+                            signal.notify_one();
+                            let mut response = command.response;
+                            response.closed().await;
+                            continue;
+                        }
                         list_calls += 1;
                         match (list_calls, params.cursor.as_deref()) {
                             (1, None) => Err(JSONRPCErrorError {
@@ -289,7 +336,11 @@ async fn overview_discovers_an_unopened_cloud_backend_and_finishes_its_pages() -
                         assert!(
                             params.thread_id == thread.id || params.thread_id == newer_thread.id
                         );
-                        if attached && params.thread_id == saved.id {
+                        if archived && params.thread_id == saved.id {
+                            let mut metadata = thread.clone();
+                            metadata.history_mode = ThreadHistoryMode::Paginated;
+                            Ok(json!({"thread": metadata}))
+                        } else if attached && params.thread_id == saved.id {
                             Ok(json!({"thread": &saved}))
                         } else {
                             Err(JSONRPCErrorError {
@@ -301,6 +352,24 @@ async fn overview_discovers_an_unopened_cloud_backend_and_finishes_its_pages() -
                             })
                         }
                     }
+                    ClientRequest::ThreadTurnsList { params, .. } if archived => {
+                        assert_eq!(params.thread_id, saved.id);
+                        Ok(
+                            json!({"data": [{"id": "saved-turn", "status": "completed", "items": []}]}),
+                        )
+                    }
+                    ClientRequest::ThreadItemsList { params, .. } if archived => {
+                        assert_eq!(params.thread_id, saved.id);
+                        Ok(
+                            json!({"data": [{"turnId": "saved-turn", "item": &saved.turns[0].items[0]}]}),
+                        )
+                    }
+                    ClientRequest::ThreadUnarchive { params, .. } => {
+                        assert_eq!(params.thread_id, saved.id);
+                        assert!(archived);
+                        archived = false;
+                        Ok(json!({"thread": &saved}))
+                    }
                     _ => panic!("unexpected overview request"),
                 },
                 CloudOperation::PrepareThreadResume {
@@ -310,6 +379,33 @@ async fn overview_discovers_an_unopened_cloud_backend_and_finishes_its_pages() -
                 } => {
                     assert!(!attached);
                     assert_eq!(params.thread_id, saved.id);
+                    attempts += 1;
+                    if archived && attempts == 1 {
+                        command
+                            .response
+                            .send(Ok(Err(JSONRPCErrorError {
+                                code: -32600,
+                                message: "Archived".into(),
+                                data: Some(
+                                    json!({"errorType": "thread_archived", "threadId": saved.id}),
+                                ),
+                            })))
+                            .unwrap();
+                        continue;
+                    }
+                    if attempts == 2
+                        && (archived || scenario == CloudOpen::ResumeUnknownAfterUnarchive)
+                    {
+                        command
+                            .response
+                            .send(Ok(Err(JSONRPCErrorError {
+                                code: -32000,
+                                message: "mutation outcome unknown".into(),
+                                data: None,
+                            })))
+                            .unwrap();
+                        continue;
+                    }
                     command
                         .response
                         .send(Ok(Ok(json!({
@@ -345,6 +441,15 @@ async fn overview_discovers_an_unopened_cloud_backend_and_finishes_its_pages() -
             };
             command.response.send(Ok(reply)).unwrap();
         }
+        assert_eq!(
+            attempts,
+            match scenario {
+                CloudOpen::Active => 1,
+                CloudOpen::Archived | CloudOpen::ResumeUnknownAfterUnarchive => 3,
+            }
+        );
+        assert!(!archived);
+        assert!(attached);
         list_calls
     });
 
@@ -432,18 +537,27 @@ async fn overview_discovers_an_unopened_cloud_backend_and_finishes_its_pages() -
         },
     );
     let mut tui = crate::tui::test_support::make_test_tui()?;
+    let search_state = app.agents_overview.view_state.clone();
+    if scenario == CloudOpen::Archived {
+        app.chat_widget.handle_key_event(KeyCode::Char('/').into());
+        app.chat_widget.handle_paste("task".into());
+    }
     let target =
         enter_overview_thread(&mut app, &mut tui, &mut backends, &mut events, thread_id).await?;
+    if scenario == CloudOpen::Archived {
+        assert_eq!(search_state.lock().unwrap().search, "task");
+    }
     assert_eq!(target.backend_id, cloud_owner);
     assert_eq!(target.cwd.as_deref(), Some(saved_cwd.as_path()));
     tokio::time::timeout(
         Duration::from_secs(/*secs*/ 10),
-        app.resume_backend_session(&mut tui, &mut backends, target),
+        app.resume_backend_session(&mut tui, &mut backends, target.clone()),
     )
     .await??;
     assert_eq!(app.current_displayed_thread_id(), Some(thread_id));
     assert_eq!(backends.displayed_owner(), cloud_owner);
-    let channel = &app.thread_event_channels[&thread_id];
+    assert!(search_state.lock().unwrap().search.is_empty());
+    let channel = &app.threads.thread_event_channels[&thread_id];
     let snapshot = channel.store.lock().await.snapshot();
     assert!(
         snapshot
@@ -455,7 +569,63 @@ async fn overview_discovers_an_unopened_cloud_backend_and_finishes_its_pages() -
             })
     );
     for id in local_ids {
-        assert!(app.agents_overview.threads.contains_key(&id));
+        assert!(app.threads.overview.threads.contains_key(&id));
+    }
+    if scenario != CloudOpen::Active {
+        assert!(channel.archived);
+        if scenario == CloudOpen::Archived {
+            let row = overview_thread(
+                thread_id,
+                /*parent_thread_id*/ None,
+                "Cloud task",
+                ThreadStatus::NotLoaded,
+            );
+            let mut view = app.agents_overview_view(vec![row], Some(thread_id));
+            view.handle_key_event(KeyCode::Char('/').into());
+            view.handle_paste("task".into());
+            view.handle_key_event(KeyCode::Enter.into());
+            let scan = {
+                let state = search_state.lock().unwrap();
+                assert_eq!(state.selected_search_thread, Some(thread_id));
+                state.history.as_ref().unwrap().scan_id
+            };
+            let timeout = Duration::from_secs(/*secs*/ 10);
+            app.search_agents_overview(
+                backends.session_at(backends.displayed),
+                scan,
+                /*limit*/ 10,
+            );
+            tokio::time::timeout(timeout, page_started.notified()).await?;
+            tokio::time::timeout(
+                timeout,
+                app.resume_backend_session(&mut tui, &mut backends, target),
+            )
+            .await??;
+            app.finish_docked_task_opening(&tui, thread_id);
+            assert_eq!(search_state.lock().unwrap().search, "task");
+        }
+        assert!(app.chat_widget.is_archived_view());
+        let server = backends.session_at_mut(backends.displayed);
+        Box::pin(app.handle_key_event(&mut tui, server, KeyCode::Char('u').into())).await;
+        app.enqueue_thread_notification(
+            thread_id,
+            ServerNotification::ThreadUnarchived(ThreadUnarchivedNotification {
+                thread_id: thread_id.to_string(),
+            }),
+        )
+        .await?;
+        while let Ok(event) = events.try_recv() {
+            assert!(!matches!(event, AppEvent::ResumeUnarchivedThread(_)));
+        }
+        assert_eq!(app.current_displayed_thread_id(), Some(thread_id));
+        if scenario == CloudOpen::ResumeUnknownAfterUnarchive {
+            insta::assert_snapshot!(
+                "unarchived_cloud_resume_failed",
+                render_bottom_popup(&app.chat_widget, /*width*/ 80)
+            );
+            Box::pin(app.handle_key_event(&mut tui, server, KeyCode::Char('r').into())).await;
+        }
+        assert!(!app.chat_widget.is_read_only_view());
     }
     backends.shutdown().await?;
     assert_eq!(serve.await?, 6);
@@ -463,15 +633,102 @@ async fn overview_discovers_an_unopened_cloud_backend_and_finishes_its_pages() -
 }
 
 #[tokio::test]
-async fn overview_return_to_current_chat_cancels_the_cloud_list_and_allows_reopen() -> Result<()> {
+async fn overview_cloud_search_filters_every_page_before_matching_titles() -> Result<()> {
     let (mut app, mut events, _) = make_test_app_with_channels().await;
-    let thread_id = ThreadId::new();
-    attach_thread(&mut app, thread_id);
     let owner = BackendId::new();
-    let (mut cloud, mut commands, _events) = overview_session_stub(owner, ThreadParamsMode::Cloud);
-    app.app_server_target = AppServerTarget::Cloud;
+    let (mut cloud, mut commands, _server_events) =
+        overview_session_stub(owner, ThreadParamsMode::Cloud);
     app.app_server_backend_id = Some(owner);
     app.backend_registry.connect(&cloud);
+    let mut view = app.agents_overview_view(Vec::new(), /*selected_thread_id*/ None);
+    view.handle_key_event(KeyCode::Char('/').into());
+    view.handle_paste("Task".into());
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    tui.pause_events();
+
+    let [other, review, cloud_task, cca_task, cli_task] = [
+        ("Notes", "codex_cloud"),
+        ("Untitled task", "github_code_review"),
+        ("Cloud task", "codex_cloud"),
+        ("CCA task", "codex_work_cca"),
+        ("CLI task", "codex_cli_rs"),
+    ]
+    .map(|(title, originator)| {
+        let mut thread = overview_thread(
+            ThreadId::new(),
+            /*parent_thread_id*/ None,
+            title,
+            ThreadStatus::NotLoaded,
+        );
+        thread.originator = Some(originator.to_string());
+        thread
+    });
+    let serve_pages = async {
+        for (cursor, rows, next_cursor) in [
+            (None, vec![&other, &review], Some("next")),
+            (Some("next"), vec![&cloud_task, &cca_task, &cli_task], None),
+        ] {
+            let command = next_cloud_page(&mut commands, cursor).await;
+            let CloudOperation::Request(request) = &command.operation else {
+                panic!("expected a Cloud request");
+            };
+            let ClientRequest::ThreadList { params, .. } = request.as_ref() else {
+                panic!("expected thread/list");
+            };
+            let data: Vec<_> = rows
+                .into_iter()
+                .filter(|row| {
+                    row.originator.as_ref().is_some_and(|originator| {
+                        params
+                            .originators
+                            .as_ref()
+                            .is_none_or(|allowed| allowed.contains(originator))
+                    })
+                })
+                .collect();
+            command
+                .response
+                .send(Ok(Ok(json!({
+                    "data": data,
+                    "nextCursor": next_cursor,
+                }))))
+                .unwrap();
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (result, ()) = tokio::join!(
+            finish_history_search(&mut app, &mut tui, &mut cloud, &mut events),
+            serve_pages
+        );
+        result
+    })
+    .await??;
+
+    let view = app.agents_overview_view(Vec::new(), /*selected_thread_id*/ None);
+    let screen = super::command_center::screen(&view, /*width*/ 80, /*height*/ 16);
+    let mut titles: Vec<_> = screen
+        .lines()
+        .filter_map(|line| line.split_once("○ ").map(|(_, title)| title))
+        .map(|title| title.trim_start_matches(['☁', '\u{fe0f}', ' ']))
+        .map(|line| line.split_once("  ").map_or(line, |(title, _)| title))
+        .collect();
+    titles.sort_unstable();
+    insta::assert_snapshot!(titles.join("\n"), @"CCA task
+Cloud task");
+    Ok(())
+}
+
+fn attach_current_cloud_chat(
+    app: &mut App,
+    cloud: &AppServerSession,
+    owner: BackendId,
+    originator: &str,
+) -> (ThreadId, Thread) {
+    let thread_id = ThreadId::new();
+    attach_thread(app, thread_id);
+    app.app_server_target = AppServerTarget::Cloud;
+    app.app_server_backend_id = Some(owner);
+    app.backend_registry.connect(cloud);
     assert!(app.backend_registry.observe(owner, thread_id));
     let mut current = overview_thread(
         thread_id,
@@ -479,26 +736,38 @@ async fn overview_return_to_current_chat_cancels_the_cloud_list_and_allows_reope
         "Current Cloud chat",
         ThreadStatus::Idle,
     );
+    current.originator = Some(originator.to_string());
     current.history_mode = ThreadHistoryMode::Paginated;
-    app.agents_overview
+    app.threads
+        .overview
         .threads
         .insert(thread_id, Some(current.clone()));
+    (thread_id, current)
+}
+
+async fn next_cloud_overview_list(commands: &mut mpsc::Receiver<CloudCommand>) -> CloudCommand {
+    reject_cloud_pinned_list(commands).await;
+    let loaded = commands.recv().await.expect("Cloud loaded threads");
+    assert!(matches!(
+        loaded.operation,
+        CloudOperation::Request(request)
+            if matches!(request.as_ref(), ClientRequest::ThreadLoadedList { .. })
+    ));
+    loaded
+        .response
+        .send(Ok(Ok(json!({"data": [], "nextCursor": null}))))
+        .unwrap();
+    next_cloud_page(commands, /*cursor*/ None).await
+}
+
+#[tokio::test]
+async fn overview_return_to_current_chat_cancels_the_cloud_list_and_allows_reopen() -> Result<()> {
+    let (mut app, mut events, _) = make_test_app_with_channels().await;
+    let owner = BackendId::new();
+    let (mut cloud, mut commands, _events) = overview_session_stub(owner, ThreadParamsMode::Cloud);
+    let (thread_id, _) = attach_current_cloud_chat(&mut app, &cloud, owner, "codex_cli_rs");
 
     let timeout = Duration::from_secs(/*secs*/ 10);
-    let next_list = async |commands: &mut mpsc::Receiver<CloudCommand>| {
-        reject_cloud_pinned_list(commands).await;
-        let loaded = commands.recv().await.expect("Cloud loaded threads");
-        assert!(matches!(
-            loaded.operation,
-            CloudOperation::Request(request)
-                if matches!(request.as_ref(), ClientRequest::ThreadLoadedList { .. })
-        ));
-        loaded
-            .response
-            .send(Ok(Ok(json!({"data": [], "nextCursor": null}))))
-            .unwrap();
-        next_cloud_page(commands, /*cursor*/ None).await
-    };
     let size = Size::new(/*width*/ 115, /*height*/ 12);
     let mut tui = crate::tui::test_support::make_test_tui_with_size(size)?;
     crate::app::test_support::enable_side_retention(&mut app)?;
@@ -510,7 +779,8 @@ async fn overview_return_to_current_chat_cancels_the_cloud_list_and_allows_reope
             crate::app::test_support::use_modal_agents_overview(&mut app);
         }
         app.open_agents_overview(&cloud);
-        let held_list = tokio::time::timeout(timeout, next_list(&mut commands)).await?;
+        let held_list =
+            tokio::time::timeout(timeout, next_cloud_overview_list(&mut commands)).await?;
         if key == KeyCode::Esc {
             let frame = crate::app::test_support::side_frame(&mut app, &mut tui, size)?;
             let screen = frame
@@ -553,12 +823,34 @@ async fn overview_return_to_current_chat_cancels_the_cloud_list_and_allows_reope
         assert!(app.overview_selected_index().is_none());
     }
 
-    // The previous archive was observed, but its unarchive notification was missed.
-    app.agents_overview.threads.remove(&thread_id);
-    app.agents_overview.removed_threads.insert(thread_id);
+    Ok(())
+}
+
+#[tokio::test]
+async fn overview_recovers_a_cloud_task_after_a_missed_unarchive() -> Result<()> {
+    let (mut app, mut events, _) = make_test_app_with_channels().await;
+    let owner = BackendId::new();
+    let (mut cloud, mut commands, _events) = overview_session_stub(owner, ThreadParamsMode::Cloud);
+    let (thread_id, mut current) =
+        attach_current_cloud_chat(&mut app, &cloud, owner, "codex_cloud");
+
+    let timeout = Duration::from_secs(/*secs*/ 10);
+    let size = Size::new(/*width*/ 115, /*height*/ 12);
+    let mut tui = crate::tui::test_support::make_test_tui_with_size(size)?;
+    app.local_settings.tui.animations = false;
+    tui.set_owned_screen(/*owned*/ true)?;
     crate::app::test_support::enable_side_retention(&mut app)?;
     app.open_agents_overview(&cloud);
-    let reopened = tokio::time::timeout(timeout, next_list(&mut commands)).await?;
+    let held_list = tokio::time::timeout(timeout, next_cloud_overview_list(&mut commands)).await?;
+    Box::pin(app.handle_tui_event(&mut tui, &mut cloud, TuiEvent::Key(KeyCode::Esc.into())))
+        .await?;
+    assert!(held_list.response.is_closed());
+
+    // The previous archive was observed, but its unarchive notification was missed.
+    app.archive_agents_overview_thread(thread_id);
+    crate::app::test_support::enable_side_retention(&mut app)?;
+    app.open_agents_overview(&cloud);
+    let reopened = tokio::time::timeout(timeout, next_cloud_overview_list(&mut commands)).await?;
     let mut listed = current.clone();
     listed.name = Some("Renamed in Cloud".to_string());
     listed.updated_at += 1;
@@ -604,11 +896,13 @@ async fn overview_return_to_current_chat_cancels_the_cloud_list_and_allows_reope
     assert!(screen.contains("? help · esc back"));
     assert_eq!(app.overview_selected_thread_id(), Some(thread_id));
     assert!(!app.agents_overview.refresh_failed_backends.contains(&owner));
+    assert!(!app.threads.overview.removed_threads.contains(&thread_id));
+    assert!(!app.threads.overview.archived_threads.contains(&thread_id));
     assert_eq!(
-        app.agents_overview.threads[&thread_id],
+        app.threads.overview.threads[&thread_id],
         Some(listed.clone())
     );
-    assert!(app.agents_overview.unread.contains(&thread_id));
+    assert!(app.threads.overview.unread.contains(&thread_id));
 
     app.refresh_agents_overview_threads(&cloud);
     reject_cloud_pinned_list(&mut commands).await;
@@ -627,8 +921,8 @@ async fn overview_return_to_current_chat_cancels_the_cloud_list_and_allows_reope
     }
     finish_overview_refresh(&mut app, &cloud, &mut events).await;
     listed.status = current.status;
-    assert_eq!(app.agents_overview.threads[&thread_id], Some(listed));
-    assert!(app.agents_overview.unread.contains(&thread_id));
+    assert_eq!(app.threads.overview.threads[&thread_id], Some(listed));
+    assert!(app.threads.overview.unread.contains(&thread_id));
     Ok(())
 }
 
@@ -729,7 +1023,7 @@ async fn cycling_from_a_blank_cloud_task_releases_its_page_before_unsubscribe() 
     let session = test_thread_session(id, app.config.cwd.to_path_buf());
     app.enqueue_primary_thread_session(session.clone(), Vec::new())
         .await?;
-    app.agents_overview.blank_sessions.insert(
+    app.threads.overview.blank_sessions.insert(
         id,
         AppServerStartedThread {
             session,
@@ -762,12 +1056,13 @@ async fn cycling_from_a_blank_cloud_task_releases_its_page_before_unsubscribe() 
             async {
                 held_page.response.closed().await;
                 let command = commands.recv().await.expect("blank Cloud unsubscribe");
-                assert!(matches!(command.operation, CloudOperation::Request(request)
-                    if matches!(request.as_ref(), ClientRequest::ThreadUnsubscribe { params, .. }
-                        if params.thread_id == id.to_string())));
+                assert!(
+                    matches!(command.operation, CloudOperation::UnsubscribeIfIdle { thread_id, .. }
+                    if thread_id == id.to_string())
+                );
                 command
                     .response
-                    .send(Ok(Ok(json!({"status": "unsubscribed"}))))
+                    .send(Ok(Ok(serde_json::Value::Null)))
                     .unwrap();
             }
         )
@@ -826,7 +1121,7 @@ async fn overview_local_enter_drops_the_displayed_cloud_list_before_detach() -> 
         (cloud_owner, cloud_id, cloud_row.clone()),
     ] {
         assert!(app.backend_registry.observe(owner, id));
-        app.agents_overview.threads.insert(id, Some(row));
+        app.threads.overview.threads.insert(id, Some(row));
         app.agents_overview.initialized.insert(owner);
     }
     app.app_server_target = AppServerTarget::Cloud;
@@ -882,13 +1177,11 @@ async fn overview_local_enter_drops_the_displayed_cloud_list_before_detach() -> 
         let command = commands.recv().await.expect("outgoing Cloud detach");
         assert!(matches!(
             command.operation,
-            CloudOperation::Request(request)
-                if matches!(request.as_ref(), ClientRequest::ThreadUnsubscribe { params, .. }
-                    if params.thread_id == cloud_id.to_string())
+            CloudOperation::UnsubscribeIfIdle { thread_id, .. } if thread_id == cloud_id.to_string()
         ));
         command
             .response
-            .send(Ok(Ok(json!({"status": "unsubscribed"}))))
+            .send(Ok(Ok(serde_json::Value::Null)))
             .unwrap();
     };
     let (resumed, ()) = tokio::time::timeout(timeout, async {
@@ -1051,6 +1344,10 @@ async fn next_cloud_page(
     assert_eq!(params.sort_key, Some(ThreadSortKey::UpdatedAt));
     assert_eq!(params.cursor.as_deref(), cursor);
     assert_eq!(params.source_kinds, Some(Vec::new()));
+    assert_eq!(
+        params.originators.as_deref(),
+        Some(["codex_cloud".to_string(), "codex_work_cca".to_string()].as_slice())
+    );
     command
 }
 
@@ -1090,7 +1387,7 @@ async fn overview_parked_lifecycle_reseeds_and_ignores_the_canceled_page() -> Re
     app.agents_overview
         .initialized
         .extend([displayed_owner, parked_owner]);
-    app.agents_overview.threads.extend([
+    app.threads.overview.threads.extend([
         (archived_id, Some(archived.clone())),
         (displayed_id, Some(displayed.clone())),
     ]);
@@ -1146,7 +1443,7 @@ async fn overview_parked_lifecycle_reseeds_and_ignores_the_canceled_page() -> Re
         }),
     );
     assert_eq!(app.agents_overview.active_refresh, replacement_request);
-    assert!(!app.agents_overview.threads.contains_key(&archived_id));
+    assert!(!app.threads.overview.threads.contains_key(&archived_id));
 
     let serve = tokio::spawn(async move {
         let mut pages = [
@@ -1335,6 +1632,29 @@ async fn check_discovery(mixed_sources: bool) -> Result<()> {
         })
         .collect();
     let last_recent_id = ThreadId::from_string(&reopened_recent.last().unwrap().id)?;
+    let shelf_id = ThreadId::new();
+    let mut shelf = overview_thread(
+        shelf_id,
+        /*parent_thread_id*/ None,
+        "Shelf",
+        ThreadStatus::NotLoaded,
+    );
+    if mixed_sources {
+        shelf.source = SessionSource::Exec;
+    }
+    let indexed_archive = overview_thread(
+        ThreadId::new(),
+        /*parent_thread_id*/ None,
+        "Indexed archive",
+        ThreadStatus::NotLoaded,
+    );
+    let cached_shelf = shelf.clone();
+    let moving_id = ThreadId::new();
+    let mut moving = shelf.clone();
+    moving.id = moving_id.to_string();
+    let moving_pin = moving.clone();
+    let moved = Arc::new(AtomicBool::new(false));
+    let server_moved = Arc::clone(&moved);
     let show_reopened_pin = Arc::new(AtomicBool::new(false));
     let expected_first_twenty: HashSet<_> = rows[1..21]
         .iter()
@@ -1349,6 +1669,7 @@ async fn check_discovery(mixed_sources: bool) -> Result<()> {
         let mut cursors = Vec::new();
         let mut created_first_pages = 0;
         let mut fail_loaded_list = mixed_sources;
+        let mut fail_refresh = true;
         while let Some(Ok(Message::Text(text))) = socket.next().await {
             let JSONRPCMessage::Request(request) = serde_json::from_str(&text)? else {
                 continue;
@@ -1361,7 +1682,42 @@ async fn check_discovery(mixed_sources: bool) -> Result<()> {
                     continue;
                 }
                 "thread/loaded/list" => json!({"data": [], "nextCursor": null}),
+                // SQLite can list the indexed archive. Only the rollout-aware listing
+                // can page through to Shelf in the same source.
+                "thread/list"
+                    if params["archived"] == true
+                        && params["sourceKinds"] == json!([])
+                        && params["sortKey"] != "section_position"
+                        && !mixed_sources =>
+                {
+                    assert!(params["currentAccountOnly"] == true);
+                    let scans_rollouts = params["useStateDbOnly"] != true;
+                    if params["cursor"] == "disk-only-archive" && scans_rollouts {
+                        json!({"data": [&shelf], "nextCursor": null})
+                    } else {
+                        json!({
+                            "data": [&indexed_archive],
+                            "nextCursor": scans_rollouts.then_some("disk-only-archive"),
+                        })
+                    }
+                }
+                "thread/list" if params["archived"] == true => {
+                    let interactive = params["sourceKinds"] == json!([]);
+                    let pinned = params["sortKey"] == "section_position";
+                    assert!(params["currentAccountOnly"] == true);
+                    let found = mixed_sources && !interactive;
+                    let mut data = if found { vec![&shelf] } else { vec![] };
+                    if found && pinned && server_moved.load(Ordering::SeqCst) {
+                        if std::mem::take(&mut fail_refresh) {
+                            socket.send(Message::Text(json!({"id": request.id, "error":{"code":-32603,"message":"transient"}}).to_string().into())).await?;
+                            continue;
+                        }
+                        data.push(&moving_pin);
+                    }
+                    json!({"data": data, "nextCursor": null})
+                }
                 "thread/list" => {
+                    assert!(params["originators"].is_null());
                     if params["sortKey"] == "section_position" {
                         assert_eq!(params["sectionId"], codex_state::PINNED_THREAD_SECTION_ID);
                         let interactive = params["sourceKinds"] == json!([]);
@@ -1430,6 +1786,10 @@ async fn check_discovery(mixed_sources: bool) -> Result<()> {
                         json!({"data": source_rows[cursor..end], "nextCursor": (end < source_rows.len()).then(|| end.to_string())})
                     }
                 }
+                "thread/read" if params["threadId"] == shelf.id => {
+                    socket.send(Message::Text(json!({"id": request.id, "error":{"code":-32603,"message":"cannot open"}}).to_string().into())).await?;
+                    continue;
+                }
                 "thread/read" => {
                     assert_ne!(params["includeTurns"], true);
                     let thread = rows
@@ -1460,8 +1820,8 @@ async fn check_discovery(mixed_sources: bool) -> Result<()> {
                 ))
                 .await?;
         }
-        // One switch to Created, then one search typed in several edits.
-        assert_eq!(created_first_pages, 2);
+        // One switch to Created, one search typed in several edits, then the archive query.
+        assert_eq!(created_first_pages, 3);
         Ok::<_, color_eyre::Report>(cursors)
     });
     let mut session = AppServerSession::new(
@@ -1498,13 +1858,13 @@ async fn check_discovery(mixed_sources: bool) -> Result<()> {
             .unwrap()
             .refresh_failed
     );
-    assert_eq!(app.agents_overview.threads.len(), 10);
+    assert_eq!(app.threads.overview.threads.len(), 10);
     assert_eq!(
         app.agents_overview.pins_by_backend[&session.backend_id()],
         Some(vec![ids[1]])
     );
     assert!(app.agents_overview.has_more(&app.backend_registry));
-    let browse = app.agents_overview.threads.clone();
+    let browse = app.threads.overview.threads.clone();
     let browse_rows = || browse.values().flatten().cloned().collect();
     let mut view = app.agents_overview_view(browse_rows(), Some(ids[4]));
     view.handle_key_event(KeyCode::Char('/').into());
@@ -1512,7 +1872,7 @@ async fn check_discovery(mixed_sources: bool) -> Result<()> {
     let mut tui = crate::tui::test_support::make_test_tui()?;
     tui.pause_events();
     finish_history_search(&mut app, &mut tui, &mut session, &mut rx).await?;
-    assert_eq!(app.agents_overview.search_matches.len(), 1);
+    assert_eq!(app.threads.overview.search_matches.len(), 1);
     view = app.agents_overview_view(browse_rows(), /*selected_thread_id*/ None);
     assert_eq!(view.thread_ids()[view.selected_index().unwrap()], ids[23]);
     let action = if mixed_sources {
@@ -1526,7 +1886,7 @@ async fn check_discovery(mixed_sources: bool) -> Result<()> {
     assert!(render_bottom_popup(&app.chat_widget, /*width*/ 100).contains("Task 23"));
     view.handle_key_event(KeyCode::Esc.into());
     assert_eq!(view.thread_ids()[view.selected_index().unwrap()], ids[4]);
-    assert_eq!(app.agents_overview.threads, browse);
+    assert_eq!(app.threads.overview.threads, browse);
     view.handle_key_event(KeyCode::Char('/').into());
     view.handle_paste("TASK 22".into());
     assert!(super::command_center::screen(&view, /*width*/ 100, /*height*/ 16).contains("All 10 "));
@@ -1545,6 +1905,10 @@ async fn check_discovery(mixed_sources: bool) -> Result<()> {
     view = app.agents_overview_view(browse_rows(), Some(ids[12]));
     assert_eq!(view.thread_ids()[view.selected_index().unwrap()], ids[12]);
     assert!(!view.thread_ids().contains(&ids[23]));
+    // A rescan must also recover a missed unarchive of a retained result.
+    let stale = expected[&ids[23]].clone().unwrap();
+    app.threads.overview.search_matches.insert(ids[23], stale);
+    app.archive_agents_overview_thread(ids[23]);
     let old_id = app.agents_overview.search_id;
     view.handle_key_event(KeyCode::Tab.into());
     app.apply_agents_overview_search_page(
@@ -1565,7 +1929,7 @@ async fn check_discovery(mixed_sources: bool) -> Result<()> {
     assert_eq!(&order[..3], &[ids[1], ids[23], ids[22]]);
     assert_eq!(view.thread_ids()[view.selected_index().unwrap()], ids[12]);
     view.handle_key_event(KeyCode::Esc.into());
-    assert_eq!(app.agents_overview.threads, browse);
+    assert_eq!(app.threads.overview.threads, browse);
 
     if mixed_sources {
         // Queue Show more behind a metadata refresh before the archive creates a vacancy.
@@ -1584,7 +1948,7 @@ async fn check_discovery(mixed_sources: bool) -> Result<()> {
     if mixed_sources {
         finish_overview_refresh(&mut app, &session, &mut rx).await;
     } else {
-        assert_eq!(app.agents_overview.threads.len(), 9);
+        assert_eq!(app.threads.overview.threads.len(), 9);
         assert!(
             app.agents_overview
                 .view_state
@@ -1595,13 +1959,14 @@ async fn check_discovery(mixed_sources: bool) -> Result<()> {
         app.show_more_agents_overview(&session);
         finish_overview_refresh(&mut app, &session, &mut rx).await;
     }
-    assert_eq!(app.agents_overview.threads.len(), 10);
-    assert!(app.agents_overview.threads.contains_key(&ids[10]));
+    assert_eq!(app.threads.overview.threads.len(), 10);
+    assert!(app.threads.overview.threads.contains_key(&ids[10]));
     let retained_id = ids[14];
     let mut retained = expected[&retained_id].clone().unwrap();
     retained.name = Some("Earlier task name".to_string());
     assert!(app.backend_registry.observe(owner, retained_id));
-    app.agents_overview
+    app.threads
+        .overview
         .threads
         .insert(retained_id, Some(retained));
     let other = Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
@@ -1643,11 +2008,12 @@ async fn check_discovery(mixed_sources: bool) -> Result<()> {
     app.backend_registry.disconnect(other_owner);
     other.shutdown().await?;
     assert_eq!(
-        app.agents_overview.threads[&retained_id],
+        app.threads.overview.threads[&retained_id],
         expected[&retained_id]
     );
     assert_eq!(
-        app.agents_overview
+        app.threads
+            .overview
             .threads
             .keys()
             .copied()
@@ -1658,25 +2024,25 @@ async fn check_discovery(mixed_sources: bool) -> Result<()> {
         app.agents_overview.refresh_recent_backends.insert(owner);
         app.refresh_agents_overview_threads(&session);
         finish_overview_refresh(&mut app, &session, &mut rx).await;
-        assert_eq!(app.agents_overview.threads.len(), 20);
+        assert_eq!(app.threads.overview.threads.len(), 20);
     }
     // Another client read this older, unloaded task while the center was closed.
-    app.agents_overview.unread.insert(ids[19]);
+    app.threads.overview.unread.insert(ids[19]);
     app.remove_agents_overview_thread(ids[1]);
     expected.remove(&ids[1]);
     app.refresh_agents_overview_threads(&session);
     finish_overview_refresh(&mut app, &session, &mut rx).await;
-    assert!(!app.agents_overview.unread.contains(&ids[19]));
-    assert_eq!(app.agents_overview.threads.len(), 20);
-    assert!(app.agents_overview.threads.contains_key(&ids[21]));
+    assert!(!app.threads.overview.unread.contains(&ids[19]));
+    assert_eq!(app.threads.overview.threads.len(), 20);
+    assert!(app.threads.overview.threads.contains_key(&ids[21]));
     for &id in &ids[2..22] {
         app.remove_agents_overview_thread(id);
         expected.remove(&id);
     }
-    assert!(app.agents_overview.threads.is_empty());
+    assert!(app.threads.overview.threads.is_empty());
     app.refresh_agents_overview_threads(&session);
     finish_overview_refresh(&mut app, &session, &mut rx).await;
-    assert_eq!(app.agents_overview.threads, expected);
+    assert_eq!(app.threads.overview.threads, expected);
     assert!(!app.agents_overview.has_more(&app.backend_registry));
     if !mixed_sources {
         app.agents_overview.refresh_recent_backends.insert(owner);
@@ -1684,7 +2050,7 @@ async fn check_discovery(mixed_sources: bool) -> Result<()> {
         finish_overview_refresh(&mut app, &session, &mut rx).await;
         assert!(!app.agents_overview.has_more(&app.backend_registry));
     }
-    let old = app.agents_overview.threads[&ids[23]].as_ref().unwrap();
+    let old = app.threads.overview.threads[&ids[23]].as_ref().unwrap();
     assert_eq!(old.preview, "Task 23");
     assert_eq!(
         app.agents_overview_details(old, &HashMap::new())
@@ -1693,7 +2059,8 @@ async fn check_discovery(mixed_sources: bool) -> Result<()> {
         Some("A later prompt")
     );
     assert_eq!(
-        app.agents_overview
+        app.threads
+            .overview
             .last_messages
             .get(&ids[23])
             .map(String::as_str),
@@ -1707,7 +2074,8 @@ async fn check_discovery(mixed_sources: bool) -> Result<()> {
     }
     finish_history_search(&mut app, &mut tui, &mut session, &mut rx).await?;
     assert_eq!(
-        app.agents_overview
+        app.threads
+            .overview
             .search_matches
             .keys()
             .copied()
@@ -1715,7 +2083,7 @@ async fn check_discovery(mixed_sources: bool) -> Result<()> {
         [reopened_pin_id],
     );
     view.handle_key_event(KeyCode::Esc.into());
-    app.agents_overview.threads.clear();
+    app.threads.overview.threads.clear();
     app.agents_overview.pins_by_backend = [(session.backend_id(), Some(Vec::new()))].into();
     app.agents_overview.refill_by_backend.clear();
     app.agents_overview.refresh_recent_backends.insert(owner);
@@ -1725,15 +2093,93 @@ async fn check_discovery(mixed_sources: bool) -> Result<()> {
         app.agents_overview.pins_by_backend[&session.backend_id()],
         Some(vec![reopened_pin_id])
     );
-    assert!(app.agents_overview.threads.contains_key(&reopened_pin_id));
+    assert!(app.threads.overview.threads.contains_key(&reopened_pin_id));
     if !mixed_sources {
-        assert!(!app.agents_overview.threads.contains_key(&last_recent_id));
+        assert!(!app.threads.overview.threads.contains_key(&last_recent_id));
         assert!(app.agents_overview.has_more(&app.backend_registry));
         app.show_more_agents_overview(&session);
         finish_overview_refresh(&mut app, &session, &mut rx).await;
-        assert!(app.agents_overview.threads.contains_key(&last_recent_id));
+        assert!(app.threads.overview.threads.contains_key(&last_recent_id));
     } else {
         assert!(!app.agents_overview.has_more(&app.backend_registry));
+    }
+    view.handle_key_event(KeyCode::Char('/').into());
+    // The cached active copy predates an archive by a different process.
+    app.threads
+        .overview
+        .threads
+        .insert(shelf_id, Some(cached_shelf));
+    if mixed_sources {
+        // This client released the launch task before the other client saved and archived it.
+        app.threads.overview.unused_startup_thread = Some((owner, shelf_id));
+        app.remove_agents_overview_thread(shelf_id);
+    }
+    view.handle_paste("Shelf".into());
+    finish_history_search(&mut app, &mut tui, &mut session, &mut rx).await?;
+    assert!(app.threads.overview.archived_threads.contains(&shelf_id));
+    assert!(!app.threads.overview.threads.contains_key(&shelf_id));
+    assert_eq!(
+        app.threads.overview.archived_pins.contains(&shelf_id),
+        mixed_sources
+    );
+    if mixed_sources {
+        // The first active pin belongs after the existing archived pin. Refresh
+        // that order even when the scan is exhausted and the screen is full.
+        app.backend_registry.observe(owner, moving_id);
+        app.threads.overview.threads.insert(moving_id, Some(moving));
+        app.agents_overview
+            .pins_by_backend
+            .insert(owner, Some(vec![moving_id, reopened_pin_id]));
+        app.agents_overview
+            .view_state
+            .lock()
+            .unwrap()
+            .history
+            .as_mut()
+            .unwrap()
+            .target = 1;
+        moved.store(true, Ordering::SeqCst);
+        app.archive_agents_overview_thread(moving_id);
+        app.repaint_agents_overview();
+        finish_history_search(&mut app, &mut tui, &mut session, &mut rx).await?;
+        view = app.agents_overview_view(Vec::new(), Some(moving_id));
+        assert!(
+            super::command_center::screen(&view, /*width*/ 100, /*height*/ 16)
+                .contains("Show more (retry)")
+        );
+        view.load_search_matches(/*additional*/ 10);
+        finish_history_search(&mut app, &mut tui, &mut session, &mut rx).await?;
+        assert_eq!(app.threads.overview.archived_pins, [shelf_id, moving_id]);
+        let state = app.agents_overview.view_state.lock().unwrap();
+        let search = state.history.as_ref().unwrap();
+        assert_eq!(search.target, 1);
+        assert!(!search.cursor.has_more());
+    }
+    // First block switching with a pending permission, then let the read fail.
+    app.threads.pending_server_profiles.insert(
+        reopened_pin_id,
+        crate::app_event::PermissionProfileSelection {
+            profile_id: "pending".into(),
+            approval_policy: None,
+            approvals_reviewer: None,
+            display_label: "pending".into(),
+        },
+    );
+    for _ in 0..2 {
+        view = app.agents_overview_view(Vec::new(), Some(shelf_id));
+        assert!(view.rows[view.selected_index().unwrap()].archived);
+        view.handle_key_event(KeyCode::Enter.into());
+        let event = std::iter::from_fn(|| rx.try_recv().ok())
+            .find(|e| matches!(e, AppEvent::SelectAgentsOverviewThread { thread_id } if *thread_id == shelf_id))
+            .expect("open selected archive");
+        Box::pin(app.handle_event(&mut tui, &mut session, event)).await?;
+        app.threads.pending_server_profiles.remove(&reopened_pin_id);
+        assert_eq!(
+            app.agents_overview.view_state.lock().unwrap().search,
+            "Shelf"
+        );
+        assert!(app.threads.overview.archived_threads.contains(&shelf_id));
+        app.chat_widget.handle_key_event(KeyCode::Enter.into());
     }
     session.shutdown().await?;
     assert_eq!(
@@ -1745,6 +2191,91 @@ async fn check_discovery(mixed_sources: bool) -> Result<()> {
             vec![0, 10, 10, 20, 0, 0, 0, 10]
         }
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn query_changes_keep_known_archives_out_of_delayed_dashboard_pages() -> Result<()> {
+    use crate::app::agents_overview_discovery::HistoryCursor;
+    use crate::app::agents_overview_discovery::HistorySearch;
+
+    let mut app = make_test_app().await;
+    let session = crate::start_embedded_app_server_for_picker(&app.config).await?;
+    let owner = session.backend_id();
+    app.app_server_backend_id = Some(owner);
+    app.backend_registry.connect(&session);
+    let id = ThreadId::new();
+    let thread = overview_thread(
+        id,
+        /*parent_thread_id*/ None,
+        "Archived task",
+        ThreadStatus::NotLoaded,
+    );
+    let scan = Uuid::new_v4();
+    app.agents_overview.search_id = scan;
+    app.agents_overview.view_state.lock().unwrap().history = Some(HistorySearch {
+        id: scan,
+        scan_id: scan,
+        ..Default::default()
+    });
+    app.backend_registry.observe(owner, id);
+    app.threads.overview.unused_startup_thread = Some((owner, id));
+    app.remove_agents_overview_thread(id);
+    app.track_agents_overview_notification(&ServerNotification::ThreadArchived(
+        ThreadArchivedNotification {
+            thread_id: id.to_string(),
+        },
+    ));
+    assert!(app.threads.overview.archived_threads.contains(&id));
+
+    // A match first discovered in archived search has only the archive marker.
+    app.threads.overview.removed_threads.remove(&id);
+    app.threads
+        .overview
+        .search_matches
+        .insert(id, thread.clone());
+
+    // Editing the query evicts cached rows, not the known lifecycle state.
+    let next_scan = Uuid::new_v4();
+    app.agents_overview.view_state.lock().unwrap().history = Some(HistorySearch {
+        id: next_scan,
+        scan_id: next_scan,
+        ..Default::default()
+    });
+    app.search_agents_overview(&session, next_scan, /*limit*/ 10);
+    assert!(app.threads.overview.search_matches.is_empty());
+    assert!(app.threads.overview.archived_threads.contains(&id));
+
+    // This active dashboard page predates discovering the archive.
+    let refresh_id = Uuid::new_v4();
+    app.agents_overview.active_refresh = Some((refresh_id, owner));
+    app.apply_agents_overview_thread_refresh(
+        &session,
+        refresh_id,
+        Ok(AgentsOverviewThreadRefresh {
+            cleared_unread: Vec::new(),
+            threads: HashMap::from([(id, Some((thread.clone(), false, /*latest_prompt*/ None)))]),
+            last_messages: HashMap::new(),
+            recent_seed_complete: true,
+            discovery: None,
+            pinned_thread_ids: None,
+        }),
+    );
+    assert!(!app.threads.overview.threads.contains_key(&id));
+    assert!(app.threads.overview.archived_threads.contains(&id));
+
+    // A fresh active search page can observe another process restoring it.
+    app.apply_agents_overview_search_page(
+        next_scan,
+        owner,
+        vec![(thread, false)],
+        HistoryCursor::default(),
+        /*ok*/ true,
+    );
+    assert!(!app.threads.overview.archived_threads.contains(&id));
+    assert!(app.threads.overview.search_matches.contains_key(&id));
+    app.agents_overview.view_state.lock().unwrap().history = None;
+    session.shutdown().await?;
     Ok(())
 }
 
@@ -1768,5 +2299,118 @@ async fn finish_history_search(
             .expect("search event");
         app.handle_event(tui, session, event).await?;
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn relevance_reranks_on_show_more_without_paging_again_for_a_visible_pin() -> Result<()> {
+    let (mut app, mut events, _) = make_test_app_with_channels().await;
+    let owner = BackendId::new();
+    let (mut cloud, mut commands, _server_events) =
+        overview_session_stub(owner, ThreadParamsMode::Cloud);
+    app.app_server_backend_id = Some(owner);
+    app.backend_registry.connect(&cloud);
+
+    // Newest first. The exact title is on page two, followed by a cached dashboard row.
+    let ids: [_; 21] = std::array::from_fn(|_| ThreadId::new());
+    let rows: Vec<_> = ids
+        .iter()
+        .enumerate()
+        .map(|(i, &id)| {
+            let title = match i {
+                0 => "Preview only",
+                1 => "Contains needle",
+                2 => "Needle newer",
+                3 => "needle older",
+                19 => "NEEDLE",
+                20 => "Cached needle",
+                _ => "Other",
+            };
+            let mut row = overview_thread(
+                id,
+                /*parent_thread_id*/ None,
+                title,
+                ThreadStatus::NotLoaded,
+            );
+            row.preview = "needle".into();
+            row.updated_at -= i as i64;
+            row
+        })
+        .collect();
+    let [metadata, contains, newer, older, .., exact, pin] = ids;
+    let mut cached = rows[20].clone();
+    app.threads
+        .overview
+        .threads
+        .insert(pin, Some(cached.clone()));
+    let mut view = app.agents_overview_view(vec![cached.clone()], Some(pin));
+    app.agents_overview.visible_thread_ids = view.thread_ids();
+    view.handle_key_event(KeyCode::Char('/').into());
+    view.handle_paste("nEeDlE".into());
+    app.chat_widget.show_bottom_pane_view(Box::new(view));
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    tui.pause_events();
+    for (cursor, data, next) in [
+        (None, &rows[..10], Some("next")),
+        (Some("next"), &rows[10..], None),
+    ] {
+        let serve_page = async {
+            next_cloud_page(&mut commands, cursor)
+                .await
+                .response
+                .send(Ok(Ok(json!({"data":data, "nextCursor":next}))))
+                .unwrap();
+        };
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let (result, ()) = tokio::join!(
+                finish_history_search(&mut app, &mut tui, &mut cloud, &mut events),
+                serve_page
+            );
+            result
+        })
+        .await??;
+        assert_eq!(app.overview_selected_thread_id(), Some(newer));
+        let view = app.agents_overview_view(vec![cached.clone()], Some(newer));
+        let order: Vec<_> = view
+            .visible_indices()
+            .into_iter()
+            .map(|i| view.rows[i].thread_id)
+            .collect();
+        let rendered = super::command_center::screen(&view, /*width*/ 88, /*height*/ 40);
+        assert_eq!(
+            rendered.contains("Show more matches"),
+            next.is_some(),
+            "{rendered}"
+        );
+        if next.is_some() {
+            assert_eq!(&order[..5], &[newer, older, contains, pin, metadata]);
+            assert_eq!(order.len(), 11);
+            // A live rename can outrank the selection after the first fill.
+            cached.name = Some("Needle".into());
+            app.threads
+                .overview
+                .threads
+                .insert(pin, Some(cached.clone()));
+            app.repaint_agents_overview();
+            assert_eq!(app.overview_selected_thread_id(), Some(newer));
+            // Pin the cached row before encountering it again at the end of page two.
+            app.agents_overview
+                .pins_by_backend
+                .insert(owner, Some(vec![pin]));
+            app.repaint_agents_overview();
+            assert_eq!(app.overview_selected_thread_id(), Some(newer));
+            view.load_search_matches(/*additional*/ 10);
+        } else {
+            assert_eq!(&order[..6], &[pin, exact, newer, older, contains, metadata]);
+            assert_eq!(order.len(), 21);
+        }
+    }
+
+    app.chat_widget.handle_key_event(KeyCode::Enter.into());
+    let opened = std::iter::from_fn(|| events.try_recv().ok()).find_map(|event| match event {
+        AppEvent::SelectAgentsOverviewThread { thread_id } => Some(thread_id),
+        _ => None,
+    });
+    assert_eq!(opened, Some(newer));
     Ok(())
 }

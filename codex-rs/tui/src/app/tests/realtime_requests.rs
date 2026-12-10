@@ -177,7 +177,7 @@ async fn remote_voice_start_routes_v3_offer_and_effective_preference() -> Result
     app.config.experimental_realtime_ws_model = Some("realtime-test-model".to_string());
     let started = app_server.start_thread(&app.config).await?;
     let thread_id = started.session.thread_id;
-    app.active_thread_id = Some(thread_id);
+    app.bind_thread_view(Some(thread_id));
     app.chat_widget.handle_thread_session_quiet(started.session);
     let mut tui = crate::tui::test_support::make_test_tui()?;
     app.config.model_provider.requires_openai_auth = false;
@@ -341,7 +341,7 @@ async fn voice_cancel_restart_only_attaches_the_new_attempt() -> Result<()> {
         .await?;
         let started = server.start_thread(&app.config).await?;
         let thread_id = started.session.thread_id;
-        app.active_thread_id = Some(thread_id);
+        app.bind_thread_view(Some(thread_id));
         app.chat_widget.handle_thread_session_quiet(started.session);
         let mut tui = crate::tui::test_support::make_test_tui()?;
         let mut start = async |app: &mut App,
@@ -421,9 +421,8 @@ async fn shutdown_stops_backend_voice_once_through_app_server() -> Result<()> {
     )
     .await?;
     let thread_id = ThreadId::new();
-    app.active_thread_id = Some(thread_id);
-    app.chat_widget
-        .handle_thread_session_quiet(test_thread_session(thread_id, app.config.cwd.to_path_buf()));
+    app.bind_thread_view(Some(thread_id));
+    app.configure_test_thread_quiet(thread_id);
     crate::chatwidget::activate_voice_for_thread(&mut app.chat_widget, thread_id);
 
     let (other, _, _, _) = make_chatwidget_manual_with_sender().await;
@@ -451,9 +450,8 @@ async fn stalled_voice_stop_leaves_time_for_shutdown_unsubscribe() -> Result<()>
     .await?;
     let thread_id = ThreadId::new();
     app.ensure_thread_channel(thread_id);
-    app.active_thread_id = Some(thread_id);
-    app.chat_widget
-        .handle_thread_session_quiet(test_thread_session(thread_id, app.config.cwd.to_path_buf()));
+    app.bind_thread_view(Some(thread_id));
+    app.configure_test_thread_quiet(thread_id);
     crate::chatwidget::activate_voice_for_thread(&mut app.chat_widget, thread_id);
 
     tokio::time::timeout(
@@ -484,9 +482,8 @@ async fn switching_agent_threads_preserves_backend_voice_and_routes_pending_spee
     )
     .await?;
     let source = ThreadId::new();
-    app.active_thread_id = Some(source);
-    app.chat_widget
-        .handle_thread_session_quiet(test_thread_session(source, app.config.cwd.to_path_buf()));
+    app.bind_thread_view(Some(source));
+    app.configure_test_thread_quiet(source);
     crate::chatwidget::activate_voice_for_thread(&mut app.chat_widget, source);
     while ops.try_recv().is_ok() {}
     let turn_id = "pending-voice-turn";
@@ -520,6 +517,7 @@ async fn switching_agent_threads_preserves_backend_voice_and_routes_pending_spee
             thread_id: source.to_string(),
             turn: Turn {
                 id: turn_id.into(),
+                client_turn_id: None,
                 root_turn_id: None,
                 items: vec![ThreadItem::untimed(answer.clone())],
                 items_view: TurnItemsView::Summary,
@@ -541,8 +539,9 @@ async fn switching_agent_threads_preserves_backend_voice_and_routes_pending_spee
         test_thread_session(source, app.config.cwd.to_path_buf()),
         Vec::new(),
     );
-    source_channel.store.lock().await.active = true;
-    app.thread_event_channels.insert(source, source_channel);
+    app.threads
+        .thread_event_channels
+        .insert(source, source_channel);
     // Routed to the active channel, but not yet delivered to the old widget.
     app.enqueue_thread_notification(
         source,
@@ -556,7 +555,7 @@ async fn switching_agent_threads_preserves_backend_voice_and_routes_pending_spee
     )
     .await?;
     let target = ThreadId::new();
-    app.thread_event_channels.insert(
+    app.threads.thread_event_channels.insert(
         target,
         ThreadEventChannel::new_with_session(
             THREAD_EVENT_CHANNEL_CAPACITY,
@@ -572,7 +571,7 @@ async fn switching_agent_threads_preserves_backend_voice_and_routes_pending_spee
     assert_eq!(app.voice_owner_thread_id(), Some(source));
     assert!(recorded_params(&requests, "thread/realtime/stop").is_empty());
     Box::pin(app.handle_event(&mut tui, &mut app_server, AppEvent::CodexOp(speech))).await?;
-    assert_eq!(app.active_thread_id, Some(target));
+    assert_eq!(app.active_thread_id(), Some(target));
     assert_eq!(app.chat_widget.thread_id(), Some(target));
     // The newer user caption interrupted this queued answer, even across navigation.
     assert!(recorded_params(&requests, "thread/realtime/appendSpeech").is_empty());
@@ -632,9 +631,8 @@ async fn switching_agent_threads_preserves_backend_voice_and_routes_pending_spee
 async fn switching_threads_keeps_the_source_voice_partial_only_on_reattach() {
     let (mut app, _events, _ops) = make_test_app_with_channels().await;
     let source = ThreadId::new();
-    app.active_thread_id = Some(source);
-    app.chat_widget
-        .handle_thread_session_quiet(test_thread_session(source, app.config.cwd.to_path_buf()));
+    app.bind_thread_view(Some(source));
+    app.configure_test_thread_quiet(source);
     crate::chatwidget::activate_voice_for_thread(&mut app.chat_widget, source);
     app.chat_widget.handle_server_notification(
         ServerNotification::ThreadRealtimeTranscriptDelta(
@@ -649,10 +647,9 @@ async fn switching_threads_keeps_the_source_voice_partial_only_on_reattach() {
 
     let side = ThreadId::new();
     let (side_widget, _, mut side_events, _) = make_chatwidget_manual_with_sender().await;
-    app.active_thread_id = Some(side);
+    app.bind_thread_view(Some(side));
     app.replace_chat_widget(side_widget);
-    app.chat_widget
-        .handle_thread_session_quiet(test_thread_session(side, app.config.cwd.to_path_buf()));
+    app.configure_test_thread_quiet(side);
     let other_ui = render_bottom_popup(&app.chat_widget, /*width*/ 80);
     while let Ok(event) = side_events.try_recv() {
         if let AppEvent::InsertHistoryCell(cell) = event {
@@ -665,13 +662,17 @@ async fn switching_threads_keeps_the_source_voice_partial_only_on_reattach() {
     }
 
     let (source_widget, _, mut source_events, _) = make_chatwidget_manual_with_sender().await;
-    app.active_thread_id = Some(source);
+    app.bind_thread_view(Some(source));
     app.replace_chat_widget(source_widget);
     app.replay_thread_snapshot(
         empty_thread_snapshot(&app, source),
         /*resume_restored_queue*/ false,
     );
-    assert!(!app.pending_realtime_transcript_replay.contains_key(&source));
+    assert!(
+        !app.threads
+            .pending_realtime_transcript_replay
+            .contains_key(&source)
+    );
     app.chat_widget.handle_server_notification(
         ServerNotification::ThreadRealtimeTranscriptDone(
             codex_app_server_protocol::ThreadRealtimeTranscriptDoneNotification {
@@ -722,20 +723,19 @@ async fn switching_threads_keeps_the_source_voice_partial_only_on_reattach() {
 async fn queued_voice_caption_after_switch_returns_once_to_its_source_thread() {
     let (mut app, _events, _ops) = make_test_app_with_channels().await;
     let source = ThreadId::new();
-    app.active_thread_id = Some(source);
-    app.chat_widget
-        .handle_thread_session_quiet(test_thread_session(source, app.config.cwd.to_path_buf()));
+    app.bind_thread_view(Some(source));
+    app.configure_test_thread_quiet(source);
     crate::chatwidget::activate_voice_for_thread(&mut app.chat_widget, source);
 
     // Exercise a completion that arrives only after two switches without a prior delta.
     for _ in 0..2 {
         let (other_widget, _, _, _) = make_chatwidget_manual_with_sender().await;
-        app.active_thread_id = Some(ThreadId::new());
+        app.bind_thread_view(Some(ThreadId::new()));
         app.replace_chat_widget(other_widget);
         assert_eq!(app.voice_owner_thread_id(), Some(source));
 
         let (source_widget, _, _, _) = make_chatwidget_manual_with_sender().await;
-        app.active_thread_id = Some(source);
+        app.bind_thread_view(Some(source));
         app.replace_chat_widget(source_widget);
         app.replay_thread_snapshot(
             empty_thread_snapshot(&app, source),
@@ -745,10 +745,9 @@ async fn queued_voice_caption_after_switch_returns_once_to_its_source_thread() {
 
     let other = ThreadId::new();
     let (other_widget, _, mut other_events, _) = make_chatwidget_manual_with_sender().await;
-    app.active_thread_id = Some(other);
+    app.bind_thread_view(Some(other));
     app.replace_chat_widget(other_widget);
-    app.chat_widget
-        .handle_thread_session_quiet(test_thread_session(other, app.config.cwd.to_path_buf()));
+    app.configure_test_thread_quiet(other);
 
     app.enqueue_thread_notification(
         source,
@@ -837,7 +836,7 @@ async fn queued_voice_caption_after_switch_returns_once_to_its_source_thread() {
     }
 
     let (source_widget, _, mut source_events, _) = make_chatwidget_manual_with_sender().await;
-    app.active_thread_id = Some(source);
+    app.bind_thread_view(Some(source));
     app.replace_chat_widget(source_widget);
     app.replay_thread_snapshot(
         empty_thread_snapshot(&app, source),
@@ -865,7 +864,7 @@ async fn replay_reconciles_only_matching_voice_captions_one_for_one() {
     let (mut app, _initial_events, _ops) = make_test_app_with_channels().await;
     let source = ThreadId::new();
     let (widget, _, mut events, _) = make_chatwidget_manual_with_sender().await;
-    app.active_thread_id = Some(source);
+    app.bind_thread_view(Some(source));
     app.replace_chat_widget(widget);
     let records = [
         ("user", "show <code> & tests"),
@@ -882,10 +881,12 @@ async fn replay_reconciles_only_matching_voice_captions_one_for_one() {
         before_turn_id: None,
     })
     .collect();
-    app.pending_realtime_transcript_replay
+    app.threads
+        .pending_realtime_transcript_replay
         .insert(source, records);
     let voice = Turn {
         id: "voice-turn".into(),
+        client_turn_id: None,
         root_turn_id: None,
         items: vec![
             ThreadItem::untimed(test_user_message(
@@ -948,9 +949,9 @@ async fn retained_caption_consumes_only_one_matching_answer_fallback_on_reattach
     let (mut app, _initial_events, _ops) = make_test_app_with_channels().await;
     let source = ThreadId::new();
     let (widget, _, mut events, _) = make_chatwidget_manual_with_sender().await;
-    app.active_thread_id = Some(source);
+    app.bind_thread_view(Some(source));
     app.replace_chat_widget(widget);
-    app.pending_realtime_transcript_replay.insert(
+    app.threads.pending_realtime_transcript_replay.insert(
         source,
         [crate::chatwidget::RealtimeTranscriptRecord {
             role: "assistant".into(),
@@ -969,7 +970,7 @@ async fn retained_caption_consumes_only_one_matching_answer_fallback_on_reattach
         memory_citation: None,
         delivery: None,
     };
-    app.pending_realtime_speech_replay.insert(
+    app.threads.pending_realtime_speech_replay.insert(
         source,
         vec![
             ("turn-1".into(), answer("answer-1", "[FINAL] Same answer")),
@@ -1019,23 +1020,29 @@ async fn inactive_voice_replay_is_bounded_and_discarded_with_its_thread() {
             ),
         );
     }
-    assert_eq!(app.realtime_replay_order.len(), 16);
-    assert!(!app.pending_realtime_transcript_replay.contains_key(&ids[0]));
+    assert_eq!(app.threads.realtime_replay_order.len(), 16);
     assert!(
-        app.pending_realtime_transcript_replay
+        !app.threads
+            .pending_realtime_transcript_replay
+            .contains_key(&ids[0])
+    );
+    assert!(
+        app.threads
+            .pending_realtime_transcript_replay
             .contains_key(&ids[16])
     );
 
     app.discard_thread_local_state(ids[16]).await;
     assert!(
-        !app.pending_realtime_transcript_replay
+        !app.threads
+            .pending_realtime_transcript_replay
             .contains_key(&ids[16])
     );
-    assert!(!app.realtime_replay_order.contains(&ids[16]));
+    assert!(!app.threads.realtime_replay_order.contains(&ids[16]));
     app.reset_thread_event_state().await;
-    assert!(app.pending_realtime_transcript_replay.is_empty());
-    assert!(app.pending_realtime_speech_replay.is_empty());
-    assert!(app.realtime_replay_order.is_empty());
+    assert!(app.threads.pending_realtime_transcript_replay.is_empty());
+    assert!(app.threads.pending_realtime_speech_replay.is_empty());
+    assert!(app.threads.realtime_replay_order.is_empty());
 }
 
 #[tokio::test]
@@ -1043,9 +1050,9 @@ async fn buffered_voice_items_reconcile_captions_after_thread_switch() {
     let (mut app, _initial_events, _ops) = make_test_app_with_channels().await;
     let source = ThreadId::new();
     let (widget, _, mut events, _) = make_chatwidget_manual_with_sender().await;
-    app.active_thread_id = Some(source);
+    app.bind_thread_view(Some(source));
     app.replace_chat_widget(widget);
-    app.pending_realtime_transcript_replay.insert(
+    app.threads.pending_realtime_transcript_replay.insert(
         source,
         [
             ("user", "buffered question"),
@@ -1123,9 +1130,9 @@ async fn unrendered_buffered_items_do_not_consume_retained_captions() {
     let (mut app, _initial_events, _ops) = make_test_app_with_channels().await;
     let source = ThreadId::new();
     let (widget, _, mut events, _) = make_chatwidget_manual_with_sender().await;
-    app.active_thread_id = Some(source);
+    app.bind_thread_view(Some(source));
     app.replace_chat_widget(widget);
-    app.pending_realtime_transcript_replay.insert(
+    app.threads.pending_realtime_transcript_replay.insert(
         source,
         [
             ("user", "started only"),
@@ -1155,6 +1162,7 @@ async fn unrendered_buffered_items_do_not_consume_retained_captions() {
                 thread_id: source.to_string(),
                 turn: Turn {
                     id: turn_id.into(),
+                    client_turn_id: None,
                     root_turn_id: None,
                     items: items.into_iter().map(ThreadItem::untimed).collect(),
                     items_view: TurnItemsView::Summary,
@@ -1227,9 +1235,8 @@ async fn unrendered_buffered_items_do_not_consume_retained_captions() {
 async fn completed_voice_caption_survives_repeated_thread_replacement() {
     let (mut app, mut initial_events, _ops) = make_test_app_with_channels().await;
     let source = ThreadId::new();
-    app.active_thread_id = Some(source);
-    app.chat_widget
-        .handle_thread_session_quiet(test_thread_session(source, app.config.cwd.to_path_buf()));
+    app.bind_thread_view(Some(source));
+    app.configure_test_thread_quiet(source);
     crate::chatwidget::activate_voice_for_thread(&mut app.chat_widget, source);
     app.chat_widget.handle_server_notification(
         ServerNotification::ThreadRealtimeTranscriptDone(
@@ -1268,10 +1275,9 @@ async fn completed_voice_caption_survives_repeated_thread_replacement() {
     for cycle in 0..2 {
         let side = ThreadId::new();
         let (side_widget, _, mut side_events, _) = make_chatwidget_manual_with_sender().await;
-        app.active_thread_id = Some(side);
+        app.bind_thread_view(Some(side));
         app.replace_chat_widget(side_widget);
-        app.chat_widget
-            .handle_thread_session_quiet(test_thread_session(side, app.config.cwd.to_path_buf()));
+        app.configure_test_thread_quiet(side);
         while let Ok(event) = side_events.try_recv() {
             if let AppEvent::InsertHistoryCell(cell) = event {
                 assert!(
@@ -1283,7 +1289,7 @@ async fn completed_voice_caption_survives_repeated_thread_replacement() {
         }
 
         let (source_widget, _, mut source_events, _) = make_chatwidget_manual_with_sender().await;
-        app.active_thread_id = Some(source);
+        app.bind_thread_view(Some(source));
         app.replace_chat_widget(source_widget);
         let mut snapshot = empty_thread_snapshot(&app, source);
         snapshot.turns.push(Turn {
@@ -1296,7 +1302,11 @@ async fn completed_voice_caption_survives_repeated_thread_replacement() {
         });
         snapshot.turns.push(typed.clone());
         app.replay_thread_snapshot(snapshot, /*resume_restored_queue*/ false);
-        assert!(!app.pending_realtime_transcript_replay.contains_key(&source));
+        assert!(
+            !app.threads
+                .pending_realtime_transcript_replay
+                .contains_key(&source)
+        );
         commit_realtime_history_events(&mut app.chat_widget, &mut source_events);
         let rendered = std::iter::from_fn(|| source_events.try_recv().ok())
             .filter_map(|event| match event {
@@ -1347,7 +1357,7 @@ async fn inactive_caption_precedes_later_buffered_turn_without_start_event() {
             &turn_started_notification(source, "later-turn"),
         );
         let (widget, _, mut events, _) = make_chatwidget_manual_with_sender().await;
-        app.active_thread_id = Some(source);
+        app.bind_thread_view(Some(source));
         app.replace_chat_widget(widget);
         let mut snapshot = empty_thread_snapshot(&app, source);
         if include_delta {
@@ -1406,9 +1416,8 @@ async fn rejected_realtime_speech_restores_the_delegated_final_answer() -> Resul
     // session for the synthetic thread, which rejects the request.
     let (mut app_server, requests, proxy) = start_recording_remote_app_server(&app.config).await?;
     let thread_id = ThreadId::new();
-    app.active_thread_id = Some(thread_id);
-    app.chat_widget
-        .handle_thread_session_quiet(test_thread_session(thread_id, app.config.cwd.to_path_buf()));
+    app.bind_thread_view(Some(thread_id));
+    app.configure_test_thread_quiet(thread_id);
     crate::chatwidget::activate_voice_for_thread(&mut app.chat_widget, thread_id);
     while ops.try_recv().is_ok() {}
     send_item(
@@ -1441,6 +1450,7 @@ async fn rejected_realtime_speech_restores_the_delegated_final_answer() -> Resul
             thread_id: thread_id.to_string(),
             turn: Turn {
                 id: "rejected-turn".to_string(),
+                client_turn_id: None,
                 root_turn_id: None,
                 items: vec![ThreadItem::untimed(answer)],
                 items_view: TurnItemsView::Summary,
@@ -1506,9 +1516,8 @@ async fn switching_threads_retains_undelivered_voice_answer_after_replay_evictio
     )
     .await?;
     let original = ThreadId::new();
-    app.active_thread_id = Some(original);
-    app.chat_widget
-        .handle_thread_session_quiet(test_thread_session(original, app.config.cwd.to_path_buf()));
+    app.bind_thread_view(Some(original));
+    app.configure_test_thread_quiet(original);
     crate::chatwidget::activate_voice_for_thread(&mut app.chat_widget, original);
     while ops.try_recv().is_ok() {}
     send_item(
@@ -1541,6 +1550,7 @@ async fn switching_threads_retains_undelivered_voice_answer_after_replay_evictio
             thread_id: original.to_string(),
             turn: Turn {
                 id: "switched-turn".to_string(),
+                client_turn_id: None,
                 root_turn_id: None,
                 items: vec![ThreadItem::untimed(answer)],
                 items_view: TurnItemsView::Summary,
@@ -1555,10 +1565,9 @@ async fn switching_threads_retains_undelivered_voice_answer_after_replay_evictio
     let speech = ops.try_recv()?;
     let (side_widget, _, mut side_events, _) = make_chatwidget_manual_with_sender().await;
     let side = ThreadId::new();
-    app.active_thread_id = Some(side);
+    app.bind_thread_view(Some(side));
     app.replace_chat_widget(side_widget);
-    app.chat_widget
-        .handle_thread_session_quiet(test_thread_session(side, app.config.cwd.to_path_buf()));
+    app.configure_test_thread_quiet(side);
     app.stop_realtime_conversation(&mut app_server).await;
     app.enqueue_thread_notification(
         original,
@@ -1570,7 +1579,10 @@ async fn switching_threads_retains_undelivered_voice_answer_after_replay_evictio
         ),
     )
     .await?;
-    assert_eq!(app.pending_realtime_speech_replay[&original].len(), 1);
+    assert_eq!(
+        app.threads.pending_realtime_speech_replay[&original].len(),
+        1
+    );
     // Reconnect discards the old AppEvent receiver before installing a new widget.
     let (replacement_tx, _replacement_rx) = tokio::sync::mpsc::unbounded_channel();
     app.app_event_tx = crate::app_event_sender::AppEventSender::new(replacement_tx);
@@ -1589,14 +1601,18 @@ async fn switching_threads_retains_undelivered_voice_answer_after_replay_evictio
     }
 
     let (original_widget, _, mut original_events, _) = make_chatwidget_manual_with_sender().await;
-    app.active_thread_id = Some(original);
+    app.bind_thread_view(Some(original));
     app.replace_chat_widget(original_widget);
     // The ordinary bounded event buffer has lost ItemCompleted and TurnCompleted.
     app.replay_thread_snapshot(
         empty_thread_snapshot(&app, original),
         /*resume_restored_queue*/ false,
     );
-    assert!(!app.pending_realtime_speech_replay.contains_key(&original));
+    assert!(
+        !app.threads
+            .pending_realtime_speech_replay
+            .contains_key(&original)
+    );
     let mut restored = 0;
     while let Ok(event) = original_events.try_recv() {
         if let AppEvent::InsertHistoryCell(cell) = event
@@ -1614,7 +1630,8 @@ async fn switching_threads_retains_undelivered_voice_answer_after_replay_evictio
     if let ThreadItemPayload::AgentMessage { text, .. } = &mut older_item {
         *text = "Older pending text.".to_string();
     }
-    app.pending_realtime_speech_replay
+    app.threads
+        .pending_realtime_speech_replay
         .insert(original, vec![("replayed-turn".to_string(), older_item)]);
     app.replay_thread_snapshot(
         ThreadEventSnapshot {
@@ -1622,6 +1639,7 @@ async fn switching_threads_retains_undelivered_voice_answer_after_replay_evictio
             session: Some(test_thread_session(original, app.config.cwd.to_path_buf())),
             turns: vec![Turn {
                 id: "replayed-turn".to_string(),
+                client_turn_id: None,
                 root_turn_id: None,
                 items: vec![ThreadItem::untimed(replayed_item)],
                 items_view: TurnItemsView::Summary,
@@ -1648,7 +1666,11 @@ async fn switching_threads_retains_undelivered_voice_answer_after_replay_evictio
         }
     }
     assert_eq!(snapshot_cells, 1);
-    assert!(!app.pending_realtime_speech_replay.contains_key(&original));
+    assert!(
+        !app.threads
+            .pending_realtime_speech_replay
+            .contains_key(&original)
+    );
 
     // Switch before TurnCompleted exists at all. A hidden ItemCompleted must
     // survive without relying on a later turn event in the bounded buffer.
@@ -1681,7 +1703,7 @@ async fn switching_threads_retains_undelivered_voice_answer_after_replay_evictio
     );
     assert!(ops.try_recv().is_err());
     let (side_widget, _, _, _) = make_chatwidget_manual_with_sender().await;
-    app.active_thread_id = Some(side);
+    app.bind_thread_view(Some(side));
     app.replace_chat_widget(side_widget);
     app.app_server_target = AppServerTarget::LocalDaemon {
         allow_embedded_fallback: true,
@@ -1690,9 +1712,12 @@ async fn switching_threads_retains_undelivered_voice_answer_after_replay_evictio
         },
     };
     assert!(app.begin_reconnect());
-    assert_eq!(app.pending_realtime_speech_replay[&original].len(), 1);
+    assert_eq!(
+        app.threads.pending_realtime_speech_replay[&original].len(),
+        1
+    );
     let (original_widget, _, mut early_events, _) = make_chatwidget_manual_with_sender().await;
-    app.active_thread_id = Some(original);
+    app.bind_thread_view(Some(original));
     app.replace_chat_widget(original_widget);
     app.replay_thread_snapshot(
         empty_thread_snapshot(&app, original),
@@ -1710,11 +1735,15 @@ async fn switching_threads_retains_undelivered_voice_answer_after_replay_evictio
         }
     }
     assert_eq!(early_restored, 1);
-    assert!(!app.pending_realtime_speech_replay.contains_key(&original));
+    assert!(
+        !app.threads
+            .pending_realtime_speech_replay
+            .contains_key(&original)
+    );
     // Primary resume/fork uses a different replay entry point than a thread
     // switch; it must also drain the old widget's per-thread delivery stash.
     let resumed_answer = test_agent_message("primary-resume-final", "Recovered on primary resume.");
-    app.pending_realtime_speech_replay.insert(
+    app.threads.pending_realtime_speech_replay.insert(
         original,
         vec![("primary-resume-turn".to_string(), resumed_answer)],
     );
@@ -1724,7 +1753,11 @@ async fn switching_threads_retains_undelivered_voice_answer_after_replay_evictio
         crate::app::session_lifecycle::ThreadAttachPresentation::SessionLineage,
     )
     .await?;
-    assert!(!app.pending_realtime_speech_replay.contains_key(&original));
+    assert!(
+        !app.threads
+            .pending_realtime_speech_replay
+            .contains_key(&original)
+    );
     let primary_restored = std::iter::from_fn(|| early_events.try_recv().ok())
         .filter_map(|event| match event {
             AppEvent::InsertHistoryCell(cell) => Some(cell.raw_lines()),
@@ -1777,9 +1810,8 @@ async fn delegated_final_speech_reaches_app_server_once_and_stale_speech_is_reje
     )
     .await?;
     let thread_id = ThreadId::new();
-    app.active_thread_id = Some(thread_id);
-    app.chat_widget
-        .handle_thread_session_quiet(test_thread_session(thread_id, app.config.cwd.to_path_buf()));
+    app.bind_thread_view(Some(thread_id));
+    app.configure_test_thread_quiet(thread_id);
     crate::chatwidget::activate_voice_for_thread(&mut app.chat_widget, thread_id);
     while ops.try_recv().is_ok() {}
     let turn_id = "delegated-voice-turn";
@@ -1828,6 +1860,7 @@ async fn delegated_final_speech_reaches_app_server_once_and_stale_speech_is_reje
             thread_id: thread_id.to_string(),
             turn: Turn {
                 id: turn_id.to_string(),
+                client_turn_id: None,
                 root_turn_id: None,
                 items: vec![ThreadItem::untimed(answer)],
                 items_view: TurnItemsView::Summary,
@@ -1906,6 +1939,7 @@ async fn delegated_final_speech_reaches_app_server_once_and_stale_speech_is_reje
             thread_id: thread_id.to_string(),
             turn: Turn {
                 id: second_turn.to_string(),
+                client_turn_id: None,
                 root_turn_id: None,
                 items: vec![ThreadItem::untimed(second_answer)],
                 items_view: TurnItemsView::Summary,
@@ -2181,11 +2215,10 @@ async fn microphone_channel_is_machine_local_across_project_and_remote_transitio
     app.app_server_target = AppServerTarget::Remote {
         endpoint: crate::resolve_remote_addr("ws://127.0.0.1:9")?,
     };
-    app.chat_widget
-        .handle_thread_session_quiet(test_thread_session(
-            ThreadId::new(),
-            remote.path().to_path_buf(),
-        ));
+    app.configure_test_session_quiet(test_thread_session(
+        ThreadId::new(),
+        remote.path().to_path_buf(),
+    ));
     app.persist_realtime_input_channel(
         std::num::NonZeroU16::new(/*n*/ 1)
             .map(codex_config::config_toml::MicrophoneChannels::Single),
@@ -2228,8 +2261,8 @@ async fn microphone_discovery_ignores_another_threads_completion() -> Result<()>
     let (mut app, _events, _ops) = make_test_app_with_channels().await;
     let (mut server, _requests, proxy) = start_recording_remote_app_server(&app.config).await?;
     let mut tui = crate::tui::test_support::make_test_tui()?;
-    app.active_thread_id = Some(ThreadId::new());
-    for origin in [Some(ThreadId::new()), app.active_thread_id] {
+    app.bind_thread_view(Some(ThreadId::new()));
+    for origin in [Some(ThreadId::new()), app.active_thread_id()] {
         let result = Ok(vec![codex_realtime_webrtc::AudioDevice {
             name: "Interface".into(),
             channels: 16,
@@ -2247,7 +2280,7 @@ async fn microphone_discovery_ignores_another_threads_completion() -> Result<()>
         .await?;
         assert_eq!(
             app.chat_widget.has_active_view(),
-            origin == app.active_thread_id
+            origin == app.active_thread_id()
         );
     }
     server.shutdown().await?;

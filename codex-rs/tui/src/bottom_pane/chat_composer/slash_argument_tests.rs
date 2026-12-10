@@ -1,6 +1,7 @@
 #![cfg(test)]
 
 use super::*;
+use crate::bottom_pane::CommandPrefixHandling;
 use pretty_assertions::assert_eq;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -40,6 +41,25 @@ fn slash_argument_completion_and_dismissal() {
     assert!(!composer.popup_active());
     composer.handle_key_event(KeyCode::Char('n').into());
     assert!(matches!(composer.popups.active, ActivePopup::Argument(_)));
+}
+
+#[test]
+fn removing_the_recalled_slash_enables_the_exposed_command() {
+    let (mut composer, _rx) = super::super::tests::new_test_composer();
+    let text = "//raw off";
+    composer.set_text_content_with_command_prefix(
+        text.into(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        CommandPrefixHandling::for_recall(text, /*literal*/ true),
+    );
+    composer.handle_key_event(KeyCode::Delete.into());
+    composer.handle_key_event(KeyCode::End.into());
+    assert_eq!(
+        composer.handle_key_event(KeyCode::Enter.into()).0,
+        InputResult::CommandWithArgs(SlashCommand::Raw, "off".to_owned(), Vec::new())
+    );
 }
 
 #[test]
@@ -131,8 +151,8 @@ fn named_settings_complete_names_and_both_value_forms() {
         ),
         ("/statusline model --no-c", "/statusline model --no-colors"),
         ("/model\u{a0}--sp", "/model\u{a0}--speed"),
-        ("/model\n--speed=f", "/model\n--speed=flex"),
-        ("/model --speed\n  f", "/model --speed\n  flex"),
+        ("/model\n--speed=s", "/model\n--speed=standard"),
+        ("/model --speed\n  s", "/model --speed\n  standard"),
         ("/model\n\u{a0}--sp", "/model\n\u{a0}--speed"),
         ("/mcp login 'a b' --e", "/mcp login 'a b' --environment"),
     ] {
@@ -152,13 +172,25 @@ fn named_setting_completion_preserves_tail_and_respects_shell_context() {
         composer.draft.textarea.text(),
         "/mcp login --environment=\"foo bar\" srv"
     );
+    composer
+        .model_speeds
+        .insert(Some("other".into()), vec!["Fast lane".into()]);
     set_named_draft(
         &mut composer,
-        "/model --speed=f\u{a0}x",
+        "/model --speed=f\u{a0}x --reasoning high other",
         "/model --speed=f".len(),
     );
     composer.handle_key_event(KeyCode::Tab.into());
-    assert_eq!(composer.draft.textarea.text(), "/model --speed=flex");
+    assert_eq!(
+        shlex::split(composer.draft.textarea.text()).unwrap(),
+        [
+            "/model",
+            "--speed=Fast lane",
+            "--reasoning",
+            "high",
+            "other"
+        ]
+    );
     let cursor = "/model --spe".len();
     set_named_draft(&mut composer, "/model --spe --reasoning=high", cursor);
     for (draft, cursor) in [

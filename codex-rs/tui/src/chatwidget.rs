@@ -53,6 +53,7 @@ use crate::bottom_pane::StatusLineSetupView;
 use crate::bottom_pane::StatusSurfacePreviewData;
 use crate::bottom_pane::StatusSurfacePreviewItem;
 use crate::bottom_pane::TerminalTitleItem;
+use crate::bottom_pane::UserInputRequest;
 use crate::diff_model::FileChange;
 use crate::git_action_directives::parse_assistant_markdown;
 use crate::legacy_core::config::Config;
@@ -108,7 +109,6 @@ use codex_app_server_protocol::ThreadGoalStatus as AppThreadGoalStatus;
 use codex_app_server_protocol::ThreadItemPayload;
 use codex_app_server_protocol::ThreadSettingsUpdatedNotification;
 use codex_app_server_protocol::ThreadTokenUsage;
-use codex_app_server_protocol::ToolRequestUserInputParams;
 use codex_app_server_protocol::Turn;
 use codex_app_server_protocol::TurnCompletedNotification;
 use codex_app_server_protocol::TurnPlanStepStatus;
@@ -146,7 +146,6 @@ use codex_protocol::items::AgentMessageItem;
 use codex_protocol::models::MessagePhase;
 use codex_protocol::plan_tool::PlanItemArg as UpdatePlanItemArg;
 use codex_protocol::plan_tool::StepStatus as UpdatePlanItemStatus;
-use codex_protocol::request_permissions::RequestPermissionsEvent;
 use codex_protocol::user_input::ByteRange;
 use codex_protocol::user_input::TextElement;
 use codex_utils_absolute_path::AbsolutePathBuf;
@@ -333,7 +332,7 @@ mod model_popups;
 mod notifications;
 pub(crate) mod quick_dials;
 mod session_model_selection;
-use self::notifications::Notification;
+pub(crate) use self::notifications::Notification;
 pub(crate) use self::session_model_selection::AstraModelPickerAction;
 mod permission_discovery;
 mod permission_popups;
@@ -385,6 +384,7 @@ mod read_only;
 mod rendering;
 pub(crate) use read_only::ReadOnlyThread;
 mod replay;
+pub(crate) use replay::CloudReplayCorrections;
 mod review;
 mod review_popups;
 use self::review::ReviewState;
@@ -524,6 +524,18 @@ pub(crate) enum ExternalEditorState {
     Active,
 }
 
+pub(crate) type CloudIdleCheck = (
+    BackendId,
+    ThreadId,
+    String,
+    std::io::Result<tokio::sync::oneshot::Sender<()>>,
+);
+
+pub(crate) enum PendingCloudStatus {
+    AwaitingTurn,
+    CheckingIdle(String, tokio_util::task::AbortOnDropHandle<CloudIdleCheck>),
+}
+
 /// Maintains the per-session UI state and interaction state machines for the chat screen.
 ///
 /// `ChatWidget` owns the state derived from the protocol event stream (history cells, streaming
@@ -540,6 +552,7 @@ pub(crate) struct ChatWidget {
     pub(crate) bidi_layout: bool,
     pub(crate) empty_state_animation:
         std::cell::RefCell<crate::empty_state_animation::EmptyStateAnimation>,
+    /// Saved thread preference. A model that requires Daybreak overrides this for its turns.
     pub(crate) daybreak_enabled: bool,
     app_event_tx: AppEventSender,
     codex_op_target: CodexOpTarget,
@@ -647,11 +660,12 @@ pub(crate) struct ChatWidget {
     pending_stream_consolidations: usize,
     /// Copy feedback is discarded with its originating conversation.
     pending_clipboard: Option<clipboard::PendingCopy>,
+    pending_image_paste: Option<clipboard::PendingImagePaste>,
     /// Legacy terminals report auto-repeat as new presses; suppress the burst after a slow paste.
     suppress_image_paste_until: Instant,
     copy_last_response_binding: Vec<KeyBinding>,
     running_commands: HashMap<String, RunningCommand>,
-    collab_agent_metadata: HashMap<ThreadId, AgentMetadata>,
+    pub(crate) collab_agent_metadata: Arc<HashMap<ThreadId, AgentMetadata>>,
     pending_collab_spawn_requests: HashMap<String, multi_agents::SpawnRequestSummary>,
     collab_wait_in_progress: bool,
     suppressed_exec_calls: HashSet<String>,
@@ -700,21 +714,26 @@ pub(crate) struct ChatWidget {
     pub(crate) pet_http_client: codex_http_client::RouteAwareClientPool,
     // Ambient companion rendered over the transcript area, never inside the footer rows.
     ambient_pet: Option<crate::pets::AmbientPet>,
-    configured_pet_load_generation: ConfiguredPetLoadGeneration,
+    configured_pet_load_generation: Option<ConfiguredPetLoadGeneration>,
     pet_picker_preview_state: crate::pets::PetPickerPreviewState,
     pet_picker_preview_pet: Option<crate::pets::AmbientPet>,
-    pet_picker_preview_request_id: u64,
+    pet_picker_preview_request_id: Option<u64>,
     pet_picker_preview_image_visible: std::cell::Cell<bool>,
-    pet_selection_load_request_id: u64,
+    pet_selection_load_request_id: Option<u64>,
     #[cfg(test)]
     pet_image_support_override: Option<crate::pets::PetImageSupport>,
     thread_id: Option<ThreadId>,
     thread_name: Option<String>,
     thread_rename_block_message: Option<String>,
     active_side_conversation: bool,
+    pub(crate) opening_dot: Option<crate::dot::Opening>,
+    pub(crate) dot_room: Option<String>,
+    dot_typing: Option<crate::dot::cell::TypingIndicator>,
+    pub(crate) dot_retry_draft: Option<crate::dot::RetryDraft>,
+    pub(crate) dot_reply: Option<crate::dot::transport::ReplyTo>,
     blocks_direct_input: bool,
     read_only_thread: Option<ReadOnlyThread>,
-    read_only_history: bool,
+    pub(crate) read_only_history: bool,
     thread_settings_confirmed: bool,
     confirmed_permissions: Option<Arc<crate::session_state::ConfirmedPermissions>>,
     provider_error: Option<codex_app_server_protocol::ModelProviderError>,
@@ -740,8 +759,10 @@ pub(crate) struct ChatWidget {
     input_queue: InputQueueState,
     /// Hold this conversation's queued input until its reply stream is usable.
     pub(crate) thread_stream_disconnected: bool,
-    /// An active status on the resumed stream can precede its turn-start event.
-    pub(crate) awaiting_cloud_turn: bool,
+    /// A turn-less Cloud status awaiting lifecycle evidence for this widget.
+    pub(crate) pending_cloud_status: Option<PendingCloudStatus>,
+    /// Intercepted live completion ID and its preview once history has been reconciled.
+    pub(crate) intercepted_cloud_completion: Option<(String, Option<String>)>,
     safety_buffering_prompt: Option<UserMessage>,
     safety_buffering_source: UserMessageSource,
     /// Main chat-surface bindings resolved from `tui.keymap.chat`.
@@ -773,7 +794,7 @@ pub(crate) struct ChatWidget {
     // Working directory of the displayed session.
     current_cwd: PathUri,
     current_workspace_roots: Vec<PathUri>,
-    primary_environment_cwd: Option<crate::session_state::EnvironmentCwd>,
+    default_environment_cwd: Option<crate::session_state::EnvironmentCwd>,
     // App-server-backed command runner for status-line workspace metadata lookups.
     workspace_command_runner: Option<WorkspaceCommandRunner>,
     // Instruction source files loaded for the current session, supplied by app-server.
@@ -814,10 +835,12 @@ pub(crate) struct ChatWidget {
     status_line_branch_lookup_complete: bool,
     // Cached PR and branch-change summary for the active status-line cwd.
     status_line_git_summary: Option<StatusLineGitSummary>,
-    // CWD used to resolve the cached Git summary; change resets summary state.
-    status_line_git_summary_cwd: Option<PathBuf>,
-    // True while an async Git summary lookup is in flight.
-    status_line_git_summary_pending: bool,
+    status_line_git_summary_context: Option<(
+        PathBuf,
+        Option<ThreadId>,
+        crate::branch_summary::PullRequestLookup,
+    )>,
+    status_line_git_summary_pending: Option<tokio_util::task::AbortOnDropHandle<()>>,
     // True once we've attempted a Git summary lookup for the current CWD.
     status_line_git_summary_lookup_complete: bool,
     // Cached workspace notification headline for the status line.
@@ -964,20 +987,6 @@ fn patch_approval_request_from_params(
     }
 }
 
-fn request_permissions_from_params(
-    params: codex_app_server_protocol::PermissionsRequestApprovalParams,
-) -> std::io::Result<RequestPermissionsEvent> {
-    Ok(RequestPermissionsEvent {
-        turn_id: params.turn_id,
-        call_id: params.item_id,
-        environment_id: params.environment_id,
-        started_at_ms: params.started_at_ms,
-        reason: params.reason,
-        permissions: params.permissions.try_into()?,
-        cwd: Some(params.cwd),
-    })
-}
-
 fn token_usage_info_from_app_server(token_usage: ThreadTokenUsage) -> TokenUsageInfo {
     TokenUsageInfo {
         total_token_usage: token_usage.total.into(),
@@ -999,13 +1008,13 @@ impl ChatWidget {
         agent_nickname: Option<String>,
         agent_role: Option<String>,
     ) {
-        self.collab_agent_metadata.insert(
-            thread_id,
-            AgentMetadata {
-                agent_nickname,
-                agent_role,
-            },
-        );
+        let metadata = AgentMetadata {
+            agent_nickname,
+            agent_role,
+        };
+        if self.collab_agent_metadata.get(&thread_id) != Some(&metadata) {
+            Arc::make_mut(&mut self.collab_agent_metadata).insert(thread_id, metadata);
+        }
     }
 
     /// Returns the cached metadata for a thread, defaulting to empty if none has been registered.
@@ -1183,6 +1192,7 @@ impl ChatWidget {
 
     fn sync_context_window_visibility(&mut self) {
         let hidden = self.read_only_history || self.token_usage_pending;
+        let hidden = hidden || self.dot_room.is_some();
         self.bottom_pane.set_context_window_hidden(hidden);
     }
 
@@ -1283,7 +1293,7 @@ impl ChatWidget {
         }
     }
 
-    fn has_completed_tool_activity(&self) -> bool {
+    pub(crate) fn has_completed_tool_activity(&self) -> bool {
         self.transcript.active_cell.as_ref().is_some_and(|cell| {
             cell.as_any()
                 .downcast_ref::<ExecCell>()
@@ -1316,7 +1326,16 @@ impl ChatWidget {
             self.request_pending_usage_output_insertion();
         }
         let cell = self.compact_history_cell(cell);
-        self.app_event_tx.send(AppEvent::InsertHistoryCell(cell));
+        let event = match &self.transcript.recovery_order {
+            Some(order) if order.position(cell.as_ref()).is_some() => {
+                AppEvent::InsertRecoveredHistoryCell {
+                    cell,
+                    order: Arc::clone(order),
+                }
+            }
+            _ => AppEvent::InsertHistoryCell(cell),
+        };
+        self.app_event_tx.send(event);
     }
 
     fn take_history_insertion_prefix(
@@ -1339,9 +1358,11 @@ impl ChatWidget {
             .map(|width| self.history_wrap_width(width))
             .unwrap_or(u16::MAX);
 
-        if !cell
-            .display_lines_for_mode(history_width, self.history_render_mode())
-            .is_empty()
+        // Patches always have a header. Checking visibility by rendering would build the full diff.
+        if cell.as_any().is::<history_cell::PatchHistoryCell>()
+            || !cell
+                .display_lines_for_mode(history_width, self.history_render_mode())
+                .is_empty()
         {
             // Only break exec grouping if the cell renders visible lines.
             if !self.has_active_stream_tail() {
@@ -1380,6 +1401,15 @@ impl ChatWidget {
             "<< Code review finished >>".to_string(),
         ));
         self.request_redraw();
+    }
+
+    fn remember_optimistic_user_message(&mut self, client_id: String) {
+        if self.transcript.replayed_cloud_text.is_some() {
+            self.transcript
+                .optimistic_cloud_prompts
+                .insert(client_id.clone());
+        }
+        self.last_rendered_user_message_client_id = Some(client_id);
     }
 
     fn on_committed_user_message(
@@ -1434,6 +1464,9 @@ impl ChatWidget {
                     .then_some(0)
             }),
         };
+        let already_rendered = client_id
+            .is_some_and(|id| self.transcript.optimistic_cloud_prompts.remove(id))
+            || already_rendered;
         if let Some(pending) = matching.and_then(|index| steers.remove(index)) {
             if steers.is_empty()
                 && self.turn_lifecycle.steer_hint == SteerHint::Pending
@@ -1460,7 +1493,13 @@ impl ChatWidget {
             && !self.review.is_review_mode
             && self.last_rendered_user_message_display.as_ref() != Some(&display)
         {
-            self.on_user_message_display_with_id(display, client_id);
+            if self.transcript.recovering_cloud_prompt {
+                self.on_committed_user_message(
+                    items, client_id, /*from_replay*/ true, turn_id,
+                );
+            } else {
+                self.on_user_message_display_with_id(display, client_id);
+            }
         }
         if let Some(client_id) = client_id
             && self
@@ -1485,6 +1524,8 @@ impl ChatWidget {
     ) {
         self.last_rendered_user_message_display = Some(display.clone());
         self.last_rendered_user_message_client_id = None;
+        let cloud = self.transcript.replayed_cloud_text.is_some();
+        let cloud_prompt_id = self.transcript.cloud_prompt_id.take().filter(|_| cloud);
         if !display.message.trim().is_empty()
             || !display.text_elements.is_empty()
             || !display.local_images.is_empty()
@@ -1498,6 +1539,7 @@ impl ChatWidget {
                     display.remote_image_urls,
                 )
                 .with_async_replies(display.replies, self.config.cwd.as_path())
+                .with_cloud_prompt_id(cloud_prompt_id)
                 .with_herdr_mail(client_id),
             );
         }
@@ -1901,6 +1943,10 @@ impl ChatWidget {
         self.bottom_pane.has_active_modal()
     }
 
+    pub(crate) fn queued_prompt_needs_draw(&self) -> bool {
+        self.bottom_pane.queued_prompt_needs_draw()
+    }
+
     pub(crate) fn show_esc_backtrack_hint(&mut self) {
         self.bottom_pane.show_esc_backtrack_hint();
     }
@@ -1956,6 +2002,16 @@ impl ChatWidget {
                 }
             }
             CodexOpTarget::AppEvent => {
+                if self.app_event_tx.routes_to_view()
+                    && let AppCommand::UserTurn {
+                        client_user_message_id,
+                        ..
+                    } = &op
+                {
+                    self.input_queue
+                        .awaiting_dispatch
+                        .push((client_user_message_id.clone(), Default::default()));
+                }
                 self.app_event_tx.send(AppEvent::CodexOp(op));
             }
         }
@@ -2012,7 +2068,13 @@ impl ChatWidget {
     }
 
     pub(crate) fn sync_plugin_mentions_config(&mut self, config: &Config) {
+        let pets_were_enabled = self.pets_enabled();
         self.config.features = config.features.clone();
+        if self.pets_enabled() != pets_were_enabled {
+            self.sync_pets_enabled();
+        }
+        self.bottom_pane
+            .set_dot_command_enabled(config.features.enabled(Feature::TuiDots));
         self.config.config_layer_stack = config.config_layer_stack.clone();
         self.config.memories = config.memories.clone();
         self.sync_mentions_v2_enabled();
@@ -2023,6 +2085,11 @@ impl ChatWidget {
             .as_ref()
             .map(|ti| ti.total_token_usage.clone())
             .unwrap_or_default()
+    }
+
+    pub(crate) fn restored_running_turn_id(&self) -> Option<&str> {
+        self.last_turn_id()
+            .filter(|_| self.turn_lifecycle.running_from_history)
     }
 
     pub(crate) fn last_turn_id(&self) -> Option<&str> {

@@ -98,7 +98,7 @@ impl codex_extension_api::ThreadInstructionsProvider for ParentInstructionsProvi
 }
 
 #[tokio::test]
-async fn live_fork_keeps_instructions_when_source_is_unloaded_during_setup() {
+async fn live_fork_keeps_instructions_and_environment_ids_when_source_is_unloaded_during_setup() {
     let temp_dir = tempdir().expect("tempdir");
     let mut config = test_config().await;
     config.codex_home = temp_dir.path().join("codex-home").abs();
@@ -112,25 +112,34 @@ async fn live_fork_keeps_instructions_when_source_is_unloaded_during_setup() {
         text: "source thread instructions".to_string(),
         source: None,
     };
-    let mut manager = ThreadManager::with_models_provider_and_home_for_tests(
+    let mut manager = ThreadManager::with_models_provider_home_and_state_for_tests(
         CodexAuth::from_api_key("dummy"),
         config.model_provider.clone(),
         config.codex_home.to_path_buf(),
         Arc::new(codex_exec_server::EnvironmentManager::default_for_tests()),
+        init_state_db(&config).await,
     );
     Arc::get_mut(&mut manager.state)
         .expect("unshared manager")
         .user_instructions_provider = Arc::new(ParentInstructionsProvider(global.clone()));
+    let mut source_config = config.clone();
+    source_config.ephemeral = true;
     let source = manager
         .start_thread(StartThreadOptions {
             environments: Some(Vec::new()),
             thread_instructions_provider: Some(Arc::new(ParentInstructionsProvider(
                 thread.clone(),
             ))),
-            ..StartThreadOptions::new(config.clone())
+            ..StartThreadOptions::new(source_config)
         })
         .await
         .expect("start source");
+    let registered = codex_environment_id::RegisteredEnvironmentId::new("ci");
+    let ids = &source.thread.session.services.model_id_mapping;
+    let name = ids
+        .get_or_assign::<codex_environment_id::EnvironmentIdPair>(registered.clone())
+        .await
+        .expect("source alias");
     let history = InitialHistory::Resumed(ResumedHistory {
         history_revision: None,
         conversation_id: source.thread_id,
@@ -160,6 +169,14 @@ async fn live_fork_keeps_instructions_when_source_is_unloaded_during_setup() {
     assert!(futures::poll!(&mut fork).is_pending());
     assert!(removal.await.is_some());
     let fork = fork.await.expect("fork survives source removal");
+    let store = fork.thread.state_db().expect("durable fork store");
+    let ids = SessionModelIdMapping::new(fork.session_configured.session_id, Ok(store));
+    assert_eq!(
+        ids.get_or_assign::<codex_environment_id::EnvironmentIdPair>(registered)
+            .await
+            .expect("fork alias"),
+        name
+    );
     let instructions = fork.thread.session.inherited_instructions().await;
     assert_eq!(
         (instructions.user, instructions.thread),
@@ -176,6 +193,39 @@ async fn live_fork_keeps_instructions_when_source_is_unloaded_during_setup() {
         .expect("shutdown fork");
 }
 
+#[tokio::test]
+async fn fork_fails_when_the_source_mapping_is_unavailable() {
+    let (_home, mut config, manager) = startup_fixture().await;
+    // The unloaded source requires SQLite even when the destination is ephemeral.
+    config.ephemeral = true;
+    let meta = SessionMeta::default();
+    let history = InitialHistory::Resumed(ResumedHistory {
+        history_revision: None,
+        conversation_id: meta.id,
+        history: Arc::new(vec![RolloutItem::SessionMeta(Box::new(SessionMetaLine {
+            meta,
+            git: None,
+        }))]),
+        rollout_path: None,
+    });
+    let error = manager
+        .fork_thread_from_history(
+            ForkSnapshot::Interrupted,
+            StartThreadOptions::new(config),
+            history,
+        )
+        .await
+        .err()
+        .expect("an unreadable mapping must fail the fork");
+    assert!(
+        error
+            .to_string()
+            .contains("failed to copy session model IDs"),
+        "{error}"
+    );
+    assert!(manager.state.threads.read().await.is_empty());
+}
+
 async fn startup_fixture() -> (tempfile::TempDir, Config, ThreadManager) {
     let home = tempdir().unwrap();
     let mut config = test_config().await;
@@ -188,6 +238,58 @@ async fn startup_fixture() -> (tempfile::TempDir, Config, ThreadManager) {
         Arc::new(codex_exec_server::EnvironmentManager::default_for_tests()),
     );
     (home, config, manager)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn executor_only_masking_skips_local_shell_snapshots_across_profile_changes()
+-> anyhow::Result<()> {
+    use codex_protocol::models::PermissionProfile;
+
+    let (home, mut config, manager) = startup_fixture().await;
+    config.features.enable(Feature::ShellSnapshot)?;
+    config.features.disable(Feature::ShellSnapshotV2)?;
+    config.features.enable(Feature::CredentialMasking)?;
+    config
+        .permissions
+        .set_permission_profile(PermissionProfile::workspace_write())?;
+    let mut network = codex_network_proxy::NetworkProxyConfig {
+        enabled: true,
+        ..Default::default()
+    };
+    network.set_credential_broker_enabled(/*enabled*/ true);
+    config.permissions.network = Some(
+        crate::config::NetworkProxySpec::from_config_and_constraints(
+            network,
+            /*requirements*/ None,
+            config.permissions.permission_profile(),
+        )?,
+    );
+    let manager = manager.with_network_proxy_hosting(NetworkProxyHosting::ExecutorOnly);
+    let started = manager
+        .start_thread_with_user_shell_override_for_tests(
+            config,
+            crate::shell::get_shell_by_model_provided_path(&PathBuf::from("/bin/bash")),
+            ClientMcpExtensions::default(),
+        )
+        .await?;
+    let session = &started.thread.session;
+    let initial = session.services.turn_environments.snapshot().await;
+    let local = initial.resolve_env(/*target*/ None)?;
+    assert!(local.shell_snapshot.clone().await.is_none());
+
+    session
+        .update_settings(SessionSettingsUpdate {
+            permission_profile: Some(PermissionProfile::read_only()),
+            ..Default::default()
+        })
+        .await?;
+    let refreshed = session.services.turn_environments.snapshot().await;
+    let local = refreshed.resolve_env(/*target*/ None)?;
+    assert!(local.shell_snapshot.clone().await.is_none());
+    assert!(!home.path().join("shell_snapshots").exists());
+    started.thread.shutdown_and_wait().await?;
+    Ok(())
 }
 
 #[tokio::test]
@@ -779,11 +881,12 @@ async fn thread_id_generator_applies_to_roots_children_and_forks() {
         ThreadId::from_u128(/*value*/ 0x018f_0000_0000_7000_8000_0000_0000_0003),
     ];
     let next_id = std::sync::atomic::AtomicUsize::new(0);
-    let manager = ThreadManager::with_models_provider_and_home_for_tests(
+    let manager = ThreadManager::with_models_provider_home_and_state_for_tests(
         CodexAuth::from_api_key("dummy"),
         config.model_provider.clone(),
         config.codex_home.to_path_buf(),
         Arc::new(codex_exec_server::EnvironmentManager::default_for_tests()),
+        init_state_db(&config).await,
     )
     .with_thread_id_generator(move || generated_ids[next_id.fetch_add(1, Ordering::Relaxed)]);
     let root = manager
@@ -1281,6 +1384,7 @@ fn out_of_range_truncation_drops_pre_user_active_turn_prefix() {
         RolloutItem::EventMsg(EventMsg::TurnStarted(TurnStartedEvent {
             turn_attribution: None,
             turn_id: "turn-2".to_string(),
+            client_turn_id: None,
             root_turn_id: None,
             trace_id: None,
             started_at: None,
@@ -1732,6 +1836,10 @@ async fn spawn_internal_guardian_session_preserves_windows_sandbox_proxy_setting
 async fn fork_internal_session_uses_only_the_selected_history() {
     let temp_dir = tempdir().expect("tempdir");
     let mut config = test_config().await;
+    config
+        .features
+        .disable(Feature::GuardianReuseParentCompaction)
+        .expect("use independent review history");
     config.codex_home = temp_dir.path().join("codex-home").abs();
     config.cwd = config.codex_home.abs();
     std::fs::create_dir_all(&config.codex_home).expect("create codex home");
@@ -1784,6 +1892,18 @@ async fn fork_internal_session_uses_only_the_selected_history() {
         }
     }
     assert_eq!(actual, selected);
+
+    let session = &reviewer.thread.session;
+    let fork = session.guardian_fork_history().await;
+    let [RolloutItem::Compacted(checkpoint), ..] = fork.as_slice() else {
+        panic!("expected a reviewer fork checkpoint");
+    };
+    assert_eq!(checkpoint.guardian_history, None);
+    assert_eq!(
+        checkpoint.replacement_history.as_deref(),
+        Some(session.clone_history().await.annotated_items())
+    );
+
     assert_eq!(
         reviewer.thread.config_snapshot().await.parent_thread_id,
         Some(parent.thread_id)
@@ -2360,7 +2480,7 @@ async fn start_thread_seeds_extension_data_for_mcp_and_lifecycle_contributors() 
                     &second_session.services.turn_environments.selections(),
                 ),
             },
-            /*ready_selected_capability_roots*/ &[],
+            /*ready_selected_capability_roots*/ Vec::new(),
             /*executor_capability_discovery*/ None,
             /*executor_capability_discovery_v2*/ None,
         )
@@ -2514,7 +2634,7 @@ async fn start_thread_seeds_extension_data_for_mcp_and_lifecycle_contributors() 
                         &first_session.services.turn_environments.selections(),
                     ),
                 },
-                /*ready_selected_capability_roots*/ &[],
+                /*ready_selected_capability_roots*/ Vec::new(),
                 /*executor_capability_discovery*/ None,
                 /*executor_capability_discovery_v2*/ None,
             )
@@ -2594,11 +2714,12 @@ async fn selected_capability_roots_round_trip_through_fork() {
     config.cwd = config.codex_home.abs();
     std::fs::create_dir_all(&config.codex_home).expect("create codex home");
 
-    let manager = ThreadManager::with_models_provider_and_home_for_tests(
+    let manager = ThreadManager::with_models_provider_home_and_state_for_tests(
         CodexAuth::from_api_key("dummy"),
         config.model_provider.clone(),
         config.codex_home.to_path_buf(),
         Arc::new(codex_exec_server::EnvironmentManager::default_for_tests()),
+        init_state_db(&config).await,
     );
     let selected_roots = vec![SelectedCapabilityRoot {
         id: "demo@1".to_string(),
@@ -2652,11 +2773,12 @@ async fn selected_capability_roots_respect_startup_precedence_and_isolation() {
     config.codex_home = temp_dir.path().join("codex-home").abs();
     config.cwd = config.codex_home.abs();
     std::fs::create_dir_all(&config.codex_home).expect("create codex home");
-    let manager = ThreadManager::with_models_provider_and_home_for_tests(
+    let manager = ThreadManager::with_models_provider_home_and_state_for_tests(
         CodexAuth::from_api_key("dummy"),
         config.model_provider.clone(),
         config.codex_home.to_path_buf(),
         Arc::new(codex_exec_server::EnvironmentManager::default_for_tests()),
+        init_state_db(&config).await,
     );
     let root = |id: &str| SelectedCapabilityRoot {
         id: id.to_string(),
@@ -2770,7 +2892,7 @@ async fn resume_and_fork_do_not_restore_thread_environments_from_rollout() {
         Arc::new(crate::test_support::EmptyUserInstructionsProvider),
         /*analytics_events_client*/ None,
         passthrough_image_store(),
-        ThreadStoreBuilder::from_config(&config, /*state_db*/ None).build(),
+        ThreadStoreBuilder::from_config(&config, init_state_db(&config).await).build(),
         /*agent_graph_store*/ None,
         /*attestation_provider*/ None,
         /*external_time_provider*/ None,
@@ -2850,16 +2972,16 @@ async fn resume_and_fork_do_not_restore_thread_environments_from_rollout() {
     assert_eq!(
         resumed_turn
             .initial_environments
-            .primary()
-            .expect("primary environment")
+            .resolve_env(/*target*/ None)
+            .expect("default environment")
             .cwd(),
         &PathUri::from_abs_path(&default_cwd)
     );
     assert_ne!(
         resumed_turn
             .initial_environments
-            .primary()
-            .expect("primary environment")
+            .resolve_env(/*target*/ None)
+            .expect("default environment")
             .cwd(),
         &PathUri::from_abs_path(&selected_cwd)
     );
@@ -2890,16 +3012,16 @@ async fn resume_and_fork_do_not_restore_thread_environments_from_rollout() {
     assert_eq!(
         forked_turn
             .initial_environments
-            .primary()
-            .expect("primary environment")
+            .resolve_env(/*target*/ None)
+            .expect("default environment")
             .cwd(),
         &PathUri::from_abs_path(&default_cwd)
     );
     assert_ne!(
         forked_turn
             .initial_environments
-            .primary()
-            .expect("primary environment")
+            .resolve_env(/*target*/ None)
+            .expect("default environment")
             .cwd(),
         &PathUri::from_abs_path(&selected_cwd)
     );
@@ -3717,6 +3839,7 @@ fn interrupted_fork_snapshot_appends_interrupt_boundary() {
             RolloutItem::EventMsg(EventMsg::TurnAborted(TurnAbortedEvent {
                 root_turn_id: None,
                 turn_id: None,
+                client_turn_id: None,
                 started_at: None,
                 reason: TurnAbortReason::Interrupted,
                 error: None,
@@ -3748,6 +3871,7 @@ fn disabled_interrupted_fork_snapshot_appends_only_interrupt_event() {
             RolloutItem::EventMsg(EventMsg::TurnAborted(TurnAbortedEvent {
                 root_turn_id: None,
                 turn_id: None,
+                client_turn_id: None,
                 started_at: None,
                 reason: TurnAbortReason::Interrupted,
                 error: None,
@@ -3787,6 +3911,7 @@ fn interrupted_snapshot_is_not_mid_turn() {
         RolloutItem::EventMsg(EventMsg::TurnAborted(TurnAbortedEvent {
             root_turn_id: None,
             turn_id: Some("turn-1".to_string()),
+            client_turn_id: None,
             started_at: None,
             reason: TurnAbortReason::Interrupted,
             error: None,
@@ -3974,6 +4099,7 @@ async fn interrupted_fork_snapshot_does_not_synthesize_turn_id_for_legacy_histor
         EventMsg::TurnAborted(TurnAbortedEvent {
             root_turn_id: None,
             turn_id: None,
+            client_turn_id: None,
             started_at: None,
             reason: TurnAbortReason::Interrupted,
             error: None,
@@ -4044,6 +4170,7 @@ async fn interrupted_fork_snapshot_preserves_explicit_turn_metadata() {
                 RolloutItem::EventMsg(EventMsg::TurnStarted(TurnStartedEvent {
                     turn_attribution: None,
                     turn_id: "turn-explicit".to_string(),
+                    client_turn_id: None,
                     root_turn_id: Some("root-turn".to_string()),
                     trace_id: None,
                     started_at: Some(100),
@@ -4092,8 +4219,9 @@ async fn interrupted_fork_snapshot_preserves_explicit_turn_metadata() {
                 started_at: Some(100),
                 reason: TurnAbortReason::Interrupted,
                 error: None,
-            completed_at: None,
-            duration_ms: None,
+                completed_at: None,
+                duration_ms: None,
+                ..
             }), .. } if turn_id == "turn-explicit" && root_turn_id == "root-turn"
         )
     }));

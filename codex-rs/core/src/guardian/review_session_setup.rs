@@ -11,6 +11,7 @@ use std::sync::atomic::AtomicBool;
 
 use super::*;
 use crate::guardian::input_budget::CheckpointRecovery;
+use crate::session::SkipExecutorCapabilityDiscovery;
 use codex_features::Feature;
 use codex_guardian_reviewer::ReviewerPool;
 use codex_guardian_reviewer::ReviewerRequest;
@@ -68,6 +69,10 @@ impl PreparedGuardianContext {
         key.root_evidence = context.root_evidence.clone();
         key.root_review_version = root_review_version;
         key.parent_reset_version = history.reset_version;
+        key.encrypted_namespace = context
+            .encrypted_mcp_call
+            .as_ref()
+            .map(|call| (call.connector_id.clone(), Arc::clone(&call.declaration)));
         let inference = crate::guardian::GuardianInferenceContext::for_config(
             &context.turn().config,
             &parent.services.thread_extension_data,
@@ -168,6 +173,10 @@ impl PreparedGuardianContext {
             client_mcp_extensions: self.parent.services.client_mcp_extensions.clone(),
             ..crate::StartThreadOptions::new(config)
         };
+        // Guardian reviewer tools are registered explicitly and use no executor inventory.
+        options
+            .thread_extension_init
+            .insert(SkipExecutorCapabilityDiscovery);
         if self
             .context
             .turn()
@@ -197,16 +206,23 @@ impl PreparedGuardianContext {
         cancellation: CancellationToken,
     ) -> GuardianReviewSession {
         let session = Arc::clone(&thread.session);
-        if self.parent.enabled(Feature::GuardianRecordedItems)
-            && session
-                .services
-                .thread_extension_data
-                .get::<crate::guardian_review::ShadowReviewSession>()
-                .is_none()
+        let extensions = &session.services.thread_extension_data;
+        // Compaction can replay encrypted history between verdicts on this reviewer.
+        if let Some((_, declaration)) = &context.encrypted_namespace {
+            extensions.insert_arc(Arc::clone(declaration));
+        }
+        if extensions
+            .get::<crate::guardian_review::ShadowReviewSession>()
+            .is_none()
         {
-            session
-                .parent_observer_event_tx
-                .get_or_init(|| self.parent.get_tx_event());
+            extensions.get_or_init(|| {
+                crate::guardian_review::GuardianParent(Arc::downgrade(&self.parent))
+            });
+            if self.parent.enabled(Feature::GuardianRecordedItems) {
+                session
+                    .parent_observer_event_tx
+                    .get_or_init(|| self.parent.get_tx_event());
+            }
         }
         let io = SessionIo {
             tx_sub: thread.io.tx_sub.clone(),
@@ -415,6 +431,7 @@ pub(crate) async fn run_guardian_review_session(
                 prepared.recovery_requested = Arc::default();
                 let (outcome, mut analytics) = pool.review(prepared).await;
                 analytics.context_changed |= result.1.context_changed;
+                analytics.reviewed_action_truncated |= result.1.reviewed_action_truncated;
                 (outcome, analytics)
             } else {
                 result

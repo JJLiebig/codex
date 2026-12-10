@@ -182,11 +182,14 @@ if (process.platform !== "win32" && typeof process.execve === "function") {
   // Node ignores SIGXFSZ, and ignored signals survive execve. Installing a
   // handler lets execve restore the default disposition in the native binary.
   process.on("SIGXFSZ", () => {});
-  process.execve(binaryPath, [binaryPath, ...process.argv.slice(2)], env);
+  process.execve(binaryPath, [binaryPath, ...args], env);
 }
 
 // Older Node versions and Windows need a child process. Spawn asynchronously
 // so Node can forward signals while the native binary is executing.
+// Node keeps its initial environment here. Only hand off pane credentials with execve.
+delete env.OSC7577_TOKEN;
+delete env.PROGRAM_RESUME_TOKEN;
 const child = spawn(stagedExecutable.binaryPath, args, {
   stdio: "inherit",
   env,

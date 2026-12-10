@@ -367,6 +367,7 @@ async fn create_paginated_thread(store: &LocalThreadStore, thread_id: ThreadId) 
             multi_agent_version: None,
             history_mode: ThreadHistoryMode::Paginated,
             history_base: None,
+            last_inherited_turn_id: None,
             inherited_history_visibility: Default::default(),
             subagent_history_start_ordinal: None,
             initial_window_id: codex_protocol::ContextWindowId::new_uuid_v7(),
@@ -403,6 +404,7 @@ fn turn_started(turn_id: &str) -> RolloutItem {
     RolloutItem::EventMsg(EventMsg::TurnStarted(TurnStartedEvent {
         turn_attribution: None,
         turn_id: turn_id.to_string(),
+        client_turn_id: None,
         root_turn_id: None,
         trace_id: None,
         started_at: Some(10),
@@ -415,6 +417,7 @@ fn turn_completed(turn_id: &str) -> RolloutItem {
     RolloutItem::EventMsg(EventMsg::TurnComplete(TurnCompleteEvent {
         root_turn_id: None,
         turn_id: turn_id.to_string(),
+        client_turn_id: None,
         last_agent_message: None,
         error: None,
         started_at: Some(10),

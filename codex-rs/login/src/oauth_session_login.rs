@@ -17,7 +17,11 @@ const GATEWAY_LOGIN_FAILURE: &str =
 
 enum LoginMethod<B, D> {
     Browser(B),
-    DeviceCode { endpoint: String, present: D },
+    DeviceCode {
+        endpoint: String,
+        present: D,
+        browser_fallback: Option<fn(&str)>,
+    },
 }
 
 /// Exclusive permission to start a sign-in for this credential across Codex processes.
@@ -128,7 +132,8 @@ pub(super) fn status_sender_for_host(
 }
 
 impl OAuthSessionManager {
-    pub(super) fn try_start_login(&self) -> io::Result<OAuthLoginAttempt<'_>> {
+    /// Reserve a sign-in without changing the saved grant.
+    pub fn try_start_login(&self) -> io::Result<OAuthLoginAttempt<'_>> {
         Ok(OAuthLoginAttempt {
             manager: self,
             _lock: storage::try_lock_login(&self.state.codex_home, &self.credential_id())?,
@@ -372,7 +377,12 @@ impl OAuthSessionManager {
         present: impl FnOnce(&OAuthDeviceCodePrompt),
     ) -> io::Result<()> {
         self.try_start_login()?
-            .login_with_device_code(cancel, present, GATEWAY_LOGIN_FAILURE)
+            .login_with_device_code(
+                cancel,
+                present,
+                /*browser_fallback*/ None,
+                GATEWAY_LOGIN_FAILURE,
+            )
             .await
     }
 
@@ -382,6 +392,7 @@ impl OAuthSessionManager {
         endpoint: &str,
         previous_token: Option<StoredToken>,
         present: impl FnOnce(&OAuthDeviceCodePrompt),
+        browser_fallback: Option<fn(&str)>,
     ) -> io::Result<()> {
         let config = &self.state.config;
         let response = authorize_device(
@@ -396,8 +407,17 @@ impl OAuthSessionManager {
             },
             present,
         )
-        .await?;
-        let token = TokenResponse::from(response).into_stored(/*previous_token*/ None)?;
+        .await;
+        if let Some(open_browser) = browser_fallback
+            && let Err(error) = &response
+            && error.kind() == io::ErrorKind::Unsupported
+        {
+            return self
+                .authorize_with_browser(cached, |url| open_browser(url.as_str()))
+                .await
+                .map(|_| ());
+        }
+        let token = TokenResponse::from(response?).into_stored(/*previous_token*/ None)?;
         cached.token = previous_token;
         // If saving fails, the next request can retry without asking the user to sign in again.
         cached.pending = Some(token);
@@ -437,7 +457,9 @@ impl OAuthSessionManager {
                 guard.credential = self.load_token_async().await?;
                 match method {
                     LoginMethod::Browser(open_browser) => self.authorize_with_browser(&mut cached, open_browser).await.map(|_| ()),
-                    LoginMethod::DeviceCode { endpoint, present } => self.authorize_with_device_code(&mut cached, &endpoint, guard.credential.clone(), present).await,
+                    LoginMethod::DeviceCode { endpoint, present, browser_fallback } => {
+                        self.authorize_with_device_code(&mut cached, &endpoint, guard.credential.clone(), present, browser_fallback).await
+                    }
                 }
             } => result,
         }
@@ -464,6 +486,62 @@ impl OAuthSessionManager {
 }
 
 impl OAuthLoginAttempt<'_> {
+    /// Runs sign-in and validation against an isolated grant. Neither the token nor
+    /// success notifications reach other consumers until validation succeeds.
+    pub async fn replace_login<T>(
+        &mut self,
+        validate: impl AsyncFnOnce(&OAuthSessionManager, OAuthLoginAttempt<'_>) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let manager = self.manager;
+        let candidate = OAuthSessionManager {
+            state: Arc::new(OAuthSessionState {
+                config: manager.state.config.clone(),
+                codex_home: manager.state.codex_home.clone(),
+                storage: OAuthSessionStorage::InMemory(Default::default()),
+                http_client: manager.state.http_client.clone(),
+                http_client_factory: manager.state.http_client_factory.clone(),
+                cached_token: Default::default(),
+                status: tokio::sync::watch::channel(/*init*/ None).0,
+                status_tx: broadcast::channel(/*capacity*/ 1).0,
+            }),
+            allow_interactive_login: false,
+            ..manager.clone()
+        };
+        let attempt = OAuthLoginAttempt {
+            manager: &candidate,
+            // Keep the original reservation through validation and cache publication.
+            _lock: self._lock.try_clone()?,
+        };
+        let previous = manager.load_token_async().await?;
+        let result = validate(&candidate, attempt).await?;
+        let token = candidate
+            .load_token()?
+            .ok_or_else(|| io::Error::other("No replacement OAuth grant"))?;
+
+        let mut cached = manager.lock_cached_token().await?;
+        let lock = Arc::new(storage::lock_credentials(&manager.state.codex_home).await?);
+        let current = manager.load_token_async().await?;
+        // Refresh can rotate the old token during validation. Respect a concurrent logout.
+        if previous != current
+            && !previous
+                .as_ref()
+                .zip(current.as_ref())
+                .is_some_and(|(old, new)| {
+                    old.authorization_id.is_some() && old.authorization_id == new.authorization_id
+                })
+        {
+            return Err(io::Error::other("Saved OAuth grant changed during sign-in"));
+        }
+        let mut replacement = OAuthSessionCache {
+            pending: Some(token),
+            ..Default::default()
+        };
+        manager.persist_pending(&mut replacement, &lock).await?;
+        *cached = replacement;
+        manager.publish_status(OAuthSessionStatus::Succeeded, cached.token.as_ref());
+        Ok(result)
+    }
+
     pub async fn login(self, failure_message: &'static str) -> io::Result<()> {
         self.manager
             .login_with_method(
@@ -478,6 +556,7 @@ impl OAuthLoginAttempt<'_> {
         self,
         cancel: impl Future<Output = ()>,
         present: impl FnOnce(&OAuthDeviceCodePrompt),
+        browser_fallback: Option<fn(&str)>,
         failure_message: &'static str,
     ) -> io::Result<()> {
         let device_authorization_url = self.manager.config().device_authorization_url.as_deref()
@@ -492,6 +571,7 @@ impl OAuthLoginAttempt<'_> {
                 LoginMethod::<fn(&Url), _>::DeviceCode {
                     endpoint: device_authorization_url.to_owned(),
                     present,
+                    browser_fallback,
                 },
                 failure_message,
             )

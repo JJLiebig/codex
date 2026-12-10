@@ -409,6 +409,12 @@ impl EnvironmentManager {
         self.local_environment.as_ref().map(Arc::clone)
     }
 
+    /// Whether the host configured a local runtime at startup. A local app can
+    /// retain this runtime even when it exposes only remote executors.
+    pub fn has_local_runtime(&self) -> bool {
+        self.local_environment.is_some() || self.local_runtime_paths.is_some()
+    }
+
     /// Returns a named environment instance.
     pub fn get_environment(&self, environment_id: &str) -> Option<Arc<Environment>> {
         self.environments
@@ -1023,6 +1029,19 @@ impl Environment {
             )
         })?;
         client.refresh_connection().await
+    }
+
+    /// Permanently retires this remote environment's connection and cancels attempts to connect.
+    ///
+    /// Existing handles share the retirement. Concurrent callers wait for the same
+    /// cleanup, and reconnecting requires a new environment instance.
+    pub async fn retire_connection(&self) -> Result<(), ExecServerError> {
+        let client = self.remote_client.as_ref().ok_or_else(|| {
+            ExecServerError::Protocol(
+                "connection retirement requires a remote environment".to_owned(),
+            )
+        })?;
+        client.retire_connection().await
     }
 
     /// Fetches uncached metadata, connecting or waiting for recovery as needed.

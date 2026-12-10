@@ -27,10 +27,8 @@ use super::*;
 use crate::app_event::AgentsOverviewThreadRefresh;
 use crate::backend_id::BackendId;
 use crate::bottom_pane::BottomPaneView;
-use crate::chatwidget::ReadOnlyThread;
 use crate::chatwidget::ThreadInputStateRestoreMode;
 use crate::local_settings::LocalSettings;
-use crate::session_start::is_archived_session_error;
 use crate::startup_draft::StartupDraftPump;
 use codex_app_server_protocol::SessionSource;
 use codex_app_server_protocol::Thread;
@@ -41,13 +39,14 @@ use std::collections::VecDeque;
 pub(crate) const AGENTS_OVERVIEW_VIEW_ID: &str = "agents-overview";
 
 #[derive(Default)]
-pub(super) struct AgentsOverviewState {
-    pub(super) workspace: super::conversation_workspace::Workspace,
+pub(super) struct OverviewThreads {
     /// Missing metadata records a local resume until the next metadata refresh.
     pub(super) threads: HashMap<ThreadId, Option<Thread>>,
-    /// Identifies the query that populated the cached search results.
-    pub(super) search_id: Uuid,
     pub(super) search_matches: HashMap<ThreadId, Thread>,
+    /// Known archives survive query changes until a restoration or active search page.
+    /// A removal without this marker is a deletion.
+    pub(super) archived_threads: HashSet<ThreadId>,
+    pub(super) archived_pins: Vec<ThreadId>,
     /// Lifecycle removals take precedence over delayed tool registration responses.
     pub(super) removed_threads: HashSet<ThreadId>,
     /// Local visibility only; activity and metadata refreshes never reveal hidden roots.
@@ -58,9 +57,54 @@ pub(super) struct AgentsOverviewState {
     pub(super) unread: HashSet<ThreadId>,
     pub(super) last_messages: HashMap<ThreadId, String>,
     pub(super) usage: HashMap<ThreadId, super::agents_overview_usage::AgentsOverviewUsage>,
+    pub(super) activity: HashMap<ThreadId, super::agents_overview_details::AgentsOverviewActivity>,
+    pub(super) refresh_thread_ids: HashSet<ThreadId>,
+    pub(super) refresh_notifications: HashMap<ThreadId, Vec<ServerNotification>>,
+    /// Explicit permission-profile choices for new-session carryover, retained across navigation.
+    pub(super) selected_permission_profiles: HashMap<ThreadId, String>,
+    /// Accepted menu requests; unchanged settings may never produce a notification.
+    pub(super) requested_permission_profiles: HashMap<ThreadId, PermissionProfileSelection>,
+    /// Keep new tasks subscribed and reusable until a first turn makes them resumable.
+    pub(super) blank_sessions: HashMap<ThreadId, crate::app_server_session::AppServerStartedThread>,
+    /// The launch session to release on a successful switch if it is still a blank.
+    pub(super) unused_startup_thread: Option<(BackendId, ThreadId)>,
+    /// A host switch carries this choice with the draft, but only its original backend can use it.
+    pub(super) draft_cloud_environments:
+        HashMap<ThreadId, (BackendId, codex_app_server_client::SavedEnvironment)>,
+    pub(super) dispatched_requests: HashMap<ThreadId, Vec<BufferedServerRequest>>,
+}
+
+impl OverviewThreads {
+    pub(super) fn is_unused_startup(&self, id: ThreadId) -> bool {
+        self.unused_startup_thread
+            .is_some_and(|(_, startup)| startup == id)
+    }
+
+    /// Stops launch cleanup for this task and reports whether cleanup had already hidden it.
+    pub(super) fn clear_unused_startup(&mut self, id: ThreadId) -> bool {
+        if !self.is_unused_startup(id) {
+            return false;
+        }
+        self.unused_startup_thread = None;
+        self.removed_threads.remove(&id)
+    }
+
+    pub(super) fn retain_listed_startup(&mut self, backend: BackendId, id: ThreadId) {
+        if self.unused_startup_thread == Some((backend, id))
+            && !self.pending_archives.contains_key(&id)
+        {
+            self.clear_unused_startup(id);
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct AgentsOverviewState {
+    pub(super) workspace: super::conversation_workspace::Workspace,
+    /// Identifies the query that populated the cached search results.
+    pub(super) search_id: Uuid,
     pub(super) pending_usage: Option<(ThreadId, Uuid)>,
     pub(super) usage_disabled: bool,
-    pub(super) activity: HashMap<ThreadId, super::agents_overview_details::AgentsOverviewActivity>,
     pub(super) initialized: HashSet<BackendId>,
     pub(super) discovery: HashMap<BackendId, AgentsOverviewDiscovery>,
     pub(super) show_more_backends: HashSet<BackendId>,
@@ -75,30 +119,18 @@ pub(super) struct AgentsOverviewState {
     /// Other backends queued while the shared overview refresh slot is occupied.
     pub(super) pending_refresh_backends: VecDeque<BackendId>,
     pub(super) pin_refresh_requested: bool,
-    pub(super) refresh_thread_ids: HashSet<ThreadId>,
     pub(super) active_refresh_thread_ids: HashSet<ThreadId>,
     pub(super) pins_by_backend: std::collections::BTreeMap<BackendId, Option<Vec<ThreadId>>>,
     pub(super) pending_pin_change: Option<(Uuid, BackendId)>,
     pub(super) refresh_task: Option<tokio::task::JoinHandle<()>>,
-    pub(super) refresh_notifications: HashMap<ThreadId, Vec<ServerNotification>>,
     pub(super) rendered_full_screen: bool,
     pub(super) visible_thread_ids: Vec<ThreadId>,
     /// One-shot successor selected before a removal invalidates the displayed rows.
     pub(super) selection_after_removal: Option<ThreadId>,
     pub(super) view_state:
         Arc<std::sync::Mutex<super::agents_overview_view::AgentsOverviewViewState>>,
-    /// Explicit permission-profile choices for new-session carryover, retained across navigation.
-    pub(super) selected_permission_profiles: HashMap<ThreadId, String>,
-    /// Accepted menu requests; unchanged settings may never produce a notification.
-    pub(super) requested_permission_profiles: HashMap<ThreadId, PermissionProfileSelection>,
-    /// Keep new tasks subscribed and reusable until a first turn makes them resumable.
-    pub(super) blank_sessions: HashMap<ThreadId, crate::app_server_session::AppServerStartedThread>,
-    /// A host switch carries this choice with the draft, but only its original backend can use it.
-    pub(super) draft_cloud_environments:
-        HashMap<ThreadId, (BackendId, codex_app_server_client::SavedEnvironment)>,
     pub(super) input_states: HashMap<ThreadId, ThreadInputState>,
     pub(super) new_session_draft: Option<Box<StartupDraftPump>>,
-    pub(super) dispatched_requests: HashMap<ThreadId, Vec<BufferedServerRequest>>,
 }
 
 impl AgentsOverviewState {
@@ -133,6 +165,12 @@ impl Drop for AgentsOverviewState {
 }
 
 impl App {
+    pub(super) fn agents_overview_present(&self) -> bool {
+        self.chat_widget
+            .selected_index_for_present_view(AGENTS_OVERVIEW_VIEW_ID)
+            .is_some()
+    }
+
     /// Read the selected row from its host, even while a dialog has focus.
     pub(super) fn overview_selected_index(&self) -> Option<usize> {
         let workspace = &self.agents_overview.workspace;
@@ -154,10 +192,18 @@ impl App {
     }
 
     pub(super) fn open_agents_overview(&mut self, app_server: &AppServerSession) {
+        self.discover_dot_for_agents(app_server);
         let dock = self.local_settings.workspace_enabled(&self.config);
         let overview = &mut self.agents_overview;
         overview.refresh_workspace_groups();
-        let threads = overview.threads.values().flatten().cloned().collect();
+        let threads = self
+            .threads
+            .overview
+            .threads
+            .values()
+            .flatten()
+            .cloned()
+            .collect();
         let selected_thread_id = overview.selection_after_removal.take().or_else(|| {
             let index = overview.workspace.selected_index()?;
             overview.visible_thread_ids.get(index).copied()
@@ -251,7 +297,7 @@ impl App {
         match result {
             Ok(mut refresh) => {
                 for id in refresh.cleared_unread {
-                    self.agents_overview.unread.remove(&id);
+                    self.threads.overview.unread.remove(&id);
                 }
                 if let Some(pinned_thread_ids) = refresh.pinned_thread_ids {
                     let pins = pinned_thread_ids.map(|ids| {
@@ -260,6 +306,11 @@ impl App {
                             .filter(|id| {
                                 self.backend_registry.observe(refresh_backend_id, *id)
                                     && seen.insert(*id)
+                            })
+                            .inspect(|&id| {
+                                self.threads
+                                    .overview
+                                    .retain_listed_startup(refresh_backend_id, id)
                             })
                             .collect()
                     });
@@ -271,15 +322,24 @@ impl App {
                     self.agents_overview.initialized.insert(refresh_backend_id);
                 }
                 if let Some(mut discovery) = refresh.discovery {
+                    if let Some(id) = discovery.listed_startup.take() {
+                        self.threads
+                            .overview
+                            .retain_listed_startup(refresh_backend_id, id);
+                    }
                     // Fresh Cloud list rows can recover from a missed unarchive.
-                    let overview = &mut self.agents_overview;
                     for id in discovery.fresh_cloud_page_ids.drain(..) {
                         if refill_succeeded
                             && self.backend_registry.owner(id) == Some(refresh_backend_id)
-                            && !overview.pending_archives.contains_key(&id)
-                            && !overview.refresh_notifications.contains_key(&id)
+                            && !self.threads.overview.pending_archives.contains_key(&id)
+                            && !self
+                                .threads
+                                .overview
+                                .refresh_notifications
+                                .contains_key(&id)
                         {
-                            overview.removed_threads.remove(&id);
+                            self.threads.overview.removed_threads.remove(&id);
+                            self.threads.overview.archived_threads.remove(&id);
                         }
                     }
                     if !discovery.has_more() {
@@ -295,7 +355,10 @@ impl App {
                         .insert(refresh_backend_id, discovery);
                 }
                 for (thread_id, thread) in refresh.threads {
-                    if self.agents_overview.removed_threads.contains(&thread_id) {
+                    // A buffered dashboard page may predate the archived search result.
+                    if self.threads.overview.removed_threads.contains(&thread_id)
+                        || self.threads.overview.archived_threads.contains(&thread_id)
+                    {
                         continue;
                     }
                     if thread.is_some()
@@ -304,26 +367,27 @@ impl App {
                         continue;
                     }
                     if let Some(message) = refresh.last_messages.remove(&thread_id) {
-                        self.agents_overview
+                        self.threads
+                            .overview
                             .last_messages
                             .insert(thread_id, message);
                     }
                     if let Some((mut thread, unread, latest_prompt)) = thread {
-                        self.agents_overview.search_matches.remove(&thread_id);
+                        self.threads.overview.search_matches.remove(&thread_id);
                         if unread {
-                            self.agents_overview.unread.insert(thread_id);
+                            self.threads.overview.unread.insert(thread_id);
                         } else {
-                            self.agents_overview.unread.remove(&thread_id);
+                            self.threads.overview.unread.remove(&thread_id);
                         }
                         if thread.ephemeral {
-                            self.agents_overview.threads.remove(&thread_id);
-                            self.agents_overview.last_messages.remove(&thread_id);
-                            self.agents_overview.activity.remove(&thread_id);
-                            self.agents_overview.usage.remove(&thread_id);
+                            self.threads.overview.threads.remove(&thread_id);
+                            self.threads.overview.last_messages.remove(&thread_id);
+                            self.threads.overview.activity.remove(&thread_id);
+                            self.threads.overview.usage.remove(&thread_id);
                             continue;
                         }
-                        if !self.agents_overview.threads.contains_key(&thread_id)
-                            && !self.agents_overview.hidden_threads.contains(&thread_id)
+                        if !self.threads.overview.threads.contains_key(&thread_id)
+                            && !self.threads.overview.hidden_threads.contains(&thread_id)
                             && is_overview_root(&thread)
                             && let Some(refill) = self
                                 .agents_overview
@@ -333,16 +397,20 @@ impl App {
                             *refill = refill.saturating_sub(1);
                         }
                         if thread.history_mode == ThreadHistoryMode::Paginated {
-                            self.agents_overview
+                            self.threads
+                                .overview
                                 .activity
                                 .entry(thread_id)
                                 .or_default()
                                 .latest_prompt = latest_prompt;
                         }
                         thread.turns.clear();
-                        self.agents_overview.threads.insert(thread_id, Some(thread));
+                        self.threads
+                            .overview
+                            .threads
+                            .insert(thread_id, Some(thread));
                     } else {
-                        self.agents_overview.threads.entry(thread_id).or_default();
+                        self.threads.overview.threads.entry(thread_id).or_default();
                     }
                 }
             }
@@ -356,7 +424,7 @@ impl App {
             }
         }
         for notifications in
-            std::mem::take(&mut self.agents_overview.refresh_notifications).into_values()
+            std::mem::take(&mut self.threads.overview.refresh_notifications).into_values()
         {
             for notification in notifications {
                 if let ServerNotification::ThreadReverted(reverted) = &notification
@@ -364,17 +432,18 @@ impl App {
                 {
                     // Discard stale read results without clearing activity received after the revert.
                     if self
-                        .agents_overview
+                        .threads
+                        .overview
                         .threads
                         .get(&thread_id)
                         .and_then(Option::as_ref)
                         .is_some_and(|thread| thread.history_mode == ThreadHistoryMode::Paginated)
-                        && let Some(activity) = self.agents_overview.activity.get_mut(&thread_id)
+                        && let Some(activity) = self.threads.overview.activity.get_mut(&thread_id)
                     {
                         activity.latest_prompt = None;
                     }
-                    self.agents_overview.last_messages.remove(&thread_id);
-                    if let Some(usage) = self.agents_overview.usage.get_mut(&thread_id) {
+                    self.threads.overview.last_messages.remove(&thread_id);
+                    if let Some(usage) = self.threads.overview.usage.get_mut(&thread_id) {
                         usage.tokens = None;
                     }
                     continue;
@@ -435,9 +504,25 @@ impl App {
         overview.initialized.remove(&backend_id);
         overview.discovery.remove(&backend_id);
         overview.cloud_inventory_dirty.remove(&backend_id);
-        overview
-            .removed_threads
-            .retain(|thread_id| self.backend_registry.owner(*thread_id) != Some(backend_id));
+        let retained = &mut self.threads.overview;
+        retained.removed_threads.retain(|id| {
+            retained.unused_startup_thread == Some((backend_id, *id))
+                || self.backend_registry.owner(*id) != Some(backend_id)
+        });
+        self.threads
+            .overview
+            .archived_threads
+            .retain(|id| self.backend_registry.owner(*id) != Some(backend_id));
+        if self.app_server_backend_id == Some(backend_id) {
+            // A notification gap invalidates both the archive markers and any buffered pages.
+            self.threads.overview.search_matches.clear();
+            self.threads.overview.archived_pins.clear();
+            overview
+                .view_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .restart_history_search();
+        }
         overview
             .view_state
             .lock()
@@ -460,15 +545,15 @@ impl App {
                 task.abort();
             }
             overview.active_refresh = None;
-            overview.refresh_notifications.clear();
+            self.threads.overview.refresh_notifications.clear();
             if std::mem::take(&mut overview.refresh_show_more) {
                 overview.show_more_backends.insert(backend_id);
             }
             if std::mem::take(&mut overview.active_refresh_recent) {
                 overview.refresh_recent_backends.insert(backend_id);
             }
-            let removed_threads = &overview.removed_threads;
-            overview.refresh_thread_ids.extend(
+            let removed_threads = &self.threads.overview.removed_threads;
+            self.threads.overview.refresh_thread_ids.extend(
                 overview
                     .active_refresh_thread_ids
                     .drain()
@@ -518,20 +603,21 @@ impl App {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .rename_target
             .filter(|id| {
-                self.agents_overview.threads.contains_key(id)
-                    && !self.agents_overview.hidden_threads.contains(id)
+                self.threads.overview.threads.contains_key(id)
+                    && !self.threads.overview.hidden_threads.contains(id)
             })
             .or(self.agents_overview.selection_after_removal.take())
             .or(previous_thread_id);
         let threads = self
-            .agents_overview
+            .threads
+            .overview
             .threads
             .values()
             .flatten()
             .cloned()
             .collect();
         let view = self.agents_overview_view(threads, selected_thread_id);
-        let matches = &mut self.agents_overview.search_matches;
+        let matches = &mut self.threads.overview.search_matches;
         if !matches.is_empty() {
             let visible: HashSet<_> = view
                 .visible_indices()
@@ -540,8 +626,8 @@ impl App {
                 .collect();
             matches.retain(|id, _| {
                 visible.contains(id)
-                    || self.agents_overview.hidden_threads.contains(id)
-                    || self.agents_overview.pending_archives.contains_key(id)
+                    || self.threads.overview.hidden_threads.contains(id)
+                    || self.threads.overview.pending_archives.contains_key(id)
             });
         }
         view.load_search_matches(/*additional*/ 0);
@@ -549,6 +635,12 @@ impl App {
         let next_thread_id = view
             .selected_index()
             .and_then(|index| self.agents_overview.visible_thread_ids.get(index).copied());
+        if let Ok(mut state) = self.agents_overview.view_state.lock()
+            && let Some(search) = &mut state.history
+        {
+            let following = search.initial_selection == selected_thread_id;
+            search.initial_selection = next_thread_id.filter(|_| following && search.loading);
+        }
         if (previous_thread_id.is_none() || previous_thread_id != next_thread_id)
             && self.agents_overview_has_focus()
         {
@@ -559,13 +651,16 @@ impl App {
                 .rename_target
                 .is_some_and(|id| !self.agents_overview.visible_thread_ids.contains(&id))
         {
-            self.chat_widget.add_info_message(
-                format!(
-                    "The rename target disappeared. Unsubmitted title: {}",
-                    state.input.text()
-                ),
-                /*hint*/ None,
-            );
+            self.thread_views
+                .current_mut()
+                .chat_widget
+                .add_info_message(
+                    format!(
+                        "The rename target disappeared. Unsubmitted title: {}",
+                        state.input.text()
+                    ),
+                    /*hint*/ None,
+                );
             state.rename_target = None;
             state.input.set_text_clearing_elements("");
         }
@@ -597,7 +692,8 @@ impl App {
             {
                 let query = state.search.to_lowercase();
                 threads.extend(
-                    overview
+                    self.threads
+                        .overview
                         .search_matches
                         .values()
                         .filter(|thread| {
@@ -607,7 +703,7 @@ impl App {
                 );
             } else if let Some(target) = state
                 .rename_target
-                .and_then(|id| overview.search_matches.get(&id))
+                .and_then(|id| self.threads.overview.search_matches.get(&id))
             {
                 threads.push(target.clone());
             }
@@ -615,7 +711,7 @@ impl App {
         threads.retain(|thread| {
             is_visible_in_agents_overview(thread)
                 && !ThreadId::from_string(&thread.id)
-                    .is_ok_and(|id| self.agents_overview.pending_archives.contains_key(&id))
+                    .is_ok_and(|id| self.threads.overview.pending_archives.contains_key(&id))
         });
         for thread in &mut threads {
             if thread.parent_thread_id.is_none()
@@ -657,7 +753,7 @@ impl App {
             let Ok(thread_id) = ThreadId::from_string(&root.id) else {
                 continue;
             };
-            if self.agents_overview.hidden_threads.contains(&thread_id) {
+            if self.threads.overview.hidden_threads.contains(&thread_id) {
                 continue;
             }
             let backend_id = self
@@ -669,12 +765,19 @@ impl App {
                 label_style: backend_id
                     .map(|owner| self.backend_registry.thread_label_style(owner))
                     .unwrap_or_default(),
+                archived: self.threads.overview.archived_threads.contains(&thread_id)
+                    && self
+                        .threads
+                        .overview
+                        .search_matches
+                        .contains_key(&thread_id),
                 search_id: self
-                    .agents_overview
+                    .threads
+                    .overview
                     .search_matches
                     .contains_key(&thread_id)
                     .then_some(self.agents_overview.search_id),
-                unread: self.agents_overview.unread.contains(&thread_id),
+                unread: self.threads.overview.unread.contains(&thread_id),
                 details: self.agents_overview_details(root, &children),
                 thread: root.clone(),
                 thread_id,
@@ -696,6 +799,22 @@ impl App {
             self.keymap.clone(),
             Arc::clone(&self.agents_overview.view_state),
         );
+        if self.config.features.enabled(Feature::TuiDots) {
+            let dots = self.threads.dots.rows();
+            if self.chat_widget.has_chatgpt_account() {
+                view.dot_notice = match self.threads.dots.directory.discovery {
+                    super::dots::Discovery::Loading(_) if dots.is_empty() => {
+                        Some("◌ Loading Dots…")
+                    }
+                    super::dots::Discovery::Failed if dots.is_empty() => Some("Couldn’t load Dots"),
+                    super::dots::Discovery::Failed => Some("Couldn’t refresh Dots"),
+                    super::dots::Discovery::Idle
+                    | super::dots::Discovery::Loading(_)
+                    | super::dots::Discovery::Loaded(_) => None,
+                };
+            }
+            view.set_dot_rows(dots, self.overview_selected_index());
+        }
         let pins = &self.agents_overview.pins_by_backend;
         view.pinned_thread_ranks = pins.values().any(Option::is_some).then(|| {
             pins.values()
@@ -706,15 +825,39 @@ impl App {
                 .map(|(rank, id)| (id, rank))
                 .collect()
         });
+        for (rank, id) in self.threads.overview.archived_pins.iter().enumerate() {
+            if self.threads.overview.archived_threads.contains(id) {
+                view.pinned_thread_ranks
+                    .get_or_insert_default()
+                    .insert(*id, rank);
+            }
+        }
         view.can_return_to_chat =
             self.pending_startup_thread_start || self.current_displayed_thread_id().is_some();
-        view.pin_action_supported = self
-            .displayed_conversation_backend_id()
-            .and_then(|owner| pins.get(&owner))
+        view.can_return_to_chat |= self.chat_widget.dot_room.is_some();
+        view.pin_action_supported = pins
+            .get(&self.thread_views.selected_backend_id())
             .map(Option::is_some)
             .unwrap_or(true);
         view.pin_action_pending = self.agents_overview.pending_pin_change.is_some();
+        view.select_first_ranked_match(selected_thread_id);
         view
+    }
+
+    pub(super) fn finish_selected_search(&mut self, thread_id: ThreadId) {
+        let Ok(mut state) = self.agents_overview.view_state.lock() else {
+            return;
+        };
+        if state.selected_search_thread == Some(thread_id) {
+            state.finish_search();
+            drop(state);
+            self.repaint_agents_overview();
+        }
+    }
+
+    pub(super) fn viewing_overview_thread(&self, thread_id: ThreadId) -> bool {
+        self.current_displayed_thread_id() == Some(thread_id)
+            && (!self.thread_unavailable(thread_id) || self.chat_widget.is_read_only_view())
     }
 
     pub(super) async fn select_agents_overview_thread(
@@ -724,8 +867,8 @@ impl App {
         thread_id: ThreadId,
     ) -> Result<AppRunControl> {
         // Selecting an already visible chat can just dismiss the overview.
-        let viewing_task = self.current_displayed_thread_id() == Some(thread_id)
-            && (!self.thread_unavailable(thread_id) || self.chat_widget.is_external_writer_view());
+        let viewing_task =
+            self.viewing_overview_thread(thread_id) && !self.chat_widget.is_archived_view();
         if let Some(owner) = self.backend_registry.owner(thread_id)
             && (owner != app_server.backend_id()
                 || (app_server.thread_params_mode()
@@ -734,11 +877,12 @@ impl App {
                     && !viewing_task))
         {
             let Some(thread) = self
-                .agents_overview
+                .threads
+                .overview
                 .threads
                 .get(&thread_id)
                 .and_then(Option::as_ref)
-                .or_else(|| self.agents_overview.search_matches.get(&thread_id))
+                .or_else(|| self.threads.overview.search_matches.get(&thread_id))
             else {
                 self.add_agents_overview_error(format!(
                     "Agent session {thread_id} is unavailable. Refresh Command Center and try again."
@@ -785,10 +929,17 @@ impl App {
             return Ok(AppRunControl::Continue);
         }
         let is_new_session = started.is_some();
-        if self.current_displayed_thread_id() == Some(root_thread_id)
-            && (!self.thread_unavailable(root_thread_id) || self.chat_widget.is_read_only_view())
-        {
+        // Either side can be stale after a missed archive or restore notification.
+        let listed_archive = self
+            .threads
+            .overview
+            .archived_threads
+            .contains(&root_thread_id);
+        let refresh_archive = self.current_displayed_thread_id() == Some(root_thread_id)
+            && (self.chat_widget.is_archived_view() || listed_archive);
+        if !refresh_archive && self.viewing_overview_thread(root_thread_id) {
             self.cancel_cloud_inventory_refresh(app_server).await;
+            self.finish_selected_search(root_thread_id);
             // Keep the displayed read-only snapshot frozen; R explicitly retries attachment.
             if !self.agents_overview.workspace.is_open()
                 && let Ok(mut state) = self.agents_overview.view_state.lock()
@@ -812,30 +963,33 @@ impl App {
         let mut restored_blank_session = false;
         let mut resumed_mode = None;
         let mut provider_resume_checked = false;
-        if self.primary_thread_id != Some(root_thread_id) {
+        if self.primary_thread_id != Some(root_thread_id) || refresh_archive {
             let previous_displayed_thread_id = self.current_displayed_thread_id();
             if let Some(id) = previous_displayed_thread_id
-                && let Some(blank) = self.agents_overview.blank_sessions.get_mut(&id)
-                && let Some(channel) = self.thread_event_channels.get(&id)
+                && let Some(blank) = self.threads.overview.blank_sessions.get_mut(&id)
+                && let Some(channel) = self.threads.thread_event_channels.get(&id)
                 && let Some(session) = channel.store.lock().await.session.as_ref()
             {
                 blank.session = session.clone();
             }
             let mut previous_thread_ids =
-                Vec::from_iter(self.thread_event_channels.keys().copied());
+                Vec::from_iter(self.threads.thread_event_channels.keys().copied());
             previous_thread_ids.extend(
-                self.agent_navigation
+                self.threads
+                    .agent_navigation
                     .tracked_thread_ids()
                     .into_iter()
-                    .filter(|thread_id| !self.thread_event_channels.contains_key(thread_id)),
+                    .filter(|thread_id| {
+                        !self.threads.thread_event_channels.contains_key(thread_id)
+                    }),
             );
             let mut previous_running_thread_ids = Vec::new();
             let mut previous_pending_requests = Vec::new();
             for thread_id in &previous_thread_ids {
-                if self.side_threads.contains_key(thread_id) {
+                if self.threads.side_threads.contains_key(thread_id) {
                     continue;
                 }
-                if let Some(channel) = self.thread_event_channels.get(thread_id) {
+                if let Some(channel) = self.threads.thread_event_channels.get(thread_id) {
                     let store = channel.store.lock().await;
                     if store.active_turn_id().is_some() {
                         previous_running_thread_ids.push(*thread_id);
@@ -849,13 +1003,16 @@ impl App {
                         .pending_replay_requests()
                         .into_iter()
                         .filter_map(|request| {
-                            self.pending_app_server_requests.buffered_request(request)
+                            self.threads
+                                .pending_app_server_requests
+                                .buffered_request(request)
                         })
                         .collect();
                     if !requests.is_empty() {
                         previous_pending_requests.push((*thread_id, requests));
                     }
                 } else if self
+                    .threads
                     .agent_navigation
                     .get(thread_id)
                     .is_some_and(|entry| entry.is_running)
@@ -1001,8 +1158,6 @@ impl App {
                     crate::app_server_session::ResumeModelSettings::PreserveExistingThread
                 }
             };
-            let mut history_notice = None;
-            let mut provider_error = None;
             let presentation = if startup_draft.is_some() {
                 ThreadAttachPresentation::FreshWithDraft
             } else if started.is_some() {
@@ -1010,63 +1165,38 @@ impl App {
             } else {
                 ThreadAttachPresentation::SessionLineage
             };
-            let (resumed, read_only) = if let Some(started) = started {
-                (started, None)
+            let (resumed, view) = if let Some(started) = started {
+                (started, ThreadOpenState::default())
             } else if let Some(blank) = self
                 .live_blank_session(tui, app_server, root_thread_id, &target_thread)
                 .await
             {
                 restored_blank_session = true;
-                (blank, None)
+                (blank, ThreadOpenState::default())
             } else {
-                // The progress loop holds the request while attaching the destination.
-                // Box the large resume future to keep the attach stack bounded.
-                let resume =
-                    crate::boxed_future!(app_server.resume_thread_with_permission_overrides(
-                        &local_settings,
-                        resume_config.clone(),
-                        root_thread_id,
-                        resume_model_settings,
-                        self.resume_permission_overrides(&resume_config),
-                    ));
-                match self.wait_for_opening_task(tui, resume).await {
-                    Ok(resumed) => {
+                match crate::boxed_future!(self.open_thread_for_navigation(
+                    tui,
+                    app_server,
+                    (&resume_config, &local_settings),
+                    root_thread_id,
+                    resume_model_settings,
+                    self.resume_permission_overrides(&resume_config),
+                ))
+                .await
+                {
+                    Ok((resumed, view)) => {
                         provider_resume_checked = true;
-                        resumed_mode = Some(resumed.session.collaboration_mode.is_some());
-                        (resumed, None)
-                    }
-                    Err(error)
-                        if crate::app_server_session::is_active_writer_error(&error)
-                            || crate::app_server_session::model_provider_error(&error)
-                                .is_some()
-                            || is_archived_session_error(&error, root_thread_id) =>
-                    {
-                        provider_resume_checked = true;
-                        provider_error = crate::app_server_session::model_provider_error(&error);
-                        let reason = if is_archived_session_error(&error, root_thread_id) {
-                            ReadOnlyThread::Archived
-                        } else {
-                            ReadOnlyThread::ExternalWriter
-                        };
-                        let history = crate::boxed_future!(app_server.read_thread_for_viewing(
-                            &resume_config,
-                            &local_settings,
-                            root_thread_id,
-                        ));
-                        match self.wait_for_opening_task(tui, history).await {
-                            Ok((thread, notice)) => {
-                                history_notice = notice;
-                                (thread, Some(reason))
-                            }
-                            Err(_) => {
-                                tracing::warn!("Failed to load read-only conversation history");
-                                self.add_agents_overview_error(
-                                    "Couldn't load this conversation. Please try again."
-                                        .to_string(),
-                                );
-                                return Ok(AppRunControl::Continue);
-                            }
+                        if view.is_interactive() {
+                            resumed_mode = Some(resumed.session.collaboration_mode.is_some());
                         }
+                        (resumed, view)
+                    }
+                    Err(error) if error.is::<thread_open::HistoryReadError>() => {
+                        tracing::warn!("Failed to load read-only conversation history");
+                        self.add_agents_overview_error(
+                            "Couldn't load this conversation. Please try again.".to_string(),
+                        );
+                        return Ok(AppRunControl::Continue);
                     }
                     Err(error) => {
                         self.add_agents_overview_error(format!(
@@ -1077,7 +1207,8 @@ impl App {
                 }
             };
             for (thread_id, requests) in previous_pending_requests {
-                self.agents_overview
+                self.threads
+                    .overview
                     .dispatched_requests
                     .entry(thread_id)
                     .or_default()
@@ -1085,8 +1216,9 @@ impl App {
             }
             if !previous_running_thread_ids.is_empty() {
                 for thread_id in &previous_thread_ids {
-                    if !self.side_threads.contains_key(thread_id) {
-                        self.agents_overview
+                    if !self.threads.side_threads.contains_key(thread_id) {
+                        self.threads
+                            .overview
                             .dispatched_requests
                             .entry(*thread_id)
                             .or_default();
@@ -1095,7 +1227,7 @@ impl App {
             }
             if previous_running_thread_ids.is_empty()
                 && !previous_displayed_thread_id
-                    .is_some_and(|id| self.agents_overview.blank_sessions.contains_key(&id))
+                    .is_some_and(|id| self.threads.overview.blank_sessions.contains_key(&id))
             {
                 match startup_draft.as_deref_mut() {
                     Some(draft) => {
@@ -1117,7 +1249,7 @@ impl App {
             }
             // Read-only views retain explicit choices but never another task's restored state.
             let preserve_explicit_permissions =
-                preserve_explicit_permissions || read_only.is_some();
+                preserve_explicit_permissions || !view.is_interactive();
             self.runtime_approvals_reviewer_override = self
                 .runtime_approvals_reviewer_override
                 .filter(|_| preserve_explicit_permissions);
@@ -1156,26 +1288,9 @@ impl App {
                 return Ok(AppRunControl::Continue);
             }
             if !is_new_session && !restored_blank_session {
-                self.agents_overview.blank_sessions.remove(&root_thread_id);
+                self.threads.overview.blank_sessions.remove(&root_thread_id);
             }
-            if let Some(error) = provider_error {
-                self.chat_widget
-                    .show_provider_error(error, /*rejected_message_id*/ None);
-            } else if let Some(reason) = read_only {
-                let channel = self.ensure_thread_channel(root_thread_id);
-                match reason {
-                    ReadOnlyThread::Archived => {
-                        channel.archived = true;
-                        channel.mark_replay_only();
-                    }
-                    ReadOnlyThread::ExternalWriter => channel.mark_external_writer(),
-                }
-                self.chat_widget.show_read_only_thread(reason);
-            }
-            if let Some(notice) = history_notice {
-                self.chat_widget
-                    .add_info_message(notice.to_string(), /*hint*/ None);
-            }
+            view.apply(self, root_thread_id);
             // The dock keeps the outgoing frame until replay has populated the destination.
             if startup_draft.is_none() && !docked_resume {
                 self.redraw_during_task_attach(tui)?;
@@ -1194,7 +1309,7 @@ impl App {
             if is_new_session {
                 self.remember_launch_permissions();
             }
-            if read_only.is_none() {
+            if view.is_interactive() {
                 let approval = self.config.permissions.approval_policy.value();
                 if self
                     .runtime_approval_policy_override
@@ -1232,14 +1347,18 @@ impl App {
             for thread_id in previous_thread_ids {
                 if previous_running_thread_ids.is_empty()
                     && thread_id != root_thread_id
-                    && !self.side_threads.contains_key(&thread_id)
+                    && !self.threads.side_threads.contains_key(&thread_id)
                     && self.voice_owner_thread_id() != Some(thread_id)
                     && Some(thread_id) != previous_displayed_thread_id
-                    && !self.agents_overview.blank_sessions.contains_key(&thread_id)
+                    && !self
+                        .threads
+                        .overview
+                        .blank_sessions
+                        .contains_key(&thread_id)
                     && let Err(error) = StartupDraftPump::run_with_optional_draft(
                         startup_draft.as_deref_mut(),
                         tui,
-                        app_server.thread_unsubscribe(thread_id),
+                        self.unsubscribe_idle_thread(app_server, thread_id),
                     )
                     .await
                 {
@@ -1248,12 +1367,11 @@ impl App {
             }
         }
 
-        if self.current_displayed_thread_id() != Some(root_thread_id)
-            || (self.thread_unavailable(root_thread_id) && !self.chat_widget.is_read_only_view())
-        {
+        if !self.viewing_overview_thread(root_thread_id) {
             crate::boxed_future!(self.select_agent_thread(tui, app_server, root_thread_id)).await?;
         }
         if self.current_displayed_thread_id() == Some(root_thread_id) {
+            self.finish_selected_search(root_thread_id);
             self.remember_attached_host_project(app_server);
         }
         let read_only = self.chat_widget.is_read_only_view();
@@ -1325,13 +1443,17 @@ impl App {
         root_thread_id: ThreadId,
     ) {
         let requests = self
-            .agents_overview
+            .threads
+            .overview
             .dispatched_requests
-            .extract_if(|id, _| *id == root_thread_id || self.agent_navigation.get(id).is_some())
+            .extract_if(|id, _| {
+                *id == root_thread_id || self.threads.agent_navigation.get(id).is_some()
+            })
             .flat_map(|(_, requests)| requests)
             .collect::<Vec<_>>();
         for request in requests {
-            self.handle_server_request_event(app_server, request).await;
+            self.handle_server_request_event(app_server, request, /*source_config*/ None)
+                .await;
         }
     }
 
@@ -1347,11 +1469,11 @@ impl App {
         Option<PathBuf>,
         crate::app_server_session::StartupLaunchChoices,
     )> {
-        if self
-            .chat_widget
-            .thread_id()
-            .is_some_and(|thread_id| self.pending_server_profiles.contains_key(&thread_id))
-        {
+        if self.chat_widget.thread_id().is_some_and(|thread_id| {
+            self.threads
+                .pending_server_profiles
+                .contains_key(&thread_id)
+        }) {
             self.add_agents_overview_error(
                 "Wait for permissions to update before starting a session.".into(),
             );
@@ -1397,7 +1519,8 @@ impl App {
                 .as_ref()
                 .is_some_and(|active| !active.id.starts_with(':'))
             && self.chat_widget.thread_id().is_none_or(|thread_id| {
-                self.agents_overview
+                self.threads
+                    .overview
                     .selected_permission_profiles
                     .get(&thread_id)
                     != profile

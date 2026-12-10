@@ -135,6 +135,9 @@ fn persisted_event_msg(
     history_mode: ThreadHistoryMode,
 ) -> Option<Cow<'_, EventMsg>> {
     match ev {
+        EventMsg::RawResponseCompleted(event) => {
+            event.guardian.is_some().then_some(Cow::Borrowed(ev))
+        }
         EventMsg::ItemCompleted(event) => persisted_item_completed_event(ev, event, history_mode),
         EventMsg::TokenCount(_)
         | EventMsg::ThreadGoalUpdated(_)
@@ -192,7 +195,6 @@ fn persisted_event_msg(
         | EventMsg::AgentReasoningSectionBreak(_)
         | EventMsg::PrivateSessionEvent(_)
         | EventMsg::RawResponseItem(_)
-        | EventMsg::RawResponseCompleted(_)
         | EventMsg::SessionConfigured(_)
         | EventMsg::EnvironmentConnected(_)
         | EventMsg::EnvironmentDisconnected(_)
@@ -206,6 +208,7 @@ fn persisted_event_msg(
         | EventMsg::ElicitationRequest(_)
         | EventMsg::ElicitationAbandoned(_)
         | EventMsg::NetworkApprovalResolved { .. }
+        | EventMsg::PermissionReplyError { .. }
         | EventMsg::ApplyPatchApprovalRequest(_)
         | EventMsg::StreamError(_)
         | EventMsg::PatchApplyBegin(_)

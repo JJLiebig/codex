@@ -54,6 +54,7 @@ pub use tool_lifecycle::CommandStartInput;
 pub use tool_lifecycle::McpToolContext;
 pub use tool_lifecycle::McpToolResultInput;
 pub use tool_lifecycle::McpToolSource;
+pub use tool_lifecycle::NativeRealtimeOrigin;
 pub use tool_lifecycle::ToolCallOutcome;
 pub use tool_lifecycle::ToolFinishInput;
 pub use tool_lifecycle::ToolLifecycleFuture;
@@ -98,8 +99,11 @@ pub trait McpServerContributor<C: Sync>: Send + Sync {
         context: McpServerContributionContext<'a, C>,
     ) -> ExtensionFuture<'a, Vec<McpServerContribution>>;
 
-    /// Reads canonical hosted-plugin IDs from published state without discovery or MCP I/O.
-    fn hosted_plugin_ids(&self, _context: McpServerContributionContext<'_, C>) -> Vec<String> {
+    /// Reads (remote ID, display name) pairs from published state without discovery or MCP I/O.
+    fn hosted_plugins(
+        &self,
+        _context: McpServerContributionContext<'_, C>,
+    ) -> Vec<(String, String)> {
         Vec::new()
     }
 
@@ -123,6 +127,11 @@ pub trait McpServerContributor<C: Sync>: Send + Sync {
 /// fragment: thread/session context for stable inputs, and turn context for
 /// fragments that depend on turn-local host state.
 pub trait ContextContributor: Send + Sync {
+    /// Identifies the implementation in telemetry. Keep the name independent of instance data.
+    fn trace_name(&self) -> &'static str {
+        std::any::type_name::<Self>()
+    }
+
     /// Returns thread-scoped context using the supplied extension state.
     fn contribute_thread_context<'a>(
         &'a self,
@@ -416,6 +425,11 @@ pub struct StepPreparationInput<'a> {
 
 /// Extension contribution that exposes native tools owned by a feature.
 pub trait ToolContributor: Send + Sync {
+    /// Identifies the concrete contributor in traces, without any per-instance data.
+    fn trace_name(&self) -> &'static str {
+        std::any::type_name::<Self>()
+    }
+
     /// Prepares step state once, before tools are built and without rendering.
     /// Never publish partial state; discovery failures may report warnings.
     fn prepare_for_step<'a>(&'a self, _input: StepPreparationInput<'a>) -> ExtensionFuture<'a, ()> {
@@ -478,6 +492,19 @@ pub trait ToolLifecycleContributor: Send + Sync {
         _mcp_tool: &McpToolContext,
     ) -> Option<(&'static str, serde_json::Value)> {
         None
+    }
+
+    /// Contributes to a single entry selected by the host inside the turn's MCP request metadata.
+    /// The host supplies the issuing step and the exact destination. Only one contributor may
+    /// provide the entry. An error prevents the call from being sent.
+    fn mcp_tool_request_meta_entry(
+        &self,
+        _step_store: &ExtensionData,
+        _mcp_tool: &McpToolContext,
+        _key: &str,
+        _incoming: &serde_json::Map<String, serde_json::Value>,
+    ) -> Result<Option<serde_json::Map<String, serde_json::Value>>, String> {
+        Ok(None)
     }
 
     /// Runs before the MCP result is sent to the client and model.

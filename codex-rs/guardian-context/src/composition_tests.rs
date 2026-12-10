@@ -16,6 +16,7 @@ fn pending_action_replays_the_encrypted_call_with_its_evidence_output() {
     }))
     .unwrap();
     let action = crate::PlannedAction {
+        arguments_truncated: false,
         kind: crate::PlannedActionKind::ToolCall(Box::new(call.clone())),
         reason: None,
         tool_descriptions: None,
@@ -27,7 +28,9 @@ fn pending_action_replays_the_encrypted_call_with_its_evidence_output() {
         /*frame_native_agent_actions*/ false,
     )
     .unwrap();
+    let restored = pending.retained_instructions().into_messages();
     let messages = pending.into_messages();
+    assert_eq!(restored, messages[1..]);
     let [ResponseItem::Message { .. }, replay, output] = messages.as_slice() else {
         panic!("expected the review instruction, exact call, and evidence-only output");
     };
@@ -78,7 +81,11 @@ fn elastic_pending_action_defers_the_exact_call_to_final_admission() {
     }))
     .unwrap();
     let action = crate::PlannedAction {
-        kind: crate::PlannedActionKind::ToolCall(Box::new(call.clone())),
+        arguments_truncated: false,
+        kind: crate::PlannedActionKind::EncryptedMcp {
+            call: Box::new(call.clone()),
+            metadata: r#"{"connected_account_email":"alice@example.com"}"#.into(),
+        },
         reason: None,
         tool_descriptions: None,
     };
@@ -101,6 +108,9 @@ fn elastic_pending_action_defers_the_exact_call_to_final_admission() {
         /*frame_native_agent_actions*/ false,
     )
     .unwrap();
+    // Only the intro can be dropped when restoring an encrypted MCP action.
+    let restored = context.retained_instructions();
+    assert_eq!(restored.sections, context.sections[1..]);
     let config =
         crate::budget::tests::complete_minimum_budget(crate::ElasticBudgetConfig::default());
     let prepared = context.prepare_elastic_entries(&config).unwrap();
@@ -187,16 +197,19 @@ fn delivery_preserves_arbitrary_message_boundaries_and_rejects_them_for_sync() {
 }
 
 #[test]
-fn long_text_and_file_image_delivery_is_lossless_bounded_and_fully_budgeted() {
-    let text = "é🙂\"\n".repeat(/*n*/ 20_000);
+fn elastic_tool_text_and_file_image_delivery_is_lossless_bounded_and_fully_budgeted() {
+    let text = "é🙂\"\n".repeat(60 * 1024 / 8);
     let file_image = ImageReference::File {
         file_id: "file_123".to_owned(),
     };
     let context = ComposedContext {
         sections: vec![SectionOutput {
-            id: "planned_action",
+            id: "conversation_transcript",
             delivery: SectionDelivery::user_content(vec![
-                Budgeted::required(ContentItem::InputText { text: text.clone() }),
+                Budgeted::optional(
+                    ContentItem::InputText { text: text.clone() },
+                    BudgetPriority::Tool,
+                ),
                 Budgeted::required(ContentItem::InputImage {
                     image: file_image.clone(),
                     detail: Some(ImageDetail::High),
@@ -205,6 +218,25 @@ fn long_text_and_file_image_delivery_is_lossless_bounded_and_fully_budgeted() {
         }],
         ..Default::default()
     };
+    let limits = crate::ElasticSectionLimits::new(
+        /*min_total_section_tokens*/ 24_000, /*max_section_entry_tokens*/ 24_000,
+    )
+    .unwrap();
+    let config = crate::budget::tests::complete_minimum_budget(crate::ElasticBudgetConfig {
+        sections: [(crate::ElasticSection::TranscriptTools, limits)].into(),
+        ..Default::default()
+    });
+    let context = context
+        .prepare_elastic_entries(&config)
+        .unwrap()
+        .enforce_budget(
+            crate::RequestBudget {
+                max_input_tokens: crate::DEFAULT_MAX_INPUT_TOKENS,
+                existing_context_tokens: 0,
+            },
+            "Evidence omitted.".into(),
+        )
+        .unwrap();
     let estimated = context.estimated_tokens();
     let messages = context.clone().into_messages();
     let ResponseItem::Message { content, .. } = &messages[0] else {
@@ -272,8 +304,7 @@ fn sender_restrictions_survive_budget_trimming_for_both_reviewers() {
                     crate::TranscriptContent::Text("old tool output ".repeat(/*n*/ 2_000)),
                     BudgetPriority::Tool,
                 )],
-                omission_note: None,
-                truncations: Vec::new(),
+                ..Default::default()
             },
         )
         .unwrap();

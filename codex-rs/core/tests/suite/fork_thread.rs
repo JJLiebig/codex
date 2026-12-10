@@ -101,8 +101,10 @@ async fn prepared_fork_uses_prepared_store_creation() -> anyhow::Result<()> {
     Ok(())
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn ephemeral_fork_skips_stored_title_lookup() -> anyhow::Result<()> {
+/// A prepared fork must pass its resolved boundary turn to the thread-store backend creating the
+/// child, so remote stores do not have to rediscover it.
+#[tokio::test]
+async fn prepared_fork_passes_boundary_turn_to_store() -> anyhow::Result<()> {
     skip_if_no_network!(Ok(()));
 
     let server = MockServer::start().await;
@@ -111,14 +113,53 @@ async fn ephemeral_fork_skips_stored_title_lookup() -> anyhow::Result<()> {
         .with_thread_store(store.clone())
         .build_with_auto_env(&server)
         .await?;
-    let mut config = test.config.clone();
-    config.ephemeral = true;
+    let expected_turn_id = "turn-at-fork-boundary".to_string();
+    let mut prepared = PreparedFork::with_source_revalidation(
+        test.session_configured.thread_id,
+        /*history_base*/ None,
+        Arc::new(Vec::new()),
+    );
+    prepared.last_inherited_turn_id = Some(expected_turn_id.clone());
+
+    let child = test
+        .thread_manager
+        .fork_prepared_thread(
+            test.start_thread_options().await,
+            prepared,
+            InheritedHistoryVisibility::Full,
+        )
+        .await?;
+    let create_params = store
+        .created_thread_params(child.thread_id)
+        .await
+        .expect("child creation parameters");
+
+    assert_eq!(create_params.last_inherited_turn_id, Some(expected_turn_id));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ephemeral_start_and_fork_skip_stored_title_lookup() -> anyhow::Result<()> {
+    skip_if_no_network!(Ok(()));
+
+    let server = MockServer::start().await;
+    let store = Arc::new(InMemoryThreadStore::default());
+    let mut test = test_codex()
+        .with_thread_store(store.clone())
+        .build_with_auto_env(&server)
+        .await?;
+    test.config.ephemeral = true;
     let reads_before = store.calls().await.read_thread;
+
+    test.thread_manager
+        .start_thread(test.start_thread_options().await)
+        .await?;
+    assert_eq!(store.calls().await.read_thread, reads_before);
 
     test.thread_manager
         .fork_thread_from_history(
             ForkSnapshot::Interrupted,
-            codex_core::StartThreadOptions::new(config),
+            test.start_thread_options().await,
             InitialHistory::Resumed(ResumedHistory {
                 history_revision: None,
                 conversation_id: test.session_configured.thread_id,

@@ -32,6 +32,7 @@ use codex_protocol::request_user_input::RequestUserInputResponse;
 use codex_protocol::user_input::UserInput;
 use codex_utils_path_uri::LegacyAppPathString;
 use codex_utils_path_uri::PathUri;
+use core_test_support::AnswerPrompt;
 use core_test_support::TestTargetOs;
 use core_test_support::apps_test_server::AppsTestServer;
 use core_test_support::apps_test_server::apps_enabled_builder;
@@ -499,12 +500,7 @@ async fn environment_requires_loadable_managed_hooks_at_startup_and_readiness() 
 
     config.environment_hooks.pre_tool_use[0].matcher = Some("^Bash$".to_string());
     thread.environment_ready(&selection, config).await?;
-    assert!(
-        thread
-            .config_snapshot()
-            .await
-            .is_primary_environment_configured()
-    );
+    assert!(thread.config_snapshot().await.are_environments_configured());
     thread.shutdown_and_wait().await?;
     Ok(())
 }
@@ -571,6 +567,74 @@ async fn thread_lists_the_environment_hook_that_blocks_a_turn() -> Result<()> {
         .environment_failed(&selection, "executor disconnected".into())
         .await?;
     assert_eq!(thread.list_hooks(), initial);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn executor_only_proxy_rejects_local_environment_hooks() -> Result<()> {
+    skip_if_remote!(Ok(()), "requires the in-process hook executor");
+    let server = start_mock_server().await;
+    mount_response_once(&server, completed_turn_response("after-hook")).await;
+    let test = test_codex()
+        .with_thread_manager(|manager| {
+            manager.with_network_proxy_hosting(codex_core::NetworkProxyHosting::ExecutorOnly)
+        })
+        .with_config(|config| {
+            config
+                .features
+                .enable(Feature::CodexHooks)
+                .expect("enable hooks");
+            config.permissions.network = Some(
+                codex_core::config::NetworkProxySpec::from_config_and_constraints(
+                    codex_network_proxy::NetworkProxyConfig {
+                        enabled: true,
+                        allow_local_binding: Some(true),
+                        ..Default::default()
+                    },
+                    /*requirements*/ None,
+                    config.permissions.permission_profile(),
+                )
+                .expect("configure managed network"),
+            );
+        })
+        .build_with_auto_env(&server)
+        .await?;
+    let thread = &test.codex;
+    let selection = thread
+        .environment_selections()
+        .await
+        .into_iter()
+        .next()
+        .context("local environment")?;
+    let mut config = environment_config_for_selection(&test.config, &selection);
+    config.environment_hooks = serde_json::from_value(json!({
+        "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "echo ran"}]}]
+    }))?;
+    thread.environment_ready(&selection, config).await?;
+    thread
+        .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
+            text: "run the local hook".to_string(),
+            text_elements: Vec::new(),
+        }]))
+        .await?;
+    let run = wait_for_event_match(thread, |event| match event {
+        EventMsg::HookCompleted(event) => Some(event.run.clone()),
+        _ => None,
+    })
+    .await;
+    let entries: Vec<_> = run
+        .entries
+        .iter()
+        .map(|entry| entry.text.as_str())
+        .collect();
+    assert_eq!(
+        (run.status, entries),
+        (
+            HookRunStatus::Failed,
+            vec!["network policy requires an executor-hosted proxy"]
+        )
+    );
+    wait_for_event(thread, |event| matches!(event, EventMsg::TurnComplete(_))).await;
     Ok(())
 }
 
@@ -977,14 +1041,14 @@ async fn session_hooks_survive_turn_skill_discovery_failure() -> Result<()> {
     fixture
         .test
         .codex
-        .submit(Op::RequestPermissionsResponse {
-            id: request.call_id,
-            response: codex_protocol::request_permissions::RequestPermissionsResponse {
-                permissions: request.permissions,
+        .answer_permissions(
+            &request,
+            codex_protocol::request_permissions::RequestPermissionsResponse {
+                permissions: request.permissions.clone(),
                 scope: codex_protocol::request_permissions::PermissionGrantScope::Turn,
                 strict_auto_review: false,
             },
-        })
+        )
         .await?;
     wait_for_event(&fixture.test.codex, |event| {
         matches!(event, EventMsg::TurnComplete(_))
@@ -1070,9 +1134,9 @@ async fn executor_stop_hook_uses_plugin_policy_refreshed_during_turn() -> Result
     fixture
         .test
         .codex
-        .submit(Op::UserInputAnswer {
-            id: request.turn_id,
-            response: RequestUserInputResponse {
+        .answer_question(
+            &request,
+            RequestUserInputResponse {
                 answers: HashMap::from([(
                     "continue".to_string(),
                     RequestUserInputAnswer {
@@ -1080,7 +1144,7 @@ async fn executor_stop_hook_uses_plugin_policy_refreshed_during_turn() -> Result
                     },
                 )]),
             },
-        })
+        )
         .await?;
     wait_for_event(&fixture.test.codex, |event| {
         matches!(event, EventMsg::TurnComplete(_))

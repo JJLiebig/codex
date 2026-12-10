@@ -53,14 +53,14 @@ impl App {
         self.zoomed_thread = None;
         let parent = self.current_displayed_thread_id();
         let sidebar_parent = self.sidebar_parent();
-        let pane = self.sidebars.entry(sidebar_parent).or_default();
+        let pane = self.threads.sidebars.entry(sidebar_parent).or_default();
         pane.closing_chats.retain(|_, task| !task.is_finished());
         pane.show(SidebarContent::Chooser, PaneFocus::Sidebar);
         if pane.creation.is_none()
             && let Some(parent) = parent
         {
             if self.primary_thread_id == Some(parent) {
-                pane.sync_agent_rows(&self.agent_navigation);
+                pane.sync_agent_rows(&self.threads.agent_navigation);
                 if pane.agents.rows.iter().any(|agent| !agent.selectable) {
                     self.refresh_agent_picker_threads(server, parent);
                 }
@@ -85,7 +85,7 @@ impl App {
         if !server.can_list_saved_side_chats(parent) {
             return;
         }
-        let pane = self.sidebars.entry(Some(parent)).or_default();
+        let pane = self.threads.sidebars.entry(Some(parent)).or_default();
         if let Discovery::Loading {
             backend_id,
             cycle: pending,
@@ -195,7 +195,7 @@ impl App {
                 if tab == SidebarTab::Subagents
                     && let Some(agent) = self.sidebar().and_then(|pane| pane.agents.detail)
                 {
-                    self.side_companions.remove(&agent);
+                    self.threads.side_companions.remove(&agent);
                 }
                 let pane = self.sidebar_mut();
                 let active = match tab {
@@ -296,7 +296,8 @@ impl App {
                 if self.docked_agent().is_some_and(|(_, agent)| id == agent) {
                     Some(SidebarTab::Subagents)
                 } else {
-                    self.side_threads
+                    self.threads
+                        .side_threads
                         .contains_key(&id)
                         .then_some(SidebarTab::Chat(id))
                 }
@@ -446,8 +447,16 @@ impl App {
         {
             let result = self.select_agent_thread(tui, app_server, child).await;
             if result.is_ok() && self.current_displayed_thread_id() == Some(child) {
-                // The outgoing parent's view is still here until Park runs.
-                self.focus_current_parent_view(tui);
+                if let Some(parent) = previous_thread
+                    && let Some(view) = self.thread_views.get_including_voice_mut(
+                        self.thread_view_key(parent),
+                        &mut self.background_voice,
+                    )
+                {
+                    view.cancel_browsing(/*overlay*/ None);
+                    clear_transcript_interaction(&mut view.transcript_view, &view.transcript_cells);
+                }
+                self.cancel_pending_key_chord();
             }
             result
         } else if sidebar && child.is_none() {
@@ -500,17 +509,21 @@ impl App {
     }
 
     pub(super) fn focus_current_parent_view(&mut self, tui: &mut tui::Tui) {
-        if let Some(pane) = self.sidebars.get_mut(&self.sidebar_parent()) {
+        if let Some(pane) = self.threads.sidebars.get_mut(&self.sidebar_parent()) {
             pane.agents.pending_link = None;
         }
         self.cancel_transcript_browsing(tui);
-        clear_transcript_interaction(&mut self.transcript_view, &self.transcript_cells);
+        let thread_view = self.thread_views.current_mut();
+        clear_transcript_interaction(
+            &mut thread_view.transcript_view,
+            &thread_view.transcript_cells,
+        );
         self.cancel_pending_key_chord();
     }
 
     pub(super) async fn focus_returned_parent_composer(&mut self, parent: ThreadId) -> Result<()> {
         // Finish will restore this view. The live transcript still belongs to the child.
-        if let Some(companion) = self.side_companions.get_mut(&parent) {
+        if let Some(companion) = self.threads.side_companions.get_mut(&parent) {
             companion.view.set_highlight(/*index*/ None);
             clear_transcript_interaction(&mut companion.view, &companion.cells);
         }

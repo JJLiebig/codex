@@ -2,6 +2,7 @@ use crate::error_subtype::http_status_sub_error_type;
 use crate::plugin_bundle_archive::PluginBundleUnpackError;
 use crate::plugin_bundle_archive::unpack_plugin_bundle_tar_gz;
 use crate::remote::REMOTE_GLOBAL_MARKETPLACE_NAME;
+use crate::remote::RemotePluginScope;
 use crate::remote::RemotePluginServiceConfig;
 use crate::remote::prepare_signing_key_request;
 use crate::store::PluginInstallResult;
@@ -31,7 +32,11 @@ use url::Host;
 use url::Url;
 
 use codex_plugin_archive_verification::ArchiveVerificationFailure;
+pub use codex_plugin_archive_verification::PluginArchiveVerification;
+pub use codex_plugin_archive_verification::PluginInstallTelemetry;
+use codex_plugin_archive_verification::PluginReleaseId;
 use codex_plugin_archive_verification::RemotePluginArchiveDownload;
+pub use codex_plugin_archive_verification::with_archive_verification_telemetry;
 
 const REMOTE_PLUGIN_BUNDLE_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(60);
 const REMOTE_PLUGIN_BUNDLE_MAX_DOWNLOAD_BYTES: u64 = 100 * 1024 * 1024;
@@ -46,6 +51,7 @@ const TEST_ALLOW_LOOPBACK_HTTP_REMOTE_PLUGIN_BUNDLES_ENV: &str =
 pub struct ValidatedRemotePluginBundle {
     pub plugin_id: PluginId,
     pub plugin_version: String,
+    scope: RemotePluginScope,
     remote_plugin_id: String,
     app_manifest: Option<JsonValue>,
     bundle_download_url: String,
@@ -140,6 +146,7 @@ pub enum RemotePluginBundleInstallError {
     ArchiveVerification {
         plugin_id: String,
         plugin_version: String,
+        plugin_release_id: Option<PluginReleaseId>,
         #[source]
         source: ArchiveVerificationFailure,
     },
@@ -195,6 +202,7 @@ impl RemotePluginBundleInstallError {
 pub fn validate_remote_plugin_bundle(
     remote_plugin_id: &str,
     remote_marketplace_name: &str,
+    scope: RemotePluginScope,
     plugin_name: &str,
     release_version: Option<&str>,
     archive_download: &RemotePluginArchiveDownload,
@@ -250,6 +258,7 @@ pub fn validate_remote_plugin_bundle(
     Ok(ValidatedRemotePluginBundle {
         plugin_id,
         plugin_version,
+        scope,
         remote_plugin_id: remote_plugin_id.to_string(),
         app_manifest,
         bundle_download_url,
@@ -290,9 +299,9 @@ pub async fn download_and_install_remote_plugin_bundle(
     auth: Option<&CodexAuth>,
     codex_home: PathBuf,
     bundle: ValidatedRemotePluginBundle,
-) -> Result<PluginInstallResult, RemotePluginBundleInstallError> {
-    let bundle_bytes = download_remote_plugin_bundle(config, auth, &bundle).await?;
-    tokio::task::spawn_blocking(move || {
+) -> Result<(PluginInstallResult, PluginArchiveVerification), RemotePluginBundleInstallError> {
+    let (bundle_bytes, verification) = download_remote_plugin_bundle(config, auth, &bundle).await?;
+    let installed = tokio::task::spawn_blocking(move || {
         install_remote_plugin_bundle(codex_home, bundle, bundle_bytes)
     })
     .await
@@ -300,7 +309,8 @@ pub async fn download_and_install_remote_plugin_bundle(
         RemotePluginBundleInstallError::InvalidBundle(format!(
             "failed to join remote plugin bundle install task: {err}"
         ))
-    })?
+    })??;
+    Ok((installed, verification))
 }
 
 pub(crate) async fn download_and_extract_remote_plugin_bundle_to_path(
@@ -309,7 +319,7 @@ pub(crate) async fn download_and_extract_remote_plugin_bundle_to_path(
     bundle: ValidatedRemotePluginBundle,
     destination: AbsolutePathBuf,
 ) -> Result<AbsolutePathBuf, RemotePluginBundleInstallError> {
-    let bundle_bytes = download_remote_plugin_bundle(config, auth, &bundle).await?;
+    let (bundle_bytes, _) = download_remote_plugin_bundle(config, auth, &bundle).await?;
     tokio::task::spawn_blocking(move || {
         extract_remote_plugin_bundle_to_path(bundle, bundle_bytes, destination)
     })
@@ -325,27 +335,33 @@ pub(crate) async fn download_remote_plugin_bundle(
     config: &RemotePluginServiceConfig,
     auth: Option<&CodexAuth>,
     bundle: &ValidatedRemotePluginBundle,
-) -> Result<Vec<u8>, RemotePluginBundleInstallError> {
+) -> Result<(Vec<u8>, PluginArchiveVerification), RemotePluginBundleInstallError> {
     let bytes = download_remote_plugin_bundle_with_limit(
         config,
         &bundle.bundle_download_url,
         /*max_bytes*/ REMOTE_PLUGIN_BUNDLE_MAX_DOWNLOAD_BYTES,
     )
     .await?;
+    let plugin_scope = match bundle.scope {
+        RemotePluginScope::Global => "marketplace",
+        RemotePluginScope::Workspace => "workspace",
+        RemotePluginScope::User => "user",
+    };
     bundle
         .archive_download
         .verify(
             bytes,
+            plugin_scope,
             &config.chatgpt_base_url,
             &config.signing_key_cache,
             |url| prepare_signing_key_request(config, url, auth),
         )
         .await
-        .map(|(bytes, _)| bytes)
         .map_err(
             |source| RemotePluginBundleInstallError::ArchiveVerification {
                 plugin_id: bundle.plugin_id.as_key(),
                 plugin_version: bundle.plugin_version.clone(),
+                plugin_release_id: bundle.archive_download.release_id().cloned(),
                 source,
             },
         )
@@ -734,6 +750,7 @@ mod tests {
         let bundle = validate_remote_plugin_bundle(
             REMOTE_PLUGIN_ID,
             "openai-curated-remote",
+            RemotePluginScope::Global,
             "linear",
             Some("1.2.3"),
             &archive_download("https://example.com/linear.tar.gz?sig=signed-token"),
@@ -756,6 +773,7 @@ mod tests {
         let err = validate_remote_plugin_bundle(
             REMOTE_PLUGIN_ID,
             "openai-curated-remote",
+            RemotePluginScope::Global,
             "linear",
             /*release_version*/ None,
             &archive_download("https://example.com/linear.tar.gz"),
@@ -774,6 +792,7 @@ mod tests {
         let err = validate_remote_plugin_bundle(
             REMOTE_PLUGIN_ID,
             "openai-curated-remote",
+            RemotePluginScope::Global,
             "linear",
             Some("../1.2.3"),
             &archive_download("https://example.com/linear.tar.gz"),
@@ -792,6 +811,7 @@ mod tests {
         let err = validate_remote_plugin_bundle(
             REMOTE_PLUGIN_ID,
             "openai-curated-remote",
+            RemotePluginScope::Global,
             "linear",
             Some("1.2.3"),
             &RemotePluginArchiveDownload::default(),
@@ -810,6 +830,7 @@ mod tests {
         let err = validate_remote_plugin_bundle(
             REMOTE_PLUGIN_ID,
             "openai-curated-remote",
+            RemotePluginScope::Global,
             "linear",
             Some("1.2.3"),
             &archive_download("http://example.com/linear.tar.gz"),
@@ -941,6 +962,7 @@ mod tests {
         let bundle = validate_remote_plugin_bundle(
             REMOTE_PLUGIN_ID,
             "workspace-shared-with-me",
+            RemotePluginScope::Workspace,
             "linear",
             Some("backend-version"),
             &archive_download("https://example.com/linear.tar.gz"),
@@ -1126,6 +1148,7 @@ mod tests {
         validate_remote_plugin_bundle(
             REMOTE_PLUGIN_ID,
             "openai-curated-remote",
+            RemotePluginScope::Global,
             "linear",
             Some("1.2.3"),
             &archive_download("https://example.com/linear.tar.gz"),

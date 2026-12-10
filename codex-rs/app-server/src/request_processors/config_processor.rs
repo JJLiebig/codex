@@ -525,7 +525,9 @@ pub(crate) fn map_requirements_to_api(
         .or_else(|| requirements.network.clone());
 
     Some(ConfigRequirements {
+        allow_local: requirements.local_allowed(),
         model_provider: requirements.model_provider,
+        allowed_model_providers: requirements.allowed_model_providers,
         model_providers: requirements.model_providers.map(|providers| {
             providers
                 .into_iter()

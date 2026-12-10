@@ -1,3 +1,4 @@
+#[cfg(windows)]
 pub(super) mod native_windows_input;
 mod viewport;
 

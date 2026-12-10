@@ -54,12 +54,23 @@ pub enum CloudOperation {
     SubmitUserMessage(Box<TurnStartParams>),
     /// Apply the result of a name write that already succeeded outside the command queue.
     ThreadNameSaved(ThreadSetNameParams),
+    ProbeRestoredTurn {
+        thread_id: String,
+        cursor: Option<String>,
+        timeout: Duration,
+        refresh: oneshot::Receiver<()>,
+    },
+    /// Navigation may release this attachment only if it has no live turn.
+    UnsubscribeIfIdle {
+        thread_id: String,
+        identified: oneshot::Sender<String>,
+    },
     ResumeDisconnectedThread {
         thread_id: String,
         require_history: bool,
         timeout: Duration,
         dispatched: oneshot::Sender<()>,
-        release: oneshot::Receiver<oneshot::Sender<io::Result<()>>>,
+        release: oneshot::Receiver<(oneshot::Sender<io::Result<()>>, Option<String>)>,
     },
     Notify(ClientNotification),
     Resolve {
@@ -92,15 +103,18 @@ pub struct CloudCommand {
 /// Allows the worker to install a held stream after the caller reads its history.
 /// Dropping the token cancels that replacement.
 pub struct CloudRecoveryRelease {
-    release: oneshot::Sender<oneshot::Sender<io::Result<()>>>,
+    release: oneshot::Sender<(oneshot::Sender<io::Result<()>>, Option<String>)>,
     timeout: Duration,
 }
 
 impl CloudRecoveryRelease {
-    pub async fn install(self) -> io::Result<()> {
+    /// A replacement may receive the restored turn's terminal header after missing its final item.
+    pub async fn install(self, restored_turn_id: Option<String>) -> io::Result<()> {
         let (ack, mut installed) = oneshot::channel();
         let closed = || io::Error::new(io::ErrorKind::BrokenPipe, "Cloud reconnection expired.");
-        self.release.send(ack).map_err(|_| closed())?;
+        self.release
+            .send((ack, restored_turn_id))
+            .map_err(|_| closed())?;
         let response = match tokio::time::timeout(self.timeout, &mut installed).await {
             Ok(result) => return result.map_err(|_| closed())?,
             Err(_) => {
@@ -122,12 +136,18 @@ pub(super) enum IdleReconnect {
     CaughtUp(Arc<str>),
 }
 
+/// The scoped worker retired while a direct history read was outstanding.
+#[derive(Debug, thiserror::Error)]
+#[error("Prepared Cloud resume ended.")]
+pub struct PreparedResumeEnded;
+
 #[derive(Clone)]
 pub struct CloudRequestHandle {
     pub(super) reconnect: tokio::sync::watch::Sender<IdleReconnect>,
     pub(super) attached: Arc<AtomicBool>,
     commands: mpsc::Sender<CloudCommand>,
     native: Option<Arc<codex_cloud_client::Client>>,
+    prepared_turns: Option<(Arc<str>, Arc<codex_cloud_client::Client>)>,
     title_client: Option<Arc<CloudTitleClient>>,
 }
 
@@ -216,6 +236,7 @@ impl CloudClient {
                     reconnect: Default::default(),
                     attached: Default::default(),
                     native: native.map(Arc::new),
+                    prepared_turns: None,
                     title_client: title_client.map(Arc::new),
                 },
                 events: event_receiver,
@@ -307,6 +328,24 @@ impl CloudRequestHandle {
         client.generate(model, effort, prompt, schema).await
     }
 
+    /// Read metadata for paged history independently of the active attachment.
+    pub async fn read_native_thread_for_viewing(
+        &self,
+        thread_id: &str,
+    ) -> Option<color_eyre::Result<codex_app_server_protocol::Thread>> {
+        let client = self.native.as_ref()?;
+        Some(
+            async {
+                let mut thread = client.read_thread(thread_id).await?;
+                crate::cloud_backend::use_paginated_history(&mut thread);
+                serde_json::from_value(serde_json::to_value(thread)?).map_err(|_| {
+                    color_eyre::eyre::eyre!("The cloud returned unsupported conversation metadata.")
+                })
+            }
+            .await,
+        )
+    }
+
     /// Read the saved title even when another Cloud conversation owns the attachment.
     pub async fn read_native_thread_name(
         &self,
@@ -344,6 +383,40 @@ impl CloudRequestHandle {
             }
             false
         })
+    }
+
+    /// Probe saved turn headers under the installed attachment's login.
+    /// If this turn has finished, the caller may signal an ordered recovery of
+    /// its saved items. Replacing the attachment invalidates that signal.
+    pub async fn probe_restored_turn(
+        &self,
+        thread_id: String,
+        turn_id: &str,
+        timeout: Duration,
+    ) -> Result<Option<oneshot::Sender<()>>, TypedRequestError> {
+        let mut cursor = None;
+        let mut visited = std::collections::HashSet::new();
+        loop {
+            let (refresh, receive) = oneshot::channel();
+            let response = self
+                .send(CloudOperation::ProbeRestoredTurn {
+                    thread_id: thread_id.clone(),
+                    cursor,
+                    timeout,
+                    refresh: receive,
+                })
+                .await;
+            let page: codex_app_server_protocol::TurnsPage =
+                crate::decode_typed_response("thread/turns/list", response)?;
+            if let Some(turn) = page.data.iter().find(|turn| turn.id == turn_id) {
+                let finished = turn.status != codex_app_server_protocol::TurnStatus::InProgress;
+                return Ok(finished.then_some(refresh));
+            }
+            let Some(next) = page.next_cursor.filter(|next| visited.insert(next.clone())) else {
+                return Ok(None);
+            };
+            cursor = Some(next);
+        }
     }
 
     pub async fn resume_disconnected_thread(
@@ -467,6 +540,10 @@ impl CloudRequestHandle {
         request_id: RequestId,
         params: codex_app_server_protocol::ThreadResumeParams,
     ) -> Result<(codex_app_server_protocol::ThreadResumeResponse, Self), TypedRequestError> {
+        let prepared_turns = self
+            .native
+            .as_ref()
+            .map(|client| (Arc::from(params.thread_id.as_str()), Arc::clone(client)));
         let (commands, history) = mpsc::channel(/*capacity*/ 1);
         let response = self
             .send(CloudOperation::PrepareThreadResume {
@@ -483,15 +560,35 @@ impl CloudRequestHandle {
                 reconnect: self.reconnect.clone(),
                 attached: self.attached.clone(),
                 native: None,
+                prepared_turns,
                 title_client: None,
             },
         ))
     }
 
-    /// Installs the prepared attachment on the worker before its next ordinary command.
-    pub async fn commit_prepared_resume(&self) -> Result<(), TypedRequestError> {
+    /// Installs the prepared attachment and reports whether its existing reply stream continued.
+    pub async fn commit_prepared_resume(&self) -> Result<bool, TypedRequestError> {
         let response = self.send(CloudOperation::CommitPreparedResume).await;
-        crate::decode_typed_response("thread/resume", response)
+        let reused: Option<bool> = crate::decode_typed_response("thread/resume", response)?;
+        Ok(reused.unwrap_or_default())
+    }
+
+    /// Returns a receiver when navigation retains the attachment. It identifies the
+    /// live turn as soon as known, or closes if the attachment is released first.
+    pub async fn unsubscribe_if_idle(
+        &self,
+        thread_id: String,
+    ) -> io::Result<Option<oneshot::Receiver<String>>> {
+        let (identified, receiver) = oneshot::channel();
+        let value = self
+            .send(CloudOperation::UnsubscribeIfIdle {
+                thread_id,
+                identified,
+            })
+            .await?
+            .map_err(|error| io::Error::other(error.message))?;
+        let retained: Option<bool> = serde_json::from_value(value).map_err(io::Error::other)?;
+        Ok(retained.unwrap_or_default().then_some(receiver))
     }
 
     async fn send(&self, operation: CloudOperation) -> io::Result<RequestResult> {
@@ -519,6 +616,19 @@ impl CloudRequestHandle {
     }
 
     pub(crate) async fn request(&self, request: ClientRequest) -> io::Result<RequestResult> {
+        // Prepared turn metadata is stateless. Read it alongside the worker's item
+        // page, which owns partial-history warnings. Retiring the scope cancels the read.
+        if let (Some((id, client)), ClientRequest::ThreadTurnsList { params, .. }) =
+            (&self.prepared_turns, &request)
+            && params.thread_id == id.as_ref()
+        {
+            return tokio::select! {
+                biased;
+                () = self.commands.closed() => Err(io::Error::other(PreparedResumeEnded)),
+                page = Box::pin(crate::cloud_backend::list_turns(client, params.clone())) =>
+                    Ok(crate::cloud_backend::request_result(page)),
+            };
+        }
         // Catalog reads must not occupy the serialized send and attachment lane.
         if let (Some(catalog), ClientRequest::ModelList { params, .. }) = (&self.native, &request) {
             // Keep the catalog HTTP state out of the shared request future.

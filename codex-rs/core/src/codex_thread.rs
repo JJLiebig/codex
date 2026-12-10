@@ -33,6 +33,7 @@ use codex_otel::SessionTelemetry;
 use codex_otel::current_span_w3c_trace_context;
 use codex_protocol::RequestCountry;
 use codex_protocol::ThreadId;
+use codex_protocol::ToolName;
 use codex_protocol::config_types::ApprovalsReviewer;
 use codex_protocol::config_types::CollaborationMode;
 use codex_protocol::config_types::Personality;
@@ -174,19 +175,25 @@ impl ThreadConfigSnapshot {
         &self.environments.environments
     }
 
-    /// Whether the primary environment has resolved configuration, if one is selected.
-    pub fn is_primary_environment_configured(&self) -> bool {
-        self.environment_selections()
-            .first()
-            .is_none_or(|selection| {
-                matches!(
-                    selection.config,
-                    EnvironmentConfigState::FromThread | EnvironmentConfigState::Ready(_)
-                )
-            })
+    /// Whether every selected environment has resolved configuration.
+    pub fn are_environments_configured(&self) -> bool {
+        self.environment_selections().iter().all(|selection| {
+            matches!(
+                selection.config,
+                EnvironmentConfigState::FromThread | EnvironmentConfigState::Ready(_)
+            )
+        })
     }
 
     pub fn sandbox_policy(&self) -> SandboxPolicy {
+        if let [environment] = self.environment_selections()
+            && environment.environment_id != codex_exec_server::LOCAL_ENVIRONMENT_ID
+        {
+            return codex_protocol::permissions::remote_compatibility_sandbox_policy(
+                &self.permission_profile,
+                self.cwd().as_path(),
+            );
+        }
         codex_sandboxing::compatibility_sandbox_policy_for_permission_profile(
             &self.permission_profile,
             self.cwd().as_path(),
@@ -455,6 +462,12 @@ impl CodexThread {
         invocation: &crate::ToolInvocationContext,
     ) -> Result<crate::PreparedChildContext, crate::ThreadSpawnError> {
         crate::agent::host::prepare(self, invocation).await
+    }
+
+    /// The tool allowlist captured at startup, for hosts starting a child thread.
+    /// `None` leaves tool selection unrestricted by this policy. An empty list allows no tools.
+    pub fn allowed_tools(&self) -> Option<&[ToolName]> {
+        self.session.tool_policy.allowed_tools.as_deref()
     }
 
     /// Returns extension-owned data attached to this thread runtime.
@@ -742,7 +755,7 @@ impl CodexThread {
     /// Starts a new internal continuation turn when idle, including in Plan mode.
     /// Rejects if a newer task has started, even if it has already finished.
     /// Supply an internal response item, or empty input to wake on a result already
-    /// saved in history. An empty wake inherits the preceding turn's attribution
+    /// saved in history. An empty wake inherits the preceding turn's lineage
     /// and adds no message or user authorization.
     pub async fn continue_turn_if_idle(
         &self,
@@ -1403,7 +1416,7 @@ impl CodexThread {
         Ok(self
             .session
             .inject_client_response_items(items, &turn_context)
-            .await)
+            .await?)
     }
 
     pub fn rollout_path(&self) -> Option<PathBuf> {
@@ -1893,6 +1906,15 @@ impl CodexThread {
         meta: Option<serde_json::Value>,
     ) -> anyhow::Result<CallToolResult> {
         self.session.refresh_mcp_if_dirty().await;
+        if crate::search_mcp::can_route_to_web_run(
+            server,
+            tool,
+            meta.as_ref()
+                .and_then(serde_json::Value::as_object)
+                .and_then(crate::search_mcp::request_resource_uri),
+        ) {
+            crate::search_mcp::check_raw_web_run(&self.session).await?;
+        }
         self.session
             .services
             .mcp_runtime

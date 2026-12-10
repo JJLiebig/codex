@@ -36,6 +36,8 @@ use tokio_stream::wrappers::WatchStream;
 use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
 
 use super::TuiEvent;
+#[cfg(unix)]
+use super::palette_source::PaletteSource;
 use super::size_monitor::SizeMonitor;
 
 /// Result type produced by an event source.
@@ -54,17 +56,45 @@ pub trait EventSource: Send + 'static {
 pub struct EventBroker<S: EventSource = CrosstermEventSource> {
     state: Mutex<BrokerInput<S>>,
     resume_events_tx: watch::Sender<()>,
+    #[cfg(unix)]
+    suspend_handoff_timed_out: AtomicBool,
     pub(super) size_monitor: Option<SizeMonitor>,
 }
 
 struct BrokerInput<S: EventSource> {
     source: EventBrokerState<S>,
+    #[cfg(unix)]
+    palette: Option<PaletteSource>,
     // The first non-drag report (or end of input) belongs to the next poll, even
     // if a different stream takes over the shared terminal.
-    lookahead: Poll<Option<EventResult>>,
+    lookahead: Lookahead,
     // Deliver focus changes captured during a thread transition before newer input.
     pending_focus: VecDeque<Event>,
     drain_failed: bool,
+}
+
+type Lookahead = Poll<Option<EventResult>>;
+
+impl<S: EventSource> BrokerInput<S> {
+    fn discard_lookahead(&mut self) {
+        if let Poll::Ready(Some(Ok(event @ (Event::FocusGained | Event::FocusLost)))) =
+            std::mem::replace(&mut self.lookahead, Poll::Pending)
+        {
+            self.pending_focus.push_back(event);
+        }
+    }
+}
+
+impl<S: EventSource + Default + Unpin> BrokerInput<S> {
+    fn active(&mut self) -> Option<(&mut (dyn EventSource + Unpin), &mut Lookahead)> {
+        #[cfg(unix)]
+        if !matches!(self.source, EventBrokerState::Paused)
+            && let Some(palette) = &mut self.palette
+        {
+            return Some((palette, &mut self.lookahead));
+        }
+        Some((self.source.active_event_source_mut()?, &mut self.lookahead))
+    }
 }
 
 /// Tracks state of underlying [`EventSource`].
@@ -97,17 +127,25 @@ impl<S: EventSource + Default> EventBroker<S> {
         Self {
             state: Mutex::new(BrokerInput {
                 source: EventBrokerState::Start,
+                #[cfg(unix)]
+                palette: None,
                 pending_focus: VecDeque::new(),
                 lookahead: Poll::Pending,
                 drain_failed: false,
             }),
             resume_events_tx,
+            #[cfg(unix)]
+            suspend_handoff_timed_out: AtomicBool::new(false),
             size_monitor: None,
         }
     }
 
     /// Drop the underlying event source
     pub fn pause_events(&self) {
+        self.pause().discard_lookahead();
+    }
+
+    fn pause(&self) -> std::sync::MutexGuard<'_, BrokerInput<S>> {
         if let Some(monitor) = &self.size_monitor {
             monitor.set_active(/*active*/ false);
         }
@@ -116,12 +154,30 @@ impl<S: EventSource + Default> EventBroker<S> {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.source = EventBrokerState::Paused;
-        // Only focus reports survive an input boundary.
-        if let Poll::Ready(Some(Ok(event @ (Event::FocusGained | Event::FocusLost)))) =
-            std::mem::replace(&mut state.lookahead, Poll::Pending)
-        {
-            state.pending_focus.push_back(event);
+        #[cfg(unix)]
+        if let Some(palette) = &mut state.palette {
+            palette.pause();
         }
+        state
+    }
+
+    pub(super) fn pause_for_handoff(
+        &self,
+        #[cfg(windows)] handoff: super::TerminalHandoff,
+    ) -> std::io::Result<()> {
+        let mut state = self.pause();
+        #[cfg(windows)]
+        super::windows_console::prepare_input_handoff(handoff)?;
+        #[cfg(unix)]
+        if let Some(palette) = &mut state.palette {
+            palette.handoff(crate::terminal_probe::DEFAULT_TIMEOUT)?;
+            // A key decoded while waiting for the marker belongs to the old
+            // screen. In particular, Enter must never submit the edited draft.
+            // On timeout the caller resumes with those keys still available.
+            crossterm::event::discard_buffered_input()?;
+        }
+        state.discard_lookahead();
+        Ok(())
     }
 
     /// Called with the event source paused. A terminal error must not expose stale keys.
@@ -159,10 +215,63 @@ impl<S: EventSource + Default> EventBroker<S> {
     }
 }
 
+#[cfg(windows)]
+impl EventBroker {
+    /// Dropping the source would lose keys held by the TUI decoder or in lookahead.
+    pub(super) fn has_pending_windows_input(&self) -> bool {
+        let input = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        input.lookahead.is_ready()
+            || !input.pending_focus.is_empty()
+            || matches!(&input.source, EventBrokerState::Running(source) if source.events.has_buffered_input())
+    }
+}
+
+#[cfg(unix)]
+impl EventBroker {
+    pub(crate) const SUSPEND_TIMEOUT_MESSAGE: &'static str =
+        "Press Ctrl+Z to retry. Timed out waiting for terminal color reports.";
+
+    pub(crate) fn take_suspend_timeout_message(&self) -> Option<&'static str> {
+        self.suspend_handoff_timed_out
+            .swap(false, Ordering::Relaxed)
+            .then_some(Self::SUSPEND_TIMEOUT_MESSAGE)
+    }
+
+    pub(super) fn wait_for_exit_reports(&self, mouse_was_active: bool) -> std::io::Result<()> {
+        let palette = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .palette
+            .take();
+        match palette {
+            // Reuse the numbered marker after an earlier handoff timed out.
+            Some(mut palette) => palette.handoff(std::time::Duration::from_secs(/*secs*/ 2)),
+            None => crate::terminal_probe::wait_for_exit_reports(mouse_was_active),
+        }
+    }
+
+    pub(super) fn enable_palette_source(&self, frames: super::FrameRequester) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.palette.is_none() {
+            if matches!(state.source, EventBrokerState::Running(_)) {
+                state.source = EventBrokerState::Start;
+            }
+            state.palette = Some(PaletteSource::new(frames));
+        }
+    }
+}
+
 /// Real crossterm-backed event source.
 pub struct CrosstermEventSource {
     #[cfg(not(windows))]
-    events: super::codex_plus_plus::native_windows_input::OwnedEventStream,
+    events: crossterm::event::EventStream,
     #[cfg(windows)]
     events: super::windows_key_sequence::WindowsKeySequence<
         super::codex_plus_plus::native_windows_input::OwnedEventStream,
@@ -171,12 +280,13 @@ pub struct CrosstermEventSource {
 
 impl Default for CrosstermEventSource {
     fn default() -> Self {
-        let events = super::codex_plus_plus::native_windows_input::OwnedEventStream::default();
         Self {
             #[cfg(not(windows))]
-            events,
+            events: crossterm::event::EventStream::new(),
             #[cfg(windows)]
-            events: super::windows_key_sequence::WindowsKeySequence::new(events),
+            events: super::windows_key_sequence::WindowsKeySequence::new(
+                super::codex_plus_plus::native_windows_input::OwnedEventStream::default(),
+            ),
         }
     }
 }
@@ -263,10 +373,7 @@ impl<S: EventSource + Default + Unpin> TuiEventStream<S> {
                         return Poll::Ready(self.map_crossterm_event(event));
                     }
                 }
-                let BrokerInput {
-                    source, lookahead, ..
-                } = &mut *state;
-                let events = match source.active_event_source_mut() {
+                let (events, lookahead) = match state.active() {
                     Some(events) => events,
                     None => {
                         drop(state);
@@ -299,6 +406,13 @@ impl<S: EventSource + Default + Unpin> TuiEventStream<S> {
                                 }
                             }
                         }
+                        #[cfg(unix)]
+                        if matches!(event, Event::FocusGained)
+                            && !self.terminal_focused.load(Ordering::Relaxed)
+                            && let Some(palette) = &mut state.palette
+                        {
+                            palette.request_refresh();
+                        }
                         Some(event)
                     }
                     Poll::Ready(Some(Err(_))) | Poll::Ready(None) => {
@@ -320,6 +434,15 @@ impl<S: EventSource + Default + Unpin> TuiEventStream<S> {
             if let Some(mapped) = poll_result.and_then(|event| self.map_crossterm_event(event)) {
                 return Poll::Ready(Some(mapped));
             }
+        }
+    }
+
+    /// Await a frame without consuming input during a pending terminal handoff.
+    pub(crate) async fn next_event(&mut self, draw_only: bool) -> Option<TuiEvent> {
+        if draw_only {
+            std::future::poll_fn(|cx| self.poll_draw_event(cx)).await
+        } else {
+            tokio_stream::StreamExt::next(self).await
         }
     }
 
@@ -347,10 +470,17 @@ impl<S: EventSource + Default + Unpin> TuiEventStream<S> {
             Event::Key(key_event) => {
                 #[cfg(unix)]
                 if crate::tui::job_control::SUSPEND_KEY.is_press(key_event) {
-                    self.broker.pause_events();
-                    let suspend_result = self
-                        .suspend_context
-                        .suspend(&self.alt_screen_active, &mut self.dialog_status);
+                    let handoff = self.broker.pause_for_handoff();
+                    self.broker.suspend_handoff_timed_out.store(
+                        handoff
+                            .as_ref()
+                            .is_err_and(|err| err.kind() == std::io::ErrorKind::TimedOut),
+                        Ordering::Relaxed,
+                    );
+                    let suspend_result = handoff.and_then(|()| {
+                        self.suspend_context
+                            .suspend(&self.alt_screen_active, &mut self.dialog_status)
+                    });
                     self.broker.resume_events();
                     if let Err(err) = suspend_result {
                         tracing::warn!(
@@ -370,11 +500,10 @@ impl<S: EventSource + Default + Unpin> TuiEventStream<S> {
                 }
                 Some(TuiEvent::Resize(size))
             }
+            Event::CellSize(_, _) => None,
             Event::Paste(pasted) => Some(TuiEvent::Paste(pasted)),
             Event::FocusGained => {
                 self.terminal_focused.store(true, Ordering::Relaxed);
-                // Keep the startup-cached palette: querying terminal colors here blocks the
-                // input loop, and a direct probe would discard keys typed during the refresh.
                 Some(TuiEvent::FocusGained)
             }
             Event::FocusLost => {

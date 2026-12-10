@@ -1,11 +1,13 @@
 use super::*;
 use crate::tui::event_stream::CrosstermEventSource;
 use crate::tui::event_stream::EventSource;
+use crate::tui::windows_console::current_input_mode;
 use crossterm::event::Event;
 use crossterm::event::KeyCode;
 use crossterm::event::KeyEvent;
 use crossterm::event::KeyModifiers;
 use pretty_assertions::assert_eq;
+use std::io::Result;
 use std::sync::Arc;
 use std::sync::mpsc;
 use std::task::Wake;
@@ -14,6 +16,8 @@ use std::thread;
 use std::time::Duration;
 use tokio::time::timeout;
 use windows_sys::Win32::Foundation::CloseHandle;
+use windows_sys::Win32::Foundation::HANDLE;
+use windows_sys::Win32::System::Console::ENABLE_VIRTUAL_TERMINAL_INPUT;
 use windows_sys::Win32::System::Console::FlushConsoleInputBuffer;
 use windows_sys::Win32::System::Console::GetNumberOfConsoleInputEvents;
 use windows_sys::Win32::System::Console::INPUT_RECORD;
@@ -23,6 +27,7 @@ use windows_sys::Win32::System::Console::KEY_EVENT_RECORD;
 use windows_sys::Win32::System::Console::KEY_EVENT_RECORD_0;
 use windows_sys::Win32::System::Console::LEFT_CTRL_PRESSED;
 use windows_sys::Win32::System::Console::ReadConsoleInputW;
+use windows_sys::Win32::System::Console::SetConsoleMode;
 use windows_sys::Win32::System::Console::WriteConsoleInputW;
 use windows_sys::Win32::System::IO::CancelSynchronousIo;
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
@@ -52,6 +57,13 @@ impl Drop for RestoreConsoleMode {
             FlushConsoleInputBuffer(self.handle);
         }
     }
+}
+
+fn set_windows_console_input_mode(handle: HANDLE, mode: u32) -> Result<()> {
+    if unsafe { SetConsoleMode(handle, mode) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 struct NoopWake;
@@ -108,7 +120,7 @@ fn poll_once(stream: &mut CrosstermEventSource) -> Poll<Option<Result<Event>>> {
 #[tokio::test(flavor = "current_thread")]
 #[serial_test::serial]
 async fn recovers_runtime_drift_and_keeps_native_keys_working() -> Result<()> {
-    let Some((handle, original_mode)) = windows_console_input_mode()? else {
+    let Some((handle, original_mode)) = current_input_mode() else {
         return Ok(());
     };
     let _restore = RestoreConsoleMode {
@@ -116,7 +128,7 @@ async fn recovers_runtime_drift_and_keeps_native_keys_working() -> Result<()> {
         mode: original_mode,
     };
     unsafe { FlushConsoleInputBuffer(handle) };
-    ensure_native_windows_input_mode()?;
+    ensure_input_mode()?;
 
     let mut stream = CrosstermEventSource::default();
     assert!(poll_once(&mut stream).is_pending());
@@ -143,7 +155,7 @@ async fn recovers_runtime_drift_and_keeps_native_keys_working() -> Result<()> {
     );
 
     assert!(poll_once(&mut stream).is_pending());
-    let (_, recovered_mode) = windows_console_input_mode()?.expect("console disappeared");
+    let (_, recovered_mode) = current_input_mode().expect("console disappeared");
     assert_eq!(recovered_mode & ENABLE_VIRTUAL_TERMINAL_INPUT, 0);
 
     let native_keys = [
@@ -185,7 +197,7 @@ async fn recovers_runtime_drift_and_keeps_native_keys_working() -> Result<()> {
     drop(stream);
     set_windows_console_input_mode(handle, original_mode | ENABLE_VIRTUAL_TERMINAL_INPUT)?;
     let resumed_stream = CrosstermEventSource::default();
-    let (_, resumed_mode) = windows_console_input_mode()?.expect("console disappeared");
+    let (_, resumed_mode) = current_input_mode().expect("console disappeared");
     assert_eq!(resumed_mode & ENABLE_VIRTUAL_TERMINAL_INPUT, 0);
     drop(resumed_stream);
     Ok(())
@@ -194,7 +206,7 @@ async fn recovers_runtime_drift_and_keeps_native_keys_working() -> Result<()> {
 #[test]
 #[serial_test::serial]
 fn recovery_does_not_wait_for_a_competing_reader() -> Result<()> {
-    let Some((handle, original_mode)) = windows_console_input_mode()? else {
+    let Some((handle, original_mode)) = current_input_mode() else {
         return Ok(());
     };
     let _restore = RestoreConsoleMode {

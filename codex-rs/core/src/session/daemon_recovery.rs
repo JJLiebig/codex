@@ -33,6 +33,7 @@ impl Session {
         let settings = context.next_step_settings.load();
         let environments = self.services.turn_environments.snapshot_now();
         // Remote identities/configuration are not persisted across daemon restarts.
+        // TODO(anp): Persist and restore the full selection when recovering interrupted turns.
         if environments.environments.len() != 1 {
             return None;
         }
@@ -43,6 +44,7 @@ impl Session {
         Some((
             context.sub_id.clone(),
             crate::TurnStartOptions {
+                client_turn_id: context.client_turn_id.clone(),
                 final_output_json_schema: context.final_output_json_schema.clone(),
                 service_tier: Some(settings.service_tier.clone().unwrap_or_else(|| {
                     codex_protocol::config_types::SERVICE_TIER_DEFAULT_REQUEST_VALUE.to_string()

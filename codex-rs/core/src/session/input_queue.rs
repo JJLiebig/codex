@@ -24,6 +24,9 @@ use tokio_util::task::AbortOnDropHandle;
 /// Host capture metadata belonging to one input, including steers within another turn.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserInputMetadata {
+    /// Never restore a trusted live attachment from a persisted queue or caller metadata.
+    #[serde(skip)]
+    pub native_realtime_origin: codex_extension_api::NativeRealtimeOrigin,
     /// Private extension data carried with this queued input through completion.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extension_data: BTreeMap<String, serde_json::Value>,
@@ -457,6 +460,7 @@ impl InputQueue {
         // Pending mail can own extension attachments whose destructors need the lock released.
         let pending_input = {
             let mut turn_state = active_turn.turn_state.lock().await;
+            active_turn.prompts.clear();
             turn_state.clear_pending_waiters();
             std::mem::take(&mut turn_state.pending_input)
         };
@@ -466,9 +470,7 @@ impl InputQueue {
             .items
             .into_iter()
             .filter_map(|entry| match entry.input {
-                TurnInput::InterAgentCommunication(message) if message.is_terminal_result() => {
-                    Some(message)
-                }
+                TurnInput::InterAgentCommunication(message) => message.into_unread_result(),
                 _ => None,
             })
             .collect();

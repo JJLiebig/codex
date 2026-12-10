@@ -40,12 +40,19 @@ impl App {
         &mut self,
         thread_id: ThreadId,
     ) -> Option<&mut ChatWidget> {
+        let widget = self.submission_widget(Some(thread_id));
+        (widget.thread_id() == Some(thread_id)).then_some(widget)
+    }
+
+    /// A background voice call submits its own commands without changing the selection.
+    pub(super) fn submission_widget(&mut self, voice_thread: Option<ThreadId>) -> &mut ChatWidget {
         if let Some(owner) = self.background_voice.as_deref_mut()
-            && owner.thread_id() == Some(thread_id)
+            && voice_thread.is_some()
+            && owner.thread_id() == voice_thread
         {
-            return Some(owner);
+            return owner;
         }
-        (self.chat_widget.thread_id() == Some(thread_id)).then_some(&mut self.chat_widget)
+        &mut self.thread_views.current_mut().chat_widget
     }
 
     pub(super) async fn control_voice(&mut self, control: VoiceControl) {
@@ -75,21 +82,24 @@ impl App {
             std::mem::swap(&mut self.chat_widget, &mut owner);
             self.retain_realtime_replay_state_before_replace();
             std::mem::swap(&mut self.chat_widget, &mut owner);
+            self.thread_views.keep_pending_voice_capture(owner);
         }
     }
 
     pub(super) fn restore_voice_owner_after_replay(&mut self) {
+        let thread_view = self.thread_views.current_mut();
         if let Some(mut owner) = self
             .background_voice
-            .take_if(|owner| owner.thread_id() == self.chat_widget.thread_id())
+            .take_if(|owner| owner.thread_id() == thread_view.chat_widget.thread_id())
         {
-            self.chat_widget.resume_background_voice(&mut owner);
+            thread_view.chat_widget.resume_background_voice(&mut owner);
         }
         if let Some((_, message)) = self
+            .threads
             .background_voice_error
-            .take_if(|(thread_id, _)| Some(*thread_id) == self.chat_widget.thread_id())
+            .take_if(|(thread_id, _)| Some(*thread_id) == thread_view.chat_widget.thread_id())
         {
-            self.chat_widget.add_error_message(message);
+            thread_view.chat_widget.add_error_message(message);
         }
     }
 
@@ -135,6 +145,7 @@ impl App {
             self.reconnect.cloud_resume = None;
         }
         let thread_ids: Vec<_> = self
+            .threads
             .thread_event_channels
             .iter()
             .filter(|(_, channel)| {
@@ -147,21 +158,36 @@ impl App {
         for thread_id in thread_ids {
             if self.voice_owner_thread_id() == Some(thread_id)
                 || destination == Some(thread_id)
-                || self.side_threads.contains_key(&thread_id)
+                || self.threads.side_threads.contains_key(&thread_id)
                 || self
-                    .agents_overview
+                    .threads
+                    .overview
                     .dispatched_requests
                     .contains_key(&thread_id)
-                || self.agents_overview.blank_sessions.contains_key(&thread_id)
+                || self
+                    .threads
+                    .overview
+                    .blank_sessions
+                    .contains_key(&thread_id)
             {
                 continue;
             }
             self.cancel_cloud_inventory_refresh(app_server).await;
-            if let Err(err) = app_server.thread_unsubscribe(thread_id).await {
-                tracing::warn!("failed to unsubscribe thread {thread_id}: {err}");
+            let detached = if destination.is_some() {
+                self.unsubscribe_idle_thread(app_server, thread_id).await
+            } else {
+                app_server
+                    .thread_unsubscribe(thread_id)
+                    .await
+                    .map(|()| true)
+            };
+            match detached {
+                Ok(false) => continue,
+                Ok(true) => {}
+                Err(err) => tracing::warn!("failed to unsubscribe thread {thread_id}: {err}"),
             }
             self.abort_thread_event_listener(thread_id);
-            self.pending_server_profiles.remove(&thread_id);
+            self.threads.pending_server_profiles.remove(&thread_id);
         }
     }
 }

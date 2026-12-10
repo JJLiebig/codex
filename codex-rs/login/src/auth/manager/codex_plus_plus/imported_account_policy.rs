@@ -8,21 +8,20 @@ use codex_http_client::NetworkPolicyDenied;
 use codex_model_provider_info::ModelProviderInfo;
 
 use super::super::AuthManager;
-use super::super::WorkspaceRoutingSession;
 
 /// The provider retained by a running session across an imported account switch.
 pub struct ImportedAccountSessionProvider<'a> {
     pub id: &'a str,
     pub info: &'a ModelProviderInfo,
     pub cwd: &'a Path,
+    pub chatgpt_base_url: &'a str,
 }
 
 impl AuthManager {
     /// Waits for policy and binds the request to the account that obtained it.
     pub async fn prepare_imported_account_policy(
         &self,
-        session: Option<&WorkspaceRoutingSession>,
-        provider: &ModelProviderInfo,
+        session_provider: Option<ImportedAccountSessionProvider<'_>>,
     ) -> io::Result<Option<NetworkPolicy>> {
         let Some(resolver) = self.workspace_routing_resolver.get() else {
             return Ok(None);
@@ -36,11 +35,6 @@ impl AuthManager {
         let resolver = resolver
             .upgrade()
             .ok_or_else(|| io::Error::other(NetworkPolicyDenied::Unavailable))?;
-        let session_provider = session.map(|session| ImportedAccountSessionProvider {
-            id: &session.model_provider_id,
-            info: provider,
-            cwd: &session.cwd,
-        });
         resolver
             .refresh_imported_account_policy(revision, session_provider)
             .await?;

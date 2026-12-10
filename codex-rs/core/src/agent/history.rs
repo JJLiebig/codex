@@ -23,6 +23,7 @@ use crate::tasks::InterruptedTurnHistoryMarker;
 use crate::thread_manager::ThreadManagerState;
 use codex_context_fragments::set_annotated_content;
 use codex_context_fragments::to_annotated_content;
+use codex_features::Feature;
 use codex_history::CodexHarnessMetadata;
 use codex_history::InitialHistory;
 use codex_history::ResponseItemEnvelope;
@@ -231,7 +232,11 @@ impl LocalAgentRuntime {
                 retain_in_children: parent_metadata.retain_in_children,
                 retained_source: parent_metadata.retained_source,
                 history_truncation_token_limit: parent_metadata.history_truncation_token_limit,
+                tool_audio_budget_applied: parent_metadata.tool_audio_budget_applied,
                 image_replay_sources: parent_metadata.image_replay_sources,
+                file_audio_transcripts: parent_metadata.file_audio_transcripts,
+                inline_audio_transcripts: parent_metadata.inline_audio_transcripts,
+                omitted_tool_audio_transcripts: parent_metadata.omitted_tool_audio_transcripts,
                 inherited_user_message: true,
                 ..Default::default()
             });
@@ -282,7 +287,11 @@ fn keep_forked_rollout_item(item: &RolloutItem, preserve_context_baselines: bool
         // from the parent's durable baseline unless legacy compaction requires rebuilding it.
         RolloutItem::TurnContext(_) | RolloutItem::WorldState(_) => preserve_context_baselines,
         // Child threads inherit model context, not the parent's cumulative usage state.
-        RolloutItem::TokenUsageRecord(_) => false,
+        RolloutItem::TokenUsageRecord(_)
+        | RolloutItem::EventMsg {
+            event: EventMsg::RawResponseCompleted(_),
+            ..
+        } => false,
         RolloutItem::DynamicToolsUpdated { .. }
         | RolloutItem::Compacted(_)
         | RolloutItem::EventMsg { .. }
@@ -422,6 +431,8 @@ pub(super) async fn prepare_forked_history(
                 &parent_config.multi_agent_v2,
                 ResolvedMultiAgentMessages::for_roles(multi_agent_version, /*model*/ None),
                 !parent_config.update_plan_enabled,
+                /*subagent_limit*/ None,
+                parent_config.features.enabled(Feature::ConfigTools),
             );
             [parent_usage_hints.root, parent_usage_hints.subagent]
                 .into_iter()
@@ -568,6 +579,12 @@ pub(super) async fn prepare_forked_history(
                     &config.multi_agent_v2,
                     ResolvedMultiAgentMessages::for_roles(multi_agent_version, /*model*/ None),
                     !config.update_plan_enabled,
+                    parent_thread
+                        .session
+                        .services
+                        .local_agent_runtime
+                        .subagent_limit_override(),
+                    config.features.enabled(Feature::ConfigTools),
                 )
                 .subagent
             })

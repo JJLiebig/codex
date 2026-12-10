@@ -11,6 +11,7 @@ use std::collections::VecDeque;
 use std::ops::Deref;
 use std::path::PathBuf;
 
+use crate::bottom_pane::CommandPrefixHandling;
 use crate::bottom_pane::LocalImageAttachment;
 use crate::bottom_pane::MentionBinding;
 use crate::bottom_pane::QueuedInputAction;
@@ -63,6 +64,7 @@ pub(super) enum ShellEscapePolicy {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum UserMessageSource {
+    StartupPrompt,
     Prompt,
     DirectEnter,
     QuestionAnswer,
@@ -72,9 +74,27 @@ pub(super) enum UserMessageSource {
 /// Whether a recovered message can be submitted without risking a duplicate.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum MessageDelivery {
+    RestoreIfInterrupted(Vec<std::sync::Arc<str>>),
+    /// An admitted steer awaiting its echo. Esc on its turn may request a retry.
+    HeldSteer {
+        client_id: String,
+        turn_id: String,
+    },
+    /// Keep the receipt ID through handoff so a held echo can cancel an explicit retry.
+    RetrySteer {
+        client_id: String,
+        turn_id: String,
+        ready: bool,
+    },
+    AwaitingAttachment(Box<crate::app_command::AppCommand>),
     Unsent,
+    AwaitingDispatch(DispatchReceipt),
     Unconfirmed(Option<String>),
 }
+
+/// Shared with snapshots taken while the command is in the app mailbox. Dispatch
+/// records the client ID for reconciliation. Restoring the input first records None.
+pub(super) type DispatchReceipt = std::sync::Arc<std::sync::OnceLock<Option<String>>>;
 
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct QueuedUserMessage {
@@ -87,10 +107,33 @@ pub(super) struct QueuedUserMessage {
 }
 
 impl QueuedUserMessage {
+    pub(super) fn has_literal_prefix_on_recall(&self) -> bool {
+        match self.action {
+            QueuedInputAction::Literal => true,
+            QueuedInputAction::Plain => self.user_message.text.trim_start().starts_with('/'),
+            QueuedInputAction::ParseSlash | QueuedInputAction::RunShell => false,
+        }
+    }
+
+    pub(super) fn is_unconfirmed(&self) -> bool {
+        matches!(
+            self.delivery,
+            MessageDelivery::Unconfirmed(_)
+                | MessageDelivery::AwaitingDispatch(_)
+                | MessageDelivery::HeldSteer { .. }
+                | MessageDelivery::RetrySteer { ready: false, .. }
+        )
+    }
+
     pub(super) fn unconfirmed_user_message_id(&self) -> Option<&str> {
         match &self.delivery {
             MessageDelivery::Unconfirmed(id) => id.as_deref(),
-            MessageDelivery::Unsent => None,
+            MessageDelivery::AwaitingDispatch(receipt) => receipt.get()?.as_deref(),
+            MessageDelivery::HeldSteer { client_id, .. }
+            | MessageDelivery::RetrySteer { client_id, .. } => Some(client_id),
+            MessageDelivery::Unsent
+            | MessageDelivery::RestoreIfInterrupted(_)
+            | MessageDelivery::AwaitingAttachment(_) => None,
         }
     }
 
@@ -133,7 +176,7 @@ pub(super) enum QueueDrain {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub(super) struct ThreadComposerState {
     pub(super) text: String,
-    pub(super) shell_mode: Option<bool>,
+    pub(super) command_prefix: CommandPrefixHandling,
     pub(super) disconnected_command: Option<crate::bottom_pane::DisconnectedCommandState>,
     pub(super) local_images: Vec<LocalImageAttachment>,
     pub(super) remote_image_urls: Vec<String>,
@@ -222,6 +265,7 @@ pub(crate) struct PendingSteer {
     pub(crate) client_id: String,
     /// The admission identifies the turn whose interruption can discard this input.
     pub(super) admitted_turn_id: Option<String>,
+    pub(super) retry_on_interrupt: bool,
     pub(super) optimistically_rendered: bool,
     pub(super) user_message: UserMessage,
     pub(super) history_record: UserMessageHistoryRecord,
@@ -906,6 +950,6 @@ impl ThreadInputState {
     pub(crate) fn has_unconfirmed_messages(&self) -> bool {
         self.queued_user_messages
             .iter()
-            .any(|message| matches!(message.delivery, MessageDelivery::Unconfirmed(_)))
+            .any(QueuedUserMessage::is_unconfirmed)
     }
 }

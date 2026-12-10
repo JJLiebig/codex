@@ -2,6 +2,8 @@ use crate::guardian::GuardianApprovalRequest;
 use crate::guardian::new_guardian_review_id;
 use crate::guardian::preflight_guardian_action;
 use crate::guardian::review_pre_tool_use;
+use crate::session::session::Session;
+use crate::session::step_context::StepContext;
 use crate::shell::ShellType;
 use crate::tools::context::ToolInvocation;
 use crate::tools::context::ToolPayload;
@@ -77,13 +79,15 @@ impl PreToolUseApprovalReceipt {
 }
 
 pub(crate) fn review<'a>(
-    invocation: &'a ToolInvocation,
+    session: &'a Arc<Session>,
+    step_context: &'a Arc<StepContext>,
+    call_id: &'a str,
     payload: &'a PreToolUsePayload,
     reason: String,
-) -> BoxFuture<'a, Result<PreToolUseApprovalReceipt, String>> {
+) -> BoxFuture<'a, Result<(), String>> {
     Box::pin(async move {
         let request = GuardianApprovalRequest::PreToolUse {
-            id: invocation.call_id.to_string(),
+            id: call_id.to_string(),
             tool_name: payload.tool_name.name().to_string(),
             tool_input: payload.tool_input.clone(),
             execution_target: payload
@@ -92,7 +96,7 @@ pub(crate) fn review<'a>(
                 .map(|target| serde_json::json!(target)),
             reason,
             #[allow(deprecated)]
-            cwd: invocation.turn.cwd.clone(),
+            cwd: step_context.turn.cwd.clone(),
         };
         let action = preflight_guardian_action(&request).map_err(|_| {
             "The action could not be prepared for an exact automatic approval review. The tool call was blocked."
@@ -105,28 +109,17 @@ pub(crate) fn review<'a>(
             );
         }
         let review_id = new_guardian_review_id();
-        let decision = review_pre_tool_use(
-            Arc::clone(&invocation.session),
-            (&invocation.step_context).into(),
-            review_id,
-            request,
-        )
-        .await;
+        let decision =
+            review_pre_tool_use(Arc::clone(session), step_context.into(), review_id, request).await;
         match decision {
             ReviewDecision::Approved
             | ReviewDecision::ApprovedForSession
             | ReviewDecision::ApprovedExecpolicyAmendment { .. }
             | ReviewDecision::ApprovedMcpPolicyAmendment
-            | ReviewDecision::NetworkPolicyAmendment { .. } => {
-                Ok(PreToolUseApprovalReceipt::for_reviewed(
-                    invocation,
-                    payload.execution_target.clone(),
-                    /*reviewed_action_truncated*/ false,
-                ))
-            }
+            | ReviewDecision::NetworkPolicyAmendment { .. } => Ok(()),
             ReviewDecision::Denied { rejection } => Err(rejection),
             ReviewDecision::TimedOut => Err(codex_prompts::ResolvedModelMessages::from_model(
-                &invocation.step_context.settings.model_info,
+                &step_context.settings.model_info,
             )
             .auto_review()
             .timeout_instructions

@@ -1,4 +1,4 @@
-//! Native Windows console input ownership for the Codex++ TUI.
+//! Recover the negotiated Windows console input mode and drop stale events.
 
 use std::pin::Pin;
 use std::task::Context;
@@ -6,21 +6,20 @@ use std::task::Poll;
 
 use tokio_stream::Stream;
 
+use crate::tui::windows_console::ensure_input_mode;
+
 pub(in crate::tui) struct OwnedEventStream {
     inner: Option<crossterm::event::EventStream>,
-    #[cfg(windows)]
     discarding_stale_events: bool,
 }
 
 impl Default for OwnedEventStream {
     fn default() -> Self {
-        #[cfg(windows)]
-        if let Err(err) = ensure_native_windows_input_mode() {
-            tracing::warn!(error = %err, "failed to restore native Windows terminal input mode");
+        if let Err(err) = ensure_input_mode() {
+            tracing::warn!(error = %err, "failed to restore Windows terminal input mode");
         }
         Self {
             inner: Some(crossterm::event::EventStream::new()),
-            #[cfg(windows)]
             discarding_stale_events: false,
         }
     }
@@ -30,7 +29,9 @@ impl Stream for OwnedEventStream {
     type Item = std::io::Result<crossterm::event::Event>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        #[cfg(windows)]
+        if !self.discarding_stale_events && self.recover_runtime_drift() {
+            self.discarding_stale_events = true;
+        }
         let mut stale_event_budget = MAX_RECOVERY_DISCARDS_PER_POLL;
         loop {
             let result = Pin::new(
@@ -38,7 +39,6 @@ impl Stream for OwnedEventStream {
                     .get_or_insert_with(crossterm::event::EventStream::new),
             )
             .poll_next(cx);
-            #[cfg(windows)]
             if self.discarding_stale_events {
                 match &result {
                     Poll::Ready(Some(Ok(_))) => {
@@ -61,7 +61,7 @@ impl Stream for OwnedEventStream {
                     }
                 }
             }
-            #[cfg(windows)]
+            // EventStream can start its blocking reader before returning Pending.
             if self.recover_runtime_drift() {
                 match &result {
                     Poll::Ready(Some(Ok(_))) => {
@@ -81,10 +81,9 @@ impl Stream for OwnedEventStream {
     }
 }
 
-#[cfg(windows)]
 impl OwnedEventStream {
     fn recover_runtime_drift(&mut self) -> bool {
-        match ensure_native_windows_input_mode() {
+        match ensure_input_mode() {
             Ok(true) => {
                 self.inner.take();
                 super::super::flush_terminal_input_buffer();
@@ -93,95 +92,15 @@ impl OwnedEventStream {
             }
             Ok(false) => false,
             Err(err) => {
-                tracing::warn!(error = %err, "failed to recover native Windows terminal input mode");
+                tracing::warn!(error = %err, "failed to recover Windows terminal input mode");
                 false
             }
         }
     }
 }
 
-#[cfg(windows)]
-use std::io::Result;
-#[cfg(windows)]
-use std::sync::OnceLock;
-#[cfg(windows)]
-use windows_sys::Win32::Foundation::HANDLE;
-#[cfg(windows)]
-use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
-#[cfg(windows)]
-use windows_sys::Win32::System::Console::ENABLE_VIRTUAL_TERMINAL_INPUT;
-#[cfg(windows)]
-use windows_sys::Win32::System::Console::GetConsoleMode;
-#[cfg(windows)]
-use windows_sys::Win32::System::Console::GetStdHandle;
-#[cfg(windows)]
-use windows_sys::Win32::System::Console::STD_INPUT_HANDLE;
-#[cfg(windows)]
-use windows_sys::Win32::System::Console::SetConsoleMode;
-
-#[cfg(windows)]
-static ORIGINAL_VIRTUAL_TERMINAL_INPUT: OnceLock<bool> = OnceLock::new();
-
-#[cfg(windows)]
 const MAX_RECOVERY_DISCARDS_PER_POLL: usize = 32;
 
-#[cfg(windows)]
-pub(in crate::tui) fn ensure_native_windows_input_mode() -> Result<bool> {
-    let Some((handle, mode)) = windows_console_input_mode()? else {
-        return Ok(false);
-    };
-    ORIGINAL_VIRTUAL_TERMINAL_INPUT.get_or_init(|| mode & ENABLE_VIRTUAL_TERMINAL_INPUT != 0);
-
-    let native_mode = mode & !ENABLE_VIRTUAL_TERMINAL_INPUT;
-    if native_mode == mode {
-        return Ok(false);
-    }
-    set_windows_console_input_mode(handle, native_mode)?;
-    Ok(true)
-}
-
-#[cfg(windows)]
-pub(in crate::tui) fn restore_native_windows_input_mode() -> Result<()> {
-    let Some(originally_enabled) = ORIGINAL_VIRTUAL_TERMINAL_INPUT.get().copied() else {
-        return Ok(());
-    };
-    let Some((handle, mode)) = windows_console_input_mode()? else {
-        return Ok(());
-    };
-
-    let restored_mode = if originally_enabled {
-        mode | ENABLE_VIRTUAL_TERMINAL_INPUT
-    } else {
-        mode & !ENABLE_VIRTUAL_TERMINAL_INPUT
-    };
-    if restored_mode != mode {
-        set_windows_console_input_mode(handle, restored_mode)?;
-    }
-    Ok(())
-}
-
-#[cfg(windows)]
-fn windows_console_input_mode() -> Result<Option<(HANDLE, u32)>> {
-    let handle = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
-    if handle == INVALID_HANDLE_VALUE || handle.is_null() {
-        return Ok(None);
-    }
-
-    let mut mode = 0;
-    if unsafe { GetConsoleMode(handle, &mut mode) } == 0 {
-        return Ok(None);
-    }
-    Ok(Some((handle, mode)))
-}
-
-#[cfg(windows)]
-fn set_windows_console_input_mode(handle: HANDLE, mode: u32) -> Result<()> {
-    if unsafe { SetConsoleMode(handle, mode) } == 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-#[cfg(all(test, windows))]
+#[cfg(test)]
 #[path = "native_windows_input_tests.rs"]
 mod tests;

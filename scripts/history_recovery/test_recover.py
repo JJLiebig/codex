@@ -237,6 +237,7 @@ class RecoveryTests(unittest.TestCase):
             "UPDATE _sqlx_migrations SET success=0 WHERE version=8",
             "DELETE FROM _sqlx_migrations WHERE version=3",
             "UPDATE _sqlx_migrations SET version=10 WHERE version=9",
+            "INSERT INTO _sqlx_migrations SELECT 10,description,installed_on,success,checksum,execution_time FROM _sqlx_migrations WHERE version=9",
             "ALTER TABLE thread_turns ADD COLUMN unexpected TEXT",
             "ALTER TABLE thread_turns DROP COLUMN root_turn_id",
             "CREATE TRIGGER unexpected AFTER UPDATE ON _sqlx_migrations BEGIN DELETE FROM thread_items; END",
@@ -256,11 +257,12 @@ class RecoveryTests(unittest.TestCase):
                 before = self.path.read_bytes()
                 with self.assertRaises(recovery.Refused):
                     self.apply()
+                with self.assertRaises(recovery.Refused):
+                    recovery.classify(db, self.target, managed_windows=True)
                 self.assertEqual(self.path.read_bytes(), before)
                 db.close()
 
-    def test_managed_windows_recognizes_known_migration_nine_without_repair(self):
-        entry = self.target["managed_windows_migration"]
+    def test_managed_windows_recognizes_pinned_followup_migrations_without_repair(self):
         for newline, retained_attribution in (("lf", False), ("crlf", True)):
             with (
                 self.subTest(newline=newline),
@@ -273,29 +275,60 @@ class RecoveryTests(unittest.TestCase):
                 )
                 if retained_attribution:
                     self.apply()
-                db.executescript(entry["sql"])
+                for version, entry, corrupt_schema in (
+                    (
+                        9,
+                        self.target["managed_windows_migrations"][0],
+                        "DROP INDEX idx_thread_realtime_observed",
+                    ),
+                    (
+                        10,
+                        self.target["managed_windows_migrations"][1],
+                        "ALTER TABLE thread_turns DROP COLUMN client_turn_id",
+                    ),
+                ):
+                    with self.subTest(version=version):
+                        db.executescript(entry["sql"])
+                        db.execute(
+                            "INSERT INTO _sqlx_migrations VALUES (?,?,CURRENT_TIMESTAMP,1,?,1)",
+                            (
+                                version,
+                                recovery.description(entry),
+                                bytes.fromhex(entry[newline]),
+                            ),
+                        )
+                        before = self.path.read_bytes()
+                        with closing(recovery.connect(self.path, "ro")) as reader:
+                            self.assertEqual(
+                                recovery.classify(
+                                    reader, self.target, managed_windows=True
+                                ),
+                                ("canonical", []),
+                            )
+                        with self.assertRaisesRegex(
+                            recovery.Refused, "unknown migration 9"
+                        ):
+                            self.apply("canonical")
+                        self.assertEqual(self.path.read_bytes(), before)
+                        db.execute("BEGIN")
+                        db.execute(
+                            "UPDATE _sqlx_migrations SET checksum=x'00' WHERE version=?",
+                            (version,),
+                        )
+                        with self.assertRaisesRegex(recovery.Refused, "ledger entry"):
+                            recovery.classify(db, self.target, managed_windows=True)
+                        db.execute("ROLLBACK")
+                        db.execute("BEGIN")
+                        db.execute(corrupt_schema)
+                        with self.assertRaisesRegex(
+                            recovery.Refused, "schema does not match"
+                        ):
+                            recovery.classify(db, self.target, managed_windows=True)
+                        db.execute("ROLLBACK")
                 db.execute(
-                    "INSERT INTO _sqlx_migrations VALUES (9,?,CURRENT_TIMESTAMP,1,?,1)",
-                    (recovery.description(entry), bytes.fromhex(entry[newline])),
+                    "INSERT INTO _sqlx_migrations SELECT 11,description,installed_on,success,checksum,execution_time FROM _sqlx_migrations WHERE version=10"
                 )
-                before = self.path.read_bytes()
-                with closing(recovery.connect(self.path, "ro")) as reader:
-                    self.assertEqual(
-                        recovery.classify(reader, self.target, managed_windows=True),
-                        ("canonical", []),
-                    )
-                with self.assertRaisesRegex(recovery.Refused, "unknown migration 9"):
-                    self.apply("canonical")
-                self.assertEqual(self.path.read_bytes(), before)
-                db.execute("UPDATE _sqlx_migrations SET checksum=x'00' WHERE version=9")
-                with self.assertRaisesRegex(recovery.Refused, "ledger entry"):
-                    recovery.classify(db, self.target, managed_windows=True)
-                db.execute(
-                    "UPDATE _sqlx_migrations SET checksum=? WHERE version=9",
-                    (bytes.fromhex(entry[newline]),),
-                )
-                db.execute("DROP INDEX idx_thread_realtime_observed")
-                with self.assertRaisesRegex(recovery.Refused, "schema does not match"):
+                with self.assertRaisesRegex(recovery.Refused, "unknown migration 11"):
                     recovery.classify(db, self.target, managed_windows=True)
                 db.close()
 

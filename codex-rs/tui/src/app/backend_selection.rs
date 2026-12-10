@@ -10,17 +10,69 @@ use super::session_lifecycle::PreparedFreshSession;
 use super::session_lifecycle::ThreadAttachPresentation;
 use super::*;
 use crate::startup_draft::StartupDraftPump;
+use codex_app_server_protocol::ThreadStatus;
 use futures::TryFutureExt;
 
 pub(super) enum NewBackendSession {
-    Fresh { name: Option<String> },
+    Fresh {
+        name: Option<String>,
+    },
     CarryDraft,
-    ChangeCloudEnvironment(Option<codex_app_server_client::SavedEnvironment>),
+    ChangeCloudEnvironment {
+        source: crate::backend_id::ThreadKey,
+        environment: Option<codex_app_server_client::SavedEnvironment>,
+    },
 }
 
 pub(crate) use super::backend_preferences::BackendPreferenceContext;
 
 impl App {
+    pub(super) async fn release_abandoned_startup(&mut self, backends: &mut BackendSessions) {
+        let Some((owner, thread_id)) = self.threads.overview.unused_startup_thread else {
+            return;
+        };
+        if self.primary_thread_id.is_none_or(|id| id == thread_id)
+            || self.agents_overview.pending_pin_change.is_some()
+            || self.threads.overview.removed_threads.contains(&thread_id)
+        {
+            return;
+        }
+        let Some(slot) = backends.slot(owner) else {
+            return;
+        };
+        let overview = &self.agents_overview;
+        let parked = backends.parked_inputs_mut(slot);
+        if self.side_thread_for_parent(thread_id).is_some()
+            || overview
+                .input_states
+                .get(&thread_id)
+                .or_else(|| parked.get(&thread_id))
+                .is_some_and(ThreadInputState::has_unsent_input)
+            || matches!(self.threads.overview.dispatched_requests.get(&thread_id), Some(requests) if !requests.is_empty())
+            || matches!(overview.pins_by_backend.get(&owner), Some(Some(pins)) if pins.contains(&thread_id))
+            || matches!(self.threads.overview.threads.get(&thread_id), Some(Some(row)) if row.name.is_some() || !row.preview.is_empty() || matches!(row.status, ThreadStatus::Active { .. }))
+        {
+            self.threads.overview.unused_startup_thread = None;
+            return;
+        }
+        parked.remove(&thread_id);
+        self.remove_agents_overview_thread(thread_id);
+        self.agents_overview.input_states.remove(&thread_id);
+        let overview = &mut self.threads.overview;
+        if overview.blank_sessions.remove(&thread_id).is_some() {
+            let server = backends.session_at_mut(slot);
+            self.cancel_cloud_inventory_refresh(server).await;
+            let unsubscribe = server.thread_unsubscribe(thread_id);
+            tokio::spawn(async move {
+                if let Err(error) = unsubscribe.await {
+                    tracing::warn!(%error, "failed to unsubscribe empty startup thread {thread_id}");
+                }
+            });
+            self.discard_thread_local_state(thread_id).await;
+        }
+        self.repaint_agents_overview();
+    }
+
     pub(super) fn remember_attached_host_project(&mut self, app_server: &AppServerSession) {
         if !app_server.uses_remote_workspace()
             && !crate::uses_remote_workspace_or_environment(
@@ -67,6 +119,7 @@ impl App {
         }
         let thread_id = self.current_displayed_thread_id()?;
         let store = self
+            .threads
             .thread_event_channels
             .get(&thread_id)?
             .store
@@ -123,11 +176,6 @@ impl App {
         let displayed_thread = self.current_displayed_thread_id();
         let outgoing_slot = backends.displayed;
         let switching_backend = owner != backends.displayed_owner();
-        if let Some(thread_id) = displayed_thread
-            && self.active_turn_id_for_thread(thread_id).await.is_some()
-        {
-            return Err("Wait for the current turn to finish before switching.".into());
-        }
         let mut settings = if !switching_backend {
             self.backend_settings()
         } else {
@@ -153,8 +201,11 @@ impl App {
         let user_config_path = self.local_settings.user_config_path.clone();
         let responsive_cloud_switch = settings.target == AppServerTarget::Cloud
             && !matches!(session, NewBackendSession::Fresh { .. });
-        let replacing_cloud_draft = matches!(session, NewBackendSession::ChangeCloudEnvironment(_));
-        let environment_preference = if replacing_cloud_draft {
+        let cloud_draft = match &session {
+            NewBackendSession::ChangeCloudEnvironment { source, .. } => Some(*source),
+            NewBackendSession::CarryDraft | NewBackendSession::Fresh { .. } => None,
+        };
+        let environment_preference = if cloud_draft.is_some() {
             self.backend_preference_context.scope().await
         } else {
             None
@@ -172,13 +223,13 @@ impl App {
                 self.chat_widget.thread_name(),
                 (!responsive_cloud_switch).then(|| self.chat_widget.composer_draft_snapshot()),
                 displayed_thread
-                    .and_then(|id| self.agents_overview.draft_cloud_environments.get(&id))
+                    .and_then(|id| self.threads.overview.draft_cloud_environments.get(&id))
                     .filter(|(backend, _)| {
                         settings.target != AppServerTarget::Cloud || *backend == owner
                     })
                     .cloned(),
             ),
-            NewBackendSession::ChangeCloudEnvironment(environment) => (
+            NewBackendSession::ChangeCloudEnvironment { environment, .. } => (
                 self.chat_widget.thread_name(),
                 None,
                 environment.map(|env| (owner, env)),
@@ -199,7 +250,7 @@ impl App {
         let bootstrap = async {
             let saved_environment = match saved_environment {
                 Some(environment) => Some(environment),
-                None if settings.target == AppServerTarget::Cloud && !replacing_cloud_draft => {
+                None if settings.target == AppServerTarget::Cloud && cloud_draft.is_none() => {
                     context
                         .cloud_environment(&local_settings, &handle)
                         .await
@@ -298,7 +349,7 @@ impl App {
                     local_settings: &local_settings,
                     config: &config,
                 },
-                Some(choices),
+                crate::app_server_session::ThreadStartChoices::Launch(&choices),
                 /*session_start_source*/ None,
                 /*remote_cwd_override*/ None,
                 /*selected_profile*/ None,
@@ -326,19 +377,26 @@ impl App {
         if responsive_cloud_switch {
             draft = Some(self.chat_widget.composer_draft_snapshot());
         }
-        // A same-backend Cloud start already replaced the attachment. Clear on its first draw.
-        if switching_backend && let Err(error) = tui.clear_for_thread_switch() {
-            if responsive_cloud_switch {
-                let events = tui.event_stream();
-                if finish_failed_cloud_switch(self, tui, events)
-                    .await
-                    .is_break()
-                {
-                    return Ok(());
+        let _handoff = if switching_backend {
+            let handoff = self.chat_widget.pause_input_for_resume_handoff();
+            match self.prepare_resume_handoff(tui, handoff).await {
+                Ok(handoff) => Some(handoff),
+                Err(error) => {
+                    if responsive_cloud_switch {
+                        let events = tui.event_stream();
+                        if finish_failed_cloud_switch(self, tui, events)
+                            .await
+                            .is_break()
+                        {
+                            return Ok(());
+                        }
+                    }
+                    return Err(format!("Failed to open the new conversation: {error}"));
                 }
             }
-            return Err(format!("Failed to open the new conversation: {error}"));
-        }
+        } else {
+            None
+        };
         let destination_thread = started.session.thread_id;
         let outgoing_has_queue = self.chat_widget.has_queued_follow_up_messages();
         if switching_backend {
@@ -346,7 +404,7 @@ impl App {
                 backends,
                 slot,
                 started.session.thread_id,
-                settings.target,
+                settings,
                 config.cwd.to_path_buf(),
                 bootstrap,
             )
@@ -371,12 +429,13 @@ impl App {
             name,
         )
         .await;
-        if replacing_cloud_draft
+        if let Some(source) = cloud_draft
+            && source.backend_id == destination.backend_id()
             && self.current_displayed_thread_id() == Some(destination_thread)
-            && let Some(source) = displayed_thread
         {
-            destination.move_staged_cloud_settings(source, destination_thread);
+            destination.move_staged_cloud_settings(source.thread_id, destination_thread);
             self.chat_widget.sync_service_tier_commands();
+            self.chat_widget.refresh_status_surfaces();
         }
         if switching_backend {
             backends.switch_displayed(slot, &mut self.agents_overview.input_states);
@@ -401,28 +460,34 @@ impl App {
             // Another Cloud client may have started a turn on the source while we
             // opened this environment. Keep that thread and its local input accessible.
             if let Some(thread_id) = displayed_thread
-                && !replacing_cloud_draft
+                && cloud_draft.is_none()
                 && !outgoing_has_queue
                 && self.current_displayed_thread_id() == Some(destination_thread)
                 && self
-                    .agents_overview
+                    .threads
+                    .overview
                     .blank_sessions
-                    .remove(&thread_id)
-                    .is_some()
+                    .contains_key(&thread_id)
             {
-                let input_states = if switching_backend {
-                    backends.parked_inputs_mut(outgoing_slot)
-                } else {
-                    &mut self.agents_overview.input_states
-                };
-                input_states.remove(&thread_id);
-                self.remove_agents_overview_thread(thread_id);
                 let outgoing = backends.session_at_mut(outgoing_slot);
                 self.cancel_cloud_inventory_refresh(outgoing).await;
-                if let Err(error) = outgoing.thread_unsubscribe(thread_id).await {
-                    tracing::warn!(%error, "failed to unsubscribe replaced blank thread {thread_id}");
+                match self.unsubscribe_idle_thread(outgoing, thread_id).await {
+                    Ok(true) => {
+                        self.threads.overview.blank_sessions.remove(&thread_id);
+                        let input_states = if switching_backend {
+                            backends.parked_inputs_mut(outgoing_slot)
+                        } else {
+                            &mut self.agents_overview.input_states
+                        };
+                        input_states.remove(&thread_id);
+                        self.remove_agents_overview_thread(thread_id);
+                        self.discard_thread_local_state(thread_id).await;
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        tracing::warn!(%error, "failed to unsubscribe replaced blank thread {thread_id}")
+                    }
                 }
-                self.discard_thread_local_state(thread_id).await;
             }
         }
         if self.current_displayed_thread_id() == Some(destination_thread)
@@ -521,24 +586,34 @@ impl App {
         backends: &mut BackendSessions,
         destination_slot: SessionSlot,
         thread_id: ThreadId,
-        target: AppServerTarget,
+        settings: super::resume_preparation::BackendSettings,
         cwd: PathBuf,
         bootstrap: AppServerBootstrap,
     ) {
         let outgoing = backends.displayed_owner();
         self.saved_openings.abandon();
         self.capture_session_inputs(outgoing).await;
-        for channel in self.thread_event_channels.values_mut() {
+        for channel in self.threads.thread_event_channels.values_mut() {
             channel.backend_id.get_or_insert(outgoing);
         }
         backends.settings.insert(outgoing, self.backend_settings());
         let outgoing_session = backends.session_at_mut(backends.displayed);
-        self.detach_current_thread_for_navigation(outgoing_session, Some(thread_id))
+        // Switching backends does not replace the outgoing worker's foreground attachment.
+        // Let its restored turn finish normally while its widget's probe is suspended.
+        if let Some(crate::chatwidget::PendingCloudStatus::CheckingIdle(_, probe)) =
+            &self.chat_widget.pending_cloud_status
+            && let Some(source) = self.current_displayed_thread_id()
+            && let AppServerRequestHandle::Cloud(handle) = outgoing_session.request_handle()
+        {
+            probe.abort();
+            let _ = handle.unsubscribe_if_idle(source.to_string()).await;
+        }
+        self.detach_idle_threads_for_navigation(outgoing_session, thread_id)
             .await;
         let destination = backends.session_at_mut(destination_slot);
         self.save_active_thread_state().await;
         self.clear_active_thread().await;
-        self.agents_overview.search_matches.clear();
+        self.threads.overview.search_matches.clear();
         self.agents_overview.pending_usage = None;
         self.reset_agents_overview_usage_for_backend_switch();
         self.agents_overview.usage_disabled = false;
@@ -546,7 +621,8 @@ impl App {
             .app_event_tx
             .new_scope(self.app_event_tx.app_event_tx.clone());
         self.app_server_backend_id = Some(destination.backend_id());
-        self.app_server_target = target;
+        self.app_server_target = settings.target;
+        self.adopt_runtime_overrides(settings.runtime);
         self.refresh_transcript_document_links();
         self.reconnect = Default::default();
         if let Ok(mut state) = self.agents_overview.view_state.lock() {
@@ -602,6 +678,15 @@ impl App {
     ) -> futures::future::LocalBoxFuture<'a, Result<AppRunControl>> {
         Box::pin(async move {
             let displayed_session = backends.displayed;
+            // Release the serial worker before navigation, retaining matches for a failed open.
+            if let Ok(mut state) = self.agents_overview.view_state.lock()
+                && let Some(search) = &mut state.history
+                && search.loading
+            {
+                search.task = None;
+                search.scan_id = uuid::Uuid::new_v4();
+                search.loading = false;
+            }
             let owner = target.backend_id;
             let outgoing = backends.displayed_owner();
             if let Some(registered_owner) = self.backend_registry.owner(target.thread_id)
@@ -626,12 +711,8 @@ impl App {
             {
                 return Ok(AppRunControl::Continue);
             }
-            if let Some(thread_id) = self.current_displayed_thread_id()
-                && self.active_turn_id_for_thread(thread_id).await.is_some()
-            {
-                self.add_session_picker_error(
-                    "Wait for the current turn to finish before switching.".into(),
-                );
+            if self.voice_owner_thread_id().is_some() {
+                self.add_session_picker_error("End the voice call before switching.".into());
                 return Ok(AppRunControl::Continue);
             }
             let Some(settings) = backends.settings.get(&owner).cloned() else {
@@ -672,7 +753,7 @@ impl App {
                 backends,
                 destination_slot,
                 target.thread_id,
-                settings.target,
+                settings,
                 prepared.config.cwd.to_path_buf(),
                 bootstrap,
             )

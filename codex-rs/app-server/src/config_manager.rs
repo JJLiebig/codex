@@ -1,11 +1,16 @@
+use codex_app_server_protocol::JSONRPCErrorError;
 use codex_app_server_protocol::ModelProviderError;
+use codex_app_server_protocol::SandboxPolicy;
 use codex_arg0::Arg0DispatchPaths;
 use codex_config::CloudConfigBundleLoader;
 use codex_config::ConfigLayerStack;
+use codex_config::ConfigRequirementsToml;
 use codex_config::ConfigServerResolution;
 use codex_config::LoaderOverrides;
+use codex_config::SandboxModeRequirement;
 use codex_config::ThreadConfigLoader;
 use codex_config::apply_default_gcp_auth;
+use codex_config::config_toml::ConfigToml;
 use codex_config::loader::load_config_layers_state;
 use codex_config::loader::load_managed_requirements_state;
 use codex_core::GuardianPolicyLoader;
@@ -21,9 +26,13 @@ use codex_login::default_client::set_default_client_residency_requirement;
 use codex_model_provider_info::AMAZON_BEDROCK_PROVIDER_ID;
 use codex_model_provider_info::AMAZON_BEDROCK_RUNTIME_PROVIDER_ID;
 use codex_model_provider_info::GCP_PROVIDER_ID;
+use codex_model_provider_info::ModelProviderInfo;
 use codex_model_provider_info::OPENAI_PROVIDER_ID;
 use codex_model_provider_info::built_in_model_providers;
 use codex_model_provider_info::merge_configured_model_providers;
+use codex_protocol::models::BUILT_IN_PERMISSION_PROFILE_DANGER_FULL_ACCESS;
+use codex_protocol::models::BUILT_IN_PERMISSION_PROFILE_READ_ONLY;
+use codex_protocol::models::BUILT_IN_PERMISSION_PROFILE_WORKSPACE;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_json_to_toml::json_to_toml;
 use futures::future::BoxFuture;
@@ -305,6 +314,15 @@ impl ConfigManager {
     /// Loads system, user, and runtime settings without discovering a project
     /// from the app-server process's working directory.
     pub(crate) async fn load_non_project_config(&self) -> std::io::Result<Config> {
+        self.load_non_project_config_with_provider(/*provider_id*/ None)
+            .await
+    }
+
+    /// Resolves an explicit provider before validating the selected configuration.
+    pub(crate) async fn load_non_project_config_with_provider(
+        &self,
+        provider_id: Option<&str>,
+    ) -> std::io::Result<Config> {
         let mcp_ema_cancellation = self.capture_mcp_ema_cancellation();
         let policy_load = self.refresh_application_network_policy().await?;
         let mut config = ConfigBuilder::default()
@@ -316,7 +334,16 @@ impl ConfigManager {
             .cloud_config_bundle(policy_load.cloud_config.clone())
             .thread_config_loader(Arc::clone(&self.thread_config_loader))
             .without_project_context()
-            .build()
+            .harness_overrides(ConfigOverrides {
+                model_provider: provider_id.map(str::to_owned),
+                ..Default::default()
+            })
+            .build_with_validation(|config, _, layers| {
+                if let Some(id) = provider_id {
+                    validate_provider_selection(config, layers, id)?;
+                }
+                Ok(())
+            })
             .await?;
         self.check_application_policy_load(&policy_load)?;
         self.apply_network_policy(&mut config);
@@ -383,30 +410,18 @@ impl ConfigManager {
         Ok(config)
     }
 
-    /// Checks the retained session route against current managed provider requirements.
-    pub(crate) async fn check_thread_model_provider(
+    pub(crate) async fn load_managed_requirements(
         &self,
-        current: &Config,
-    ) -> std::io::Result<()> {
+    ) -> std::io::Result<ConfigRequirementsToml> {
         let policy_load = self.refresh_application_network_policy().await?;
-        self.check_model_provider_in_policy(
-            ImportedAccountSessionProvider {
-                id: &current.model_provider_id,
-                info: &current.model_provider,
-                cwd: &current.cwd,
-            },
-            &policy_load,
-        )
-        .await
+        self.load_managed_requirements_for_policy(&policy_load)
+            .await
     }
 
-    async fn check_model_provider_in_policy(
+    async fn load_managed_requirements_for_policy(
         &self,
-        current: ImportedAccountSessionProvider<'_>,
         policy_load: &ApplicationPolicyLoad,
-    ) -> std::io::Result<()> {
-        // Existing threads retain their session route; only managed
-        // requirements can invalidate it.
+    ) -> std::io::Result<ConfigRequirementsToml> {
         let requirements = load_managed_requirements_state(
             LOCAL_FS.as_ref(),
             &self.codex_home,
@@ -418,6 +433,36 @@ impl ConfigManager {
         )
         .await?;
         self.check_application_policy_load(policy_load)?;
+        Ok(requirements)
+    }
+
+    /// Checks the retained session route against current managed provider requirements.
+    pub(crate) async fn check_thread_model_provider(
+        &self,
+        current: &Config,
+    ) -> std::io::Result<ConfigRequirementsToml> {
+        // Existing threads retain their session route; only managed
+        // requirements can invalidate it.
+        let requirements = self.load_managed_requirements().await?;
+        Self::check_retained_model_provider(
+            ImportedAccountSessionProvider {
+                id: &current.model_provider_id,
+                info: &current.model_provider,
+                cwd: &current.cwd,
+                chatgpt_base_url: &current.chatgpt_base_url,
+            },
+            &requirements,
+        )?;
+        Ok(requirements)
+    }
+
+    fn check_retained_model_provider(
+        current: ImportedAccountSessionProvider<'_>,
+        requirements: &ConfigRequirementsToml,
+    ) -> std::io::Result<()> {
+        requirements.check_model_provider(current.id)?;
+        let managed_openai =
+            requirements.allowed_model_providers.is_some() && current.id == OPENAI_PROVIDER_ID;
         let selection_changed = requirements
             .model_provider
             .as_ref()
@@ -438,9 +483,13 @@ impl ConfigManager {
                 ) =>
             {
                 // Managed overrides must receive the same built-in defaults as startup config.
-                // OpenAI's inference URL belongs to the retained session, not the catalog override.
+                let openai_base_url = if managed_openai {
+                    None
+                } else {
+                    current.info.base_url.clone()
+                };
                 let mut provider = merge_configured_model_providers(
-                    built_in_model_providers(current.info.base_url.clone()),
+                    built_in_model_providers(openai_base_url),
                     HashMap::from([(current.id.to_owned(), provider)]),
                 )
                 .map_err(|message| std::io::Error::new(std::io::ErrorKind::InvalidData, message))?
@@ -456,18 +505,31 @@ impl ConfigManager {
                 provider
             }
             Some(provider) => Some(provider),
+            None if managed_openai => {
+                Some(ModelProviderInfo::create_openai_provider(
+                    /*base_url*/ None,
+                ))
+            }
             None => None,
         };
         let definition_changed = required_provider
             .as_ref()
             .is_some_and(|provider| provider != current.info);
-        if selection_changed || definition_changed {
+        let routing_changed = requirements.manages_chatgpt_route()
+            && current.info.supports_codex_backend_routes()
+            && current.chatgpt_base_url
+                != requirements
+                    .chatgpt_base_url
+                    .as_deref()
+                    .unwrap_or(codex_model_provider::DEFAULT_CHATGPT_BASE_URL);
+        if selection_changed || definition_changed || routing_changed {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 ModelProviderError::ModelProviderPolicyConflict {
                     model_provider: current.id.to_owned(),
                     required_model_provider: requirements
                         .model_provider
+                        .clone()
                         .unwrap_or_else(|| current.id.to_owned()),
                 },
             ));
@@ -611,28 +673,7 @@ impl ConfigManager {
                     saved_provider.unwrap_or(requested_provider),
                     requested_provider,
                 ] {
-                    if let Some(required) = layers.required_model_provider()
-                        && required != provider
-                    {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::PermissionDenied,
-                            ModelProviderError::ModelProviderPolicyConflict {
-                                model_provider: provider.to_owned(),
-                                required_model_provider: required.to_owned(),
-                            },
-                        ));
-                    }
-                    if !config.model_providers.contains_key(provider)
-                        && !built_in_model_providers(config.openai_base_url.clone())
-                            .contains_key(provider)
-                    {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::NotFound,
-                            ModelProviderError::ModelProviderNotConfigured {
-                                model_provider: provider.to_owned(),
-                            },
-                        ));
-                    }
+                    validate_provider_selection(config, layers, provider)?;
                 }
                 if let Some(saved) = saved_provider
                     && saved != requested_provider
@@ -650,6 +691,61 @@ impl ConfigManager {
             config.validate_windows_mxc_requirement()?;
             Ok(config)
         })
+    }
+
+    /// Match a legacy selector against the same requirements used to admit the request.
+    /// The caller validates writable roots against its selected workspace.
+    pub(crate) fn legacy_profile_id(
+        requirements: &ConfigRequirementsToml,
+        policy: &SandboxPolicy,
+    ) -> Result<Option<&'static str>, JSONRPCErrorError> {
+        let Some(allowed) = &requirements.allowed_permission_profiles else {
+            return Ok(None);
+        };
+        let (id, mode) = match policy {
+            SandboxPolicy::ReadOnly {
+                network_access: false,
+            } => (
+                BUILT_IN_PERMISSION_PROFILE_READ_ONLY,
+                SandboxModeRequirement::ReadOnly,
+            ),
+            SandboxPolicy::WorkspaceWrite {
+                network_access: false,
+                ..
+            } => (
+                BUILT_IN_PERMISSION_PROFILE_WORKSPACE,
+                SandboxModeRequirement::WorkspaceWrite,
+            ),
+            SandboxPolicy::DangerFullAccess => (
+                BUILT_IN_PERMISSION_PROFILE_DANGER_FULL_ACCESS,
+                SandboxModeRequirement::DangerFullAccess,
+            ),
+            SandboxPolicy::ReadOnly { .. }
+            | SandboxPolicy::WorkspaceWrite { .. }
+            | SandboxPolicy::ExternalSandbox { .. } => {
+                return Err(crate::error_code::invalid_request(
+                    "sandboxPolicy exceeds the built-in permissions. Select an allowed permission profile.",
+                ));
+            }
+        };
+        if allowed.get(id) != Some(&true)
+            || requirements
+                .allowed_sandbox_modes
+                .as_ref()
+                .is_some_and(|modes| !modes.contains(&mode))
+            || (mode == SandboxModeRequirement::DangerFullAccess
+                && requirements
+                    .permissions
+                    .as_ref()
+                    .and_then(|permissions| permissions.filesystem.as_ref())
+                    .and_then(|filesystem| filesystem.deny_read.as_ref())
+                    .is_some_and(|denials| !denials.is_empty()))
+        {
+            return Err(crate::error_code::invalid_request(format!(
+                "managed requirements do not allow `{id}`"
+            )));
+        }
+        Ok(Some(id))
     }
 
     /// Reload sources using the task's session flags before materializing config.
@@ -877,6 +973,36 @@ impl GuardianPolicyLoader for ConfigManager {
             Ok(snapshot)
         })
     }
+}
+
+fn validate_provider_selection(
+    config: &ConfigToml,
+    layers: &ConfigLayerStack,
+    provider: &str,
+) -> std::io::Result<()> {
+    if let Some(required) = layers.required_model_provider()
+        && required != provider
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            ModelProviderError::ModelProviderPolicyConflict {
+                model_provider: provider.to_owned(),
+                required_model_provider: required.to_owned(),
+            },
+        ));
+    }
+    layers.requirements_toml().check_model_provider(provider)?;
+    if !config.model_providers.contains_key(provider)
+        && !built_in_model_providers(config.openai_base_url.clone()).contains_key(provider)
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            ModelProviderError::ModelProviderNotConfigured {
+                model_provider: provider.to_owned(),
+            },
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

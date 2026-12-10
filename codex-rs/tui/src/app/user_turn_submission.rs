@@ -32,11 +32,11 @@ pub(super) async fn try_submit_user_turn(
         );
     if is_user_prompt
         && app.primary_thread_id == Some(thread_id)
-        && app.active_thread_id == Some(thread_id)
+        && app.active_thread_id() == Some(thread_id)
         && app.chat_widget.thread_id() == Some(thread_id)
     {
         app.statusline_metrics
-            .record_first_prompt(&app.config, &app.chat_widget);
+            .record_first_prompt(&app.config, &app.thread_views.current_mut().chat_widget);
     }
     let intent = if *turn_trigger == "user" {
         match (*cloud_submission, app_server.thread_params_mode()) {
@@ -60,17 +60,7 @@ pub(super) async fn try_submit_user_turn(
     };
     let original_active = app.active_turn_id_for_thread(thread_id).await;
     let mut active = original_active.clone();
-    let preflight = |model: &str| {
-        let enabled = app.chat_widget.daybreak_enabled
-            && !app.chat_widget.side_conversation_active()
-            && !app.side_threads.contains_key(&thread_id);
-        crate::daybreak::program_for_turn(
-            app.chat_widget.model_catalog().models(),
-            model,
-            app.chat_widget.daybreak_account_eligible(),
-            enabled,
-        )
-    };
+    let preflight = |model: &str| app.daybreak_program_for_turn(thread_id, model);
     let start_settings = || turn_start_settings(app, thread_id, op);
     let result = app_server
         .submit_user_message(
@@ -96,7 +86,7 @@ pub(super) async fn try_submit_user_turn(
         }
     }
     if active != original_active
-        && let Some(channel) = app.thread_event_channels.get(&thread_id)
+        && let Some(channel) = app.threads.thread_event_channels.get(&thread_id)
     {
         let mut store = channel.store.lock().await;
         if store.active_turn_id() == original_active.as_deref() {
@@ -112,7 +102,7 @@ pub(super) async fn try_submit_user_turn(
     if let Err(UserMessageSubmissionFailure::Unhandled(error)) = result {
         return Err(error);
     }
-    if app.active_thread_id != Some(thread_id) || app.chat_widget.thread_id() != Some(thread_id) {
+    if app.active_thread_id() != Some(thread_id) || app.chat_widget.thread_id() != Some(thread_id) {
         if let Err(error) = result {
             tracing::warn!(%thread_id, ?error, "User submission failed in a background thread");
         }
@@ -164,6 +154,25 @@ pub(super) async fn try_submit_user_turn(
                 .restore_rejected_user_message(client_user_message_id, message);
         }
         Err(UserMessageSubmissionFailure::Rejected(error)) => {
+            if app
+                .chat_widget
+                .is_pending_startup_prompt(client_user_message_id)
+                && app_server.thread_params_mode() == crate::ThreadParamsMode::Cloud
+                && matches!(error.downcast_ref::<codex_app_server_client::TypedRequestError>(),
+                    Some(codex_app_server_client::TypedRequestError::Server { source, .. })
+                        if source.data.as_ref().and_then(serde_json::Value::as_str) == Some("missingReplyAttachment"))
+            {
+                app.drain_ready_cloud_events(app_server).await;
+                let recovering = app.reconnect.cloud_resume.as_ref().is_some_and(|attempt| {
+                    attempt.thread_id == thread_id && attempt.backend_id == app_server.backend_id()
+                });
+                if app
+                    .chat_widget
+                    .requeue_startup_prompt(client_user_message_id, op, recovering)
+                {
+                    return Ok(true);
+                }
+            }
             if error
                 .downcast_ref::<UnsupportedLegacyPermissionProfile>()
                 .is_some()
@@ -192,11 +201,7 @@ pub(super) async fn try_submit_user_turn(
     Ok(true)
 }
 
-fn turn_start_settings<'a>(
-    app: &'a App,
-    thread_id: ThreadId,
-    op: &AppCommand,
-) -> TurnStartSettings<'a> {
+fn turn_start_settings(app: &App, thread_id: ThreadId, op: &AppCommand) -> TurnStartSettings {
     let AppCommand::UserTurn {
         approval_policy,
         approvals_reviewer,
@@ -206,11 +211,16 @@ fn turn_start_settings<'a>(
         unreachable!("turn/start requires a user turn");
     };
     let config = app.chat_widget.config_ref();
-    let selected_profile = app.pending_server_profiles.get(&thread_id).or_else(|| {
-        app.agents_overview
-            .requested_permission_profiles
-            .get(&thread_id)
-    });
+    let selected_profile = app
+        .threads
+        .pending_server_profiles
+        .get(&thread_id)
+        .or_else(|| {
+            app.threads
+                .overview
+                .requested_permission_profiles
+                .get(&thread_id)
+        });
     let selected_active =
         selected_profile.map(|profile| ActivePermissionProfile::new(profile.profile_id.clone()));
     // Ordinary turns inherit the server reviewer; echoing its effective value loses the request.
@@ -247,6 +257,5 @@ fn turn_start_settings<'a>(
         approval_policy: turn_approval_policy,
         approvals_reviewer: turn_approvals_reviewer,
         permissions: permissions_override,
-        workspace_roots: config.permissions.user_visible_workspace_roots(),
     }
 }

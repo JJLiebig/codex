@@ -416,6 +416,8 @@ pub struct ConfigReadResponse {
 pub struct ConfigRequirements {
     /// Exact provider selection required by managed policy.
     pub model_provider: Option<String>,
+    /// Permitted inference provider IDs. An empty list permits no inference.
+    pub allowed_model_providers: Option<Vec<String>>,
     /// Complete required provider definitions, using config.toml field names.
     pub model_providers: Option<HashMap<String, JsonValue>>,
     /// Effective login methods after managed, forced-login, and workspace restrictions.
@@ -437,6 +439,11 @@ pub struct ConfigRequirements {
     pub allow_browser_and_computer_use: Option<bool>,
     pub allow_appshots: Option<bool>,
     pub allow_remote_control: Option<bool>,
+    /// Whether managed requirements allow local Codex sessions. Defaults to true,
+    /// including when an older server omits this field.
+    #[serde(default = "default_enabled")]
+    #[ts(as = "Option<_>", optional)]
+    pub allow_local: bool,
     pub computer_use: Option<ComputerUseRequirements>,
     pub browser_use: Option<BrowserUseRequirements>,
     pub in_app_browser: Option<InAppBrowserRequirements>,
