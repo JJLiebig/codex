@@ -6,7 +6,7 @@ impl App {
         &self,
         thread_id: ThreadId,
     ) -> crate::codex_plus_plus::prompt_cache::PromptCache {
-        match self.thread_event_channels.get(&thread_id) {
+        match self.threads.thread_event_channels.get(&thread_id) {
             Some(channel) => channel.store.lock().await.prompt_cache.clone(),
             None => Default::default(),
         }

@@ -5,6 +5,7 @@ use crate::WorkspaceRoutingContext;
 use crate::provider_uses_first_party_auth_path;
 use codex_http_client::HttpClientFactory;
 use codex_http_client::NetworkPolicyDenied;
+use codex_login::auth::ImportedAccountSessionProvider;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result;
 
@@ -16,10 +17,17 @@ pub(crate) async fn prepare(
     if provider_uses_first_party_auth_path(provider.info())
         && let Some(manager) = provider.auth_manager()
         && let Some(account_policy) = manager
-            .prepare_imported_account_policy(
-                routing.and_then(|context| context.session.as_deref()),
-                provider.info(),
-            )
+            .prepare_imported_account_policy(routing.and_then(|context| {
+                context
+                    .session
+                    .as_deref()
+                    .map(|session| ImportedAccountSessionProvider {
+                        id: &session.model_provider_id,
+                        info: provider.info(),
+                        cwd: &session.cwd,
+                        chatgpt_base_url: &context.chatgpt_base_url,
+                    })
+            }))
             .await
             .map_err(|error| CodexErr::Fatal(error.to_string()))?
     {

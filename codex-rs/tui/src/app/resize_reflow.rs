@@ -86,12 +86,21 @@ impl App {
         self.has_emitted_history_lines = false;
         self.deferred_history_lines.clear();
     }
+}
 
-    fn display_lines_for_history_insert(
+impl super::ThreadView {
+    pub(super) fn display_lines_for_history_insert(
         &mut self,
         cell: &dyn HistoryCell,
         width: u16,
     ) -> Vec<HyperlinkLine> {
+        if cell.as_any().is::<history_cell::AgentMessageCell>() {
+            if !cell.is_stream_continuation() {
+                self.native_history.streamed_width = Some(width);
+            } else if self.native_history.streamed_width != Some(width) {
+                self.native_history.streamed_width = None;
+            }
+        }
         let mut display = cell.scrollback_lines(width, self.chat_widget.history_render_mode());
         if !display.is_empty() && !cell.is_stream_continuation() {
             if self.has_emitted_history_lines {
@@ -102,7 +111,9 @@ impl App {
         }
         display
     }
+}
 
+impl App {
     pub(super) fn insert_history_cell_lines(
         &mut self,
         tui: &mut tui::Tui,
@@ -248,6 +259,8 @@ impl App {
     pub(crate) fn history_line_wrap_policy(&self) -> HistoryLineWrapPolicy {
         if self.chat_widget.raw_output_mode() {
             HistoryLineWrapPolicy::Terminal
+        } else if let Some(max_width) = self.local_settings.tui.max_conversation_width {
+            HistoryLineWrapPolicy::PreWrapAtWidth(max_width)
         } else {
             HistoryLineWrapPolicy::PreWrap
         }
@@ -281,9 +294,13 @@ impl App {
     }
 
     pub(super) fn update_visible_history_rows(&mut self, screen_size: Size) {
-        let width = screen_size.width.max(/*other*/ 1);
+        let viewport_width = screen_size.width.max(1);
         let viewport_height = self
-            .with_chat_widget_frame(width, |desired_height, _| desired_height)
+            .with_chat_widget_frame(
+                viewport_width,
+                self.inline_backdrop_width(viewport_width),
+                |desired_height, _| desired_height,
+            )
             .min(screen_size.height);
         self.transcript_reflow.set_visible_history_rows(
             screen_size
@@ -443,9 +460,11 @@ impl App {
             tui.terminal.last_known_screen_size,
             &tui.frame_requester(),
         );
-        if should_rebuild_transcript && tui.has_deferred_replay_clear() {
-            // The live tail may already be gone. Replace its queued replay at the
-            // new width in this frame, without waiting for the resize debounce.
+        if should_rebuild_transcript
+            && (tui.has_deferred_replay_clear() || tui.has_pending_finalized_stream())
+        {
+            // A finalized tail can be waiting for its first paint as an insert or a replay.
+            // Rebuild it at the new width now so it stays visible through the resize.
             if !self.transcript_cells.is_empty() {
                 self.transcript_reflow.schedule_immediate();
             }
@@ -704,6 +723,10 @@ impl App {
         if lines.is_empty() || (!history_was_truncated && !self.scrollback_has_older_history) {
             return;
         }
+        self.prepend_transcript_hint(lines, width);
+    }
+
+    pub(super) fn prepend_transcript_hint(&self, lines: &mut Vec<HyperlinkLine>, width: u16) {
         let Some(binding) = crate::keymap::primary_binding(&self.keymap.app.open_transcript) else {
             return;
         };

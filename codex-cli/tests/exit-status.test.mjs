@@ -4,6 +4,7 @@ import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import {
   copyFile,
+  cp,
   mkdir,
   mkdtemp,
   rm,
@@ -26,11 +27,14 @@ async function installWrapper(directory, executable) {
   } else {
     await symlink(executable, path.join(bin, "codex"));
   }
-  await mkdir(path.join(directory, "bin"));
-  await writeFile(path.join(directory, "package.json"), '{"type":"module"}');
-  const wrapper = path.join(directory, "bin", "codex.js");
-  await copyFile(new URL("../bin/codex.js", import.meta.url), wrapper);
-  return wrapper;
+  await cp(new URL("../bin/", import.meta.url), path.join(directory, "bin"), {
+    recursive: true,
+  });
+  await writeFile(
+    path.join(directory, "package.json"),
+    '{"name":"codex-test","type":"module"}',
+  );
+  return path.join(directory, "bin", "codex.js");
 }
 
 test(
@@ -67,7 +71,7 @@ test(
 );
 
 test(
-  "the npm spawn fallback forwards a second SIGTERM to a running child",
+  "the npm spawn fallback strips pane credentials and forwards a second SIGTERM",
   { skip: process.platform === "win32" },
   async () => {
     const directory = await mkdtemp(path.join(tmpdir(), "codex-npm-signal-"));
@@ -75,19 +79,30 @@ test(
       const wrapper = await installWrapper(directory, process.execPath);
       const preload = path.join(directory, "fallback.cjs");
       await writeFile(preload, "process.execve = undefined;");
-      const child = spawn(process.execPath, [
+      const args = [
         "--require",
         preload,
         wrapper,
         "-e",
-        `let signals = 0;
+        `for (const name of ["OSC7577_TOKEN", "PROGRAM_RESUME_TOKEN"]) {
+           if (name in process.env) throw new Error("Spawned child inherited " + name);
+         }
+         let signals = 0;
          process.on("SIGTERM", () => {
            if (++signals === 2) process.exit(17);
            console.log("received first SIGTERM");
          });
          setTimeout(() => process.exit(1), 5000);
          console.log("ready");`,
-      ]);
+      ];
+      const child = spawn(process.execPath, args, {
+        env: {
+          ...process.env,
+          OSC7577_TOKEN: "test-pane-token-0123456789",
+          PROGRAM_RESUME_TOKEN: "test-legacy-token-0123456789",
+        },
+        stdio: ["ignore", "pipe", "inherit"],
+      });
       const acknowledgements = createInterface({ input: child.stdout });
       acknowledgements.on("line", () => child.kill("SIGTERM"));
       assert.deepEqual(await once(child, "exit"), [17, null]);

@@ -374,15 +374,24 @@ async fn device_login_sends_the_code_and_can_refresh_without_another_sign_in() -
         .await;
     let home = TempDir::new()?;
     let config = gateway_config(&oauth).replace("model_provider = \"gateway\"\n", "");
+    let path = home.path().join("requirements.toml");
+    let config = format!(
+        "{config}\ndevice_authorization_url = '{}/devicecode'\ncredentials_store = 'file'\n",
+        oauth.uri()
+    );
+    std::fs::write(home.path().join("config.toml"), "model_provider = 'openai'")?;
     std::fs::write(
-        home.path().join("requirements.toml"),
-        format!(
-            "{config}\ndevice_authorization_url = '{}/devicecode'\ncredentials_store = 'file'\n",
-            oauth.uri()
-        ),
+        &path,
+        format!("allowed_model_providers = ['openai']\n{config}"),
     )?;
     let mut server = gateway_server(home.path()).await?;
     assert!(!read_gateway(&mut server).await?.required);
+
+    // Revoke the saved default and approve the gateway while the server is running.
+    std::fs::write(
+        path,
+        format!("allowed_model_providers = ['gateway']\n{config}"),
+    )?;
 
     let params = serde_json::json!({"modelProvider": "gateway", "deviceAuth": true});
     let login = server
@@ -870,5 +879,116 @@ async fn selected_gateway_read_notifies_matching_providers() -> Result<()> {
     providers.sort();
     assert_eq!(providers, ["alias", "gateway"]);
     assert!(oauth.received_requests().await.unwrap().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn provider_usage_uses_existing_oauth_session_without_interactive_login() -> Result<()> {
+    let home = TempDir::new()?;
+    let gateway = MockServer::start().await;
+    let url = gateway.uri();
+    std::fs::write(
+        home.path().join("config.toml"),
+        format!(
+            r#"
+model_provider = "gateway"
+[model_providers.gateway]
+name = "Test gateway"
+base_url = "{url}/v1"
+usage_url = "{url}/v1/usage/me"
+[model_providers.gateway.gateway_oauth]
+authorization_url = "{url}/authorize"
+token_url = "{url}/token"
+client_id = "usage-test"
+credentials_store = "file"
+"#
+        ),
+    )?;
+    Mock::given(method("GET"))
+        .and(path("/v1/usage/me"))
+        .and(wiremock::matchers::header(
+            "authorization",
+            "Bearer gateway-access",
+        ))
+        .respond_with(
+            ResponseTemplate::new(/*s*/ 200).set_body_json(serde_json::json!({
+                "reached": false,
+                "usage_periods": [{
+                    "period": "month",
+                    "period_start": 1793491200,
+                    "period_end": 1796083200,
+                    "current_usage_amount": {"amount": "8.95", "unit": "usd"},
+                    "effective_usage_limit": {"amount": "10.00", "unit": "usd"}
+                }]
+            })),
+        )
+        .expect(/*r*/ 2)
+        .mount(&gateway)
+        .await;
+    let mut server = gateway_server(home.path()).await?;
+    let request = server.send_get_account_rate_limits_request().await?;
+    let error = timeout(
+        TIMEOUT,
+        server.read_stream_until_error_message(RequestId::Integer(request)),
+    )
+    .await??;
+    assert!(error.error.message.contains("Sign in to the gateway"));
+    assert!(
+        gateway
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .all(|req| !matches!(req.url.path(), "/authorize" | "/token" | "/v1/usage/me"))
+    );
+
+    login_to_gateway(&mut server, &gateway).await?;
+    let request = server.send_get_account_rate_limits_request().await?;
+    let raw: serde_json::Value = timeout(TIMEOUT, server.read_response(request)).await??;
+    assert!(raw.get("usage").is_none());
+    let result: codex_app_server_protocol::GetAccountRateLimitsResponse =
+        serde_json::from_value(raw)?;
+    let started = server.start_thread(ThreadStartParams::default()).await?;
+    let request = server
+        .send_request(
+            "account/rateLimits/read",
+            Some(serde_json::json!({"threadId": started.thread.id})),
+        )
+        .await?;
+    let scoped: codex_app_server_protocol::GetAccountRateLimitsResponse =
+        timeout(TIMEOUT, server.read_response(request)).await??;
+    assert_eq!(scoped, result);
+    let snapshot = codex_app_server_protocol::RateLimitSnapshot {
+        limit_id: Some("gateway".into()),
+        limit_name: Some("Test gateway".into()),
+        normal_model_slug: None,
+        primary: None,
+        secondary: None,
+        credits: None,
+        individual_limit: Some(codex_app_server_protocol::SpendControlLimitSnapshot {
+            unit: codex_app_server_protocol::SpendControlUnit::Usd,
+            limit: "10.00".into(),
+            used: "8.95".into(),
+            remaining_percent: 10,
+            resets_at: 1796083200,
+        }),
+        spend_control_reached: Some(false),
+        plan_type: None,
+        rate_limit_reached_type: None,
+    };
+    assert_eq!(
+        result,
+        codex_app_server_protocol::GetAccountRateLimitsResponse {
+            rate_limits: snapshot.clone(),
+            rate_limits_by_limit_id: Some(std::collections::HashMap::from([(
+                "gateway".into(),
+                snapshot
+            )])),
+            ordinary_usage_allowed: None,
+            rate_limit_reset_credits: None,
+            account_id: None,
+            rate_limit_upsell: None,
+        }
+    );
     Ok(())
 }

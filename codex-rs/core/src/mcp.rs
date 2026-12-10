@@ -53,6 +53,7 @@ pub struct McpServersDisabled;
 #[derive(Clone)]
 pub(crate) struct McpRuntimeProjection {
     pub(crate) config: McpConfig,
+    pub(crate) ready_selected_capability_roots: Vec<SelectedCapabilityRoot>,
     pub(crate) plugins_available: bool,
     pub(crate) selected_plugins: SelectedPluginSnapshot,
 }
@@ -229,7 +230,7 @@ impl McpManager {
         thread_init: &ExtensionDataInit,
         thread_store: &ExtensionData,
         identity: McpThreadIdentity<'_>,
-        ready_selected_capability_roots: &[SelectedCapabilityRoot],
+        ready_selected_capability_roots: Vec<SelectedCapabilityRoot>,
         executor_capability_discovery: Option<&ExecutorCapabilityDiscoverySnapshot>,
         executor_capability_discovery_v2: Option<&[ExecutorCapabilityDiscoveryV2Snapshot]>,
     ) -> McpRuntimeProjection {
@@ -238,7 +239,7 @@ impl McpManager {
             thread_init,
             thread_store,
             identity.originator,
-            ready_selected_capability_roots,
+            &ready_selected_capability_roots,
             executor_capability_discovery,
             executor_capability_discovery_v2,
         )
@@ -255,6 +256,7 @@ impl McpManager {
                 identity.disabled_plugin_ids,
             )
             .await;
+        projection.ready_selected_capability_roots = ready_selected_capability_roots;
         projection.config.executor_discovery_v2 = executor_capability_discovery_v2.map(Arc::from);
         projection
     }
@@ -309,8 +311,11 @@ impl McpManager {
                 }
             }
             if context.config().features.enabled(Feature::Plugins) {
-                for plugin_id in contributor.hosted_plugin_ids(context) {
+                for (plugin_id, display_name) in contributor.hosted_plugins(context) {
                     if !explicitly_disabled_plugin_ids.contains(&plugin_id) {
+                        selected
+                            .hosted_plugin_display_names
+                            .insert(plugin_id.clone(), display_name);
                         selected.plugins.push(SelectedPluginIdentity {
                             selected_root_id: None,
                             plugin_id: CatalogPluginIdentity::Remote {
@@ -341,6 +346,7 @@ impl McpManager {
             mcp_config.apps_enabled = false;
             return McpRuntimeProjection {
                 config: mcp_config,
+                ready_selected_capability_roots: Vec::new(),
                 plugins_available: false,
                 selected_plugins: Default::default(),
             };
@@ -349,6 +355,7 @@ impl McpManager {
         let mut selected_plugin_connector_sources = Vec::new();
         let mut selected_plugin_registrations = Vec::new();
         let mut selected_plugins = Vec::new();
+        let mut hosted_plugin_display_names = HashMap::new();
         let mut disabled_plugin_roots = Vec::new();
         let mut thread_disabled_plugin_ids = explicitly_disabled_plugin_ids.to_vec();
         let mut overlays = Vec::new();
@@ -430,49 +437,35 @@ impl McpManager {
 
             for contribution in contributor.contribute(context).await {
                 match contribution {
-                    McpServerContribution::Set { name, config } => {
-                        overlays.push(OrderedMcpOverlay::Set(Box::new(
-                            McpServerRegistration::from_extension(
-                                name,
-                                contributor.id(),
-                                contribution_order,
-                                *config,
-                            ),
-                        )));
-                    }
-                    McpServerContribution::SetWithProtocolMode {
+                    McpServerContribution::Set {
                         name,
                         config,
                         protocol_mode,
-                    } => {
-                        overlays.push(OrderedMcpOverlay::Set(Box::new(
-                            McpServerRegistration::from_extension(
-                                name,
-                                contributor.id(),
-                                contribution_order,
-                                *config,
-                            )
-                            .with_protocol_mode(protocol_mode),
-                        )));
-                    }
-                    McpServerContribution::SetWithAuthProvider {
-                        name,
-                        config,
                         auth_provider,
+                        request_hook,
                     } => {
-                        overlays.push(OrderedMcpOverlay::Set(Box::new(
-                            McpServerRegistration::from_extension(
-                                name,
-                                contributor.id(),
-                                contribution_order,
-                                *config,
-                            )
-                            .with_request_auth_provider(auth_provider),
-                        )));
+                        let mut registration = McpServerRegistration::from_extension(
+                            name,
+                            contributor.id(),
+                            contribution_order,
+                            *config,
+                        );
+                        if let Some(mode) = protocol_mode {
+                            registration = registration.with_protocol_mode(mode);
+                        }
+                        if let Some(hook) = request_hook {
+                            registration = registration.with_request_hook(hook);
+                        }
+                        if let Some(provider) = auth_provider {
+                            registration = registration.with_request_auth_provider(provider);
+                        }
+                        overlays.push(OrderedMcpOverlay::Set(Box::new(registration)));
                     }
                     McpServerContribution::HostedApps {
                         config,
                         protocol_mode,
+                        request_hook,
+                        auth_provider,
                     } => {
                         let mut registration = McpServerRegistration::from_hosted_apps(
                             contributor.id(),
@@ -481,6 +474,12 @@ impl McpManager {
                         );
                         if let Some(protocol_mode) = protocol_mode {
                             registration = registration.with_protocol_mode(protocol_mode);
+                        }
+                        if let Some(hook) = request_hook {
+                            registration = registration.with_request_hook(hook);
+                        }
+                        if let Some(provider) = auth_provider {
+                            registration = registration.with_request_auth_provider(provider);
                         }
                         overlays.push(OrderedMcpOverlay::Set(Box::new(registration)));
                     }
@@ -491,6 +490,8 @@ impl McpManager {
                     } => {
                         if config.features.enabled(Feature::Plugins) {
                             if !explicitly_disabled_plugin_ids.contains(&plugin_id) {
+                                hosted_plugin_display_names
+                                    .insert(plugin_id.clone(), plugin_display_name.clone());
                                 selected_plugins.push(SelectedPluginIdentity {
                                     selected_root_id: None,
                                     plugin_id: CatalogPluginIdentity::Remote {
@@ -595,9 +596,11 @@ impl McpManager {
         mcp_config.connector_snapshot = connector_snapshot;
         McpRuntimeProjection {
             config: mcp_config,
+            ready_selected_capability_roots: Vec::new(),
             plugins_available,
             selected_plugins: SelectedPluginSnapshot {
                 plugins: selected_plugins,
+                hosted_plugin_display_names,
                 disabled_plugin_roots,
                 disabled_plugin_ids: thread_disabled_plugin_ids,
             },

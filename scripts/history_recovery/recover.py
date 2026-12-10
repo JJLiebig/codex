@@ -14,7 +14,7 @@ import sys
 import time
 
 
-MANIFEST_SHA256 = "cd2a6e523ee7e9138e032e8399d22dc0bbcf401488ba16497e20198caf273bd4"
+MANIFEST_SHA256 = "264a4ced4e40854e0295acbd616054a95f542bb7cbb87d480cbbfe54c6998e2a"
 TARGET_PROFILE = "upstream-alpha6-windows"
 UNIX_TARGET_PROFILE = "fork-0.166.0-unix"
 TARGET_PROFILES = (TARGET_PROFILE, UNIX_TARGET_PROFILE)
@@ -41,7 +41,7 @@ def manifest(target_profile=TARGET_PROFILE):
     for entry in (
         result["canonical"]
         + result["historical"]
-        + [result["managed_windows_migration"]]
+        + result["managed_windows_migrations"]
     ):
         sql = entry["sql"].encode()
         blob = b"blob " + str(len(sql)).encode() + b"\0" + sql
@@ -109,11 +109,11 @@ def classify(db, target, *, managed_windows=False):
         "FROM _sqlx_migrations ORDER BY version"
     ).fetchall()
     versions = [row[0] for row in rows]
-    if not rows or versions != list(range(1, len(rows) + 1)) or len(rows) > 9:
+    if not rows or versions != list(range(1, len(rows) + 1)):
         raise Refused("unknown, missing, or future migration versions")
     canonical, historical = target["canonical"], target["historical"]
     if managed_windows:
-        canonical = canonical + [target["managed_windows_migration"]]
+        canonical = canonical + target["managed_windows_migrations"]
     entries = canonical[: len(rows)]
     state = "healthy" if len(rows) < 8 else "canonical"
     if len(rows) >= 8 and rows[7][4] in [
@@ -121,8 +121,8 @@ def classify(db, target, *, managed_windows=False):
     ]:
         state = "attribution-only" if len(rows) == 8 else "mixed"
         entries = canonical[:7] + historical[: len(rows) - 7]
-    elif len(rows) > len(canonical):
-        raise Refused("unknown migration 9")
+    if len(rows) != len(entries):
+        raise Refused(f"unknown migration {len(entries) + 1}")
     for row, entry in zip(rows, entries):
         if (
             row[1] != description(entry)
@@ -141,7 +141,7 @@ def classify(db, target, *, managed_windows=False):
         expected = expected_schema(entries[:7] + historical[:1] + entries[7:])
     if actual != expected:
         raise Refused("schema does not match the known migration chain")
-    if state == "canonical" and len(entries) == 9:
+    if state == "canonical" and len(entries) > len(target["canonical"]):
         # The current runtime accepts either known line-ending hash for each row.
         return state, []
     normalize = [

@@ -674,16 +674,17 @@ async fn sends_local_audio_to_responses() -> anyhow::Result<()> {
     // Client-selected attachments live on the app-server host, even with a remote executor.
     let temp_dir = tempfile::tempdir()?;
     let audio_path = temp_dir.path().join("recording.wav");
-    std::fs::write(&audio_path, b"audio")?;
+    let local = super::audio_truncation::pcm_wav_data_url(/*sample_count*/ 4_000);
+    std::fs::write(&audio_path, codex_utils_audio::decode_audio(&local)?.1)?;
 
     let unsupported = temp_dir.path().join("clip.flac");
     std::fs::write(&unsupported, b"audio")?;
     let missing = temp_dir.path().join("missing.wav");
-    let inline = "data:audio/wav;base64,YXVkaW8=";
+    let inline = super::audio_truncation::pcm_wav_data_url(/*sample_count*/ 8_000);
     let input = vec![
         UserInput::Audio {
             audio: AudioReference::Inline {
-                audio_url: inline.into(),
+                audio_url: inline.clone(),
             },
         },
         UserInput::LocalAudio {
@@ -746,7 +747,7 @@ async fn sends_local_audio_to_responses() -> anyhow::Result<()> {
             },
             {
                 "type": "input_audio",
-                "audio_url": "data:audio/wav;base64,YXVkaW8=",
+                "audio_url": local,
             },
             {
                 "type": "input_text",
@@ -1978,6 +1979,7 @@ async fn send_provider_auth_request(server: &MockServer, auth: ModelProviderAuth
         name: "corp".into(),
         base_url: Some(format!("{}/v1", server.uri())),
         model_catalog_url: None,
+        usage_url: None,
         env_key: None,
         env_key_instructions: None,
         experimental_bearer_token: None,
@@ -2214,6 +2216,10 @@ async fn chatgpt_auth_sends_correct_request() {
     assert_eq!(request_originator, originator().value);
     assert_eq!(request_authorization, "Bearer Access Token");
     assert_eq!(request_chatgpt_account_id, "account_id");
+    assert_eq!(
+        request.header(codex_core::X_CODEX_INSTALLATION_ID_HEADER),
+        None
+    );
     assert_codex_client_metadata(
         &request_body,
         installation_id.as_str(),
@@ -3686,6 +3692,7 @@ async fn azure_responses_request_does_not_store_and_preserves_prefixed_item_ids(
         name: "azure".into(),
         base_url: Some(format!("{}/openai", server.uri())),
         model_catalog_url: None,
+        usage_url: None,
         env_key: None,
         env_key_instructions: None,
         experimental_bearer_token: None,
@@ -4839,6 +4846,7 @@ async fn azure_overrides_assign_properties_used_for_responses_url() {
         name: "custom".to_string(),
         base_url: Some(format!("{}/openai", server.uri())),
         model_catalog_url: None,
+        usage_url: None,
         // Reuse the existing environment variable to avoid using unsafe code
         env_key: Some(EXISTING_ENV_VAR_WITH_NON_EMPTY_VALUE.to_string()),
         experimental_bearer_token: None,
@@ -4930,6 +4938,7 @@ async fn env_var_overrides_loaded_auth() {
         name: ModelProviderInfo::create_openai_provider(/*base_url*/ None).name,
         base_url: Some(format!("{}/openai", server.uri())),
         model_catalog_url: None,
+        usage_url: None,
         // Reuse the existing environment variable to avoid using unsafe code
         env_key: Some(EXISTING_ENV_VAR_WITH_NON_EMPTY_VALUE.to_string()),
         query_params: Some(std::collections::HashMap::from([(

@@ -288,6 +288,7 @@ fn runtime_warnings_are_filtered_to_the_primary_thread() {
             &ServerNotification::Warning(warning),
             primary_thread_id,
             turn_id,
+            /*cloud_turn_started*/ None,
         )
     });
 
@@ -311,9 +312,33 @@ fn runtime_warnings_are_filtered_to_the_primary_thread() {
             ..recovery
         }),
     ]
-    .map(|notification| should_process_notification(&notification, primary_thread_id, turn_id));
+    .map(|notification| {
+        should_process_notification(
+            &notification,
+            primary_thread_id,
+            turn_id,
+            /*cloud_turn_started*/ None,
+        )
+    });
 
     assert_eq!(outcomes, [true, true, false, false]);
+}
+
+#[test]
+fn cloud_exec_emits_only_the_first_start_for_the_admitted_turn() {
+    let mut started = false;
+    let emitted = ["other", "admitted", "admitted"].map(|id| {
+        let event = serde_json::from_value(serde_json::json!({
+            "method": "turn/started",
+            "params": {
+                "threadId": "thread",
+                "turn": {"id": id, "items": [], "itemsView": "notLoaded", "status": "inProgress"}
+            }
+        }))
+        .unwrap();
+        should_process_notification(&event, "thread", "admitted", Some(&mut started))
+    });
+    assert_eq!(emitted, [false, true, false]);
 }
 
 #[tokio::test]
@@ -389,6 +414,7 @@ fn turn_items_for_thread_returns_matching_turn_items() {
         turns: vec![
             codex_app_server_protocol::Turn {
                 id: "turn-1".to_string(),
+                client_turn_id: None,
                 root_turn_id: None,
                 items_view: codex_app_server_protocol::TurnItemsView::Full,
                 items: vec![ThreadItem::untimed(
@@ -410,6 +436,7 @@ fn turn_items_for_thread_returns_matching_turn_items() {
             },
             codex_app_server_protocol::Turn {
                 id: "turn-2".to_string(),
+                client_turn_id: None,
                 root_turn_id: None,
                 items_view: codex_app_server_protocol::TurnItemsView::Full,
                 items: vec![ThreadItem::untimed(AppServerThreadItemPayload::Plan {
@@ -449,6 +476,7 @@ fn should_backfill_turn_completed_items_backfills_persisted_summaries_only() {
             thread_id: "thread-1".to_string(),
             turn: codex_app_server_protocol::Turn {
                 id: "turn-1".to_string(),
+                client_turn_id: None,
                 root_turn_id: None,
                 items_view: codex_app_server_protocol::TurnItemsView::Summary,
                 items: Vec::new(),

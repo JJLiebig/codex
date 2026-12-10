@@ -728,8 +728,8 @@ fn key_parts_to_config_key_spec(
             if ch == '-' {
                 return Ok(format_key_spec(modifiers, "minus"));
             }
-            if !ch.is_ascii() || ch.is_ascii_control() {
-                return Err("Only printable ASCII keys can be stored in `tui.keymap`.".to_string());
+            if !KeybindingSpec::is_literal_character(ch) {
+                return Err("Only printable keys can be stored in `tui.keymap`.".to_string());
             }
             if ch.is_ascii_uppercase() {
                 modifiers.insert(KeyModifiers::SHIFT);
@@ -1160,6 +1160,8 @@ mod tests {
                 ("Toggle Vim Mode", Some("unbound"), false),
                 ("Previous Permission Mode", Some("unbound"), false),
                 ("Next Permission Mode", Some("unbound"), false),
+                ("Scroll Up", Some("unbound"), false),
+                ("Scroll Down", Some("unbound"), false),
                 ("Kill Whole Line", Some("unbound"), false),
             ]
         );
@@ -1334,9 +1336,8 @@ mod tests {
 
     #[test]
     fn picker_custom_render_snapshot() {
-        let keymap =
-            keymap_with_replacement(&TuiKeymap::default(), "composer", "submit", "ctrl-enter")
-                .expect("replace binding");
+        let keymap = keymap_with_replacement(&TuiKeymap::default(), "chat", "scroll_up", "f12")
+            .expect("replace binding");
         let runtime = RuntimeKeymap::from_config(&keymap).expect("runtime keymap");
         let params = build_keymap_picker_params(&runtime, &keymap);
 
@@ -1570,15 +1571,17 @@ mod tests {
     #[test]
     fn debug_view_uses_custom_binding_source() {
         let keymap =
-            keymap_with_replacement(&TuiKeymap::default(), "global", "copy", "ctrl-x").unwrap();
+            keymap_with_replacement(&TuiKeymap::default(), "global", "copy", "ctrl-в").unwrap();
         let runtime = RuntimeKeymap::from_config(&keymap).unwrap();
         let mut view = build_keymap_debug_view(&runtime, &keymap);
 
-        view.handle_key_event(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL));
+        view.handle_key_event(KeyEvent {
+            base_layout: Some(('d', KeyModifiers::CONTROL)),
+            ..KeyEvent::new(KeyCode::Char('в'), KeyModifiers::CONTROL)
+        });
 
         let rendered = render_debug(&view, /*width*/ 100);
-        assert!(rendered.contains("global.copy (Copy)"));
-        assert!(rendered.contains("[Custom]"));
+        assert_snapshot!("keymap_debug_view_custom_binding", rendered);
     }
 
     #[test]

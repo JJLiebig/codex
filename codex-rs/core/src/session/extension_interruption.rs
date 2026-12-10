@@ -23,6 +23,8 @@ mod tests;
 
 impl CodexThread {
     /// Interrupts the named active turn unless it has queued input.
+    /// Emits `TurnAborted` without adding a synthetic `<turn_aborted>` message
+    /// to the next model request.
     /// Returns the decision before joining cancellation, so tool callbacks can await it.
     /// Like [`Op::Interrupt`], this does not notify idle contributors; the caller owns wakeup.
     pub async fn interrupt_if_no_pending_input(&self, turn_id: &str) -> CodexResult<bool> {
@@ -87,6 +89,7 @@ impl Session {
             // Keep the slot occupied so injected mail can wake only after TurnAborted.
             turn.finishing = Some(CancellationToken::new());
             let finishing_turn = ActiveTurn {
+                prompts: turn.prompts.clone(),
                 turn_id: turn.turn_id.clone(),
                 admitted: turn.admitted,
                 task: None,
@@ -103,6 +106,7 @@ impl Session {
                 active_turn,
                 TurnAbortReason::Interrupted,
                 /*error*/ None,
+                /*record_interrupted_turn_marker*/ false,
                 std::future::ready(()),
             )
             .await;

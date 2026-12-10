@@ -164,8 +164,11 @@ impl ConfigManager {
             return Err(io::Error::other(NetworkPolicyDenied::Revoked));
         }
         if let Some(provider) = session_provider {
-            self.check_model_provider_in_policy(provider, &load)
+            let requirements = self
+                .load_managed_requirements_for_policy(&load)
                 .await
+                .map_err(retry_policy_error)?;
+            Self::check_retained_model_provider(provider, &requirements)
                 .map_err(retry_policy_error)?;
         }
         Ok(())

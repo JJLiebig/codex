@@ -10,10 +10,16 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
 use crate::PUBLIC_TOOL_NAME;
-use crate::json_schema_types::render_json_schema_to_typescript;
+use crate::json_schema_types::DEFAULT_INPUT_SCHEMA_MAX_BYTES;
+use crate::json_schema_types::SchemaComposition;
 use crate::json_schema_types::render_json_schema_to_typescript_with_budget;
 
 const MAX_JS_SAFE_INTEGER: u64 = (1_u64 << 53) - 1;
+// Mixed mode adds these declarations on top of direct tools. Match the aggregate
+// agent-plugin MCP budget so a single default-sized schema (16 KB) can fit.
+const MAX_MIXED_MODE_DECLARATION_BYTES: usize = 64_000;
+const OMITTED_EXEC_TOOLS_GUIDANCE: &str =
+    "Check `ALL_TOOLS` for the signatures and instructions of exec-only tools omitted here.";
 const DEFERRED_NESTED_TOOLS_GUIDANCE: &str = r#"Some deferred nested tools may be omitted from this description. They are still available on the global `tools` object and listed in `ALL_TOOLS`.
 To find one, filter `ALL_TOOLS` by `name` and `description`.
 
@@ -309,6 +315,7 @@ pub fn build_exec_tool_description_and_definitions(
     deferred_tool_discovery: DeferredToolDiscovery,
     incremental_exec_enabled: bool,
     catalog_format: crate::ToolCatalogFormat,
+    composition: SchemaComposition,
     messages: Option<&CodeModeToolMessages>,
 ) -> (String, ExecDefinitions) {
     let mut sections = Vec::new();
@@ -385,25 +392,28 @@ pub fn build_exec_tool_description_and_definitions(
     if !guidance.is_empty() {
         sections.push(guidance.to_string());
     }
-    if !code_mode_only {
+    if !code_mode_only && enabled_tools.is_empty() {
         return (sections.join("\n\n"), definitions);
     }
 
     let preamble = messages
         .and_then(|messages| messages.mcp_typescript_preamble.as_deref())
         .unwrap_or(MCP_TYPESCRIPT_PREAMBLE);
-    if !preamble.is_empty() {
-        sections.push(format!("Shared MCP Types:\n```ts\n{preamble}\n```"));
-    }
+    let shared_types =
+        (!preamble.is_empty()).then(|| format!("Shared MCP Types:\n```ts\n{preamble}\n```"));
+    let mut remaining_bytes = MAX_MIXED_MODE_DECLARATION_BYTES
+        .saturating_sub(OMITTED_EXEC_TOOLS_GUIDANCE.len() + 2)
+        .saturating_sub(shared_types.as_ref().map_or(0, |types| types.len() + 2));
+    let mut omitted_tools = false;
+    let mut nested_tool_sections = Vec::with_capacity(enabled_tools.len());
 
     if !enabled_tools.is_empty() {
         let mut current_namespace: Option<&str> = None;
         let mut seen_namespaces = BTreeSet::new();
-        let mut nested_tool_sections = Vec::with_capacity(enabled_tools.len());
 
         for tool in enabled_tools {
             let name = tool.name.as_str();
-            let nested_description = render_code_mode_sample_for_definition(tool);
+            let nested_description = render_code_mode_sample_for_definition(tool, composition);
             let namespace_description = tool
                 .tool_name
                 .namespace
@@ -411,6 +421,7 @@ pub fn build_exec_tool_description_and_definitions(
                 .and_then(|namespace| namespace_descriptions.get(namespace));
             let next_namespace = namespace_description
                 .map(|namespace_description| namespace_description.name.as_str());
+            let mut header = None;
             if let Some(namespace_description) = namespace_description {
                 let namespace_description_text = namespace_description.description.trim();
                 if !namespace_description_text.is_empty() {
@@ -432,12 +443,11 @@ pub fn build_exec_tool_description_and_definitions(
                             });
                         }
                         if new_group {
-                            nested_tool_sections.push(description);
+                            header = Some(description);
                         }
                     }
                 }
             }
-            current_namespace = next_namespace;
 
             let global_name = normalize_code_mode_identifier(name);
             let nested_description = nested_description.trim();
@@ -449,6 +459,18 @@ pub fn build_exec_tool_description_and_definitions(
                     render_tool_heading(&global_name, name)
                 )
             };
+            if !code_mode_only {
+                // Keep the first declaration and its namespace instructions together.
+                let bytes =
+                    header.as_ref().map_or(0, |text| text.len() + 2) + description.len() + 2;
+                if bytes > remaining_bytes {
+                    omitted_tools = true;
+                    continue;
+                }
+                remaining_bytes -= bytes;
+            }
+            current_namespace = next_namespace;
+            nested_tool_sections.extend(header);
             if incremental_exec_enabled {
                 definitions.entries.push(ExecDefinition {
                     key: format!("Tool: tools.{global_name}"),
@@ -457,8 +479,13 @@ pub fn build_exec_tool_description_and_definitions(
             }
             nested_tool_sections.push(description);
         }
-
-        sections.push(nested_tool_sections.join("\n\n"));
+    }
+    if omitted_tools {
+        sections.push(OMITTED_EXEC_TOOLS_GUIDANCE.to_string());
+    }
+    if code_mode_only || !nested_tool_sections.is_empty() {
+        sections.extend(shared_types);
+        sections.extend(nested_tool_sections);
     }
 
     (sections.join("\n\n"), definitions)
@@ -500,9 +527,12 @@ pub fn normalize_code_mode_identifier(tool_key: &str) -> String {
     }
 }
 
-pub fn augment_tool_definition(mut definition: ToolDefinition) -> ToolDefinition {
+pub fn augment_tool_definition(
+    mut definition: ToolDefinition,
+    composition: SchemaComposition,
+) -> ToolDefinition {
     if definition.name != PUBLIC_TOOL_NAME {
-        definition.description = render_code_mode_sample_for_definition(&definition);
+        definition.description = render_code_mode_sample_for_definition(&definition, composition);
     }
     definition
 }
@@ -538,8 +568,11 @@ pub fn render_code_mode_sample(
     render_description_with_signature(description, &signature)
 }
 
-fn render_code_mode_sample_for_definition(definition: &ToolDefinition) -> String {
-    let signature = render_code_mode_signature(definition);
+fn render_code_mode_sample_for_definition(
+    definition: &ToolDefinition,
+    composition: SchemaComposition,
+) -> String {
+    let signature = render_code_mode_signature(definition, composition);
     render_description_with_signature(&definition.description, &signature)
 }
 
@@ -549,7 +582,10 @@ fn render_description_with_signature(description: &str, signature: &str) -> Stri
     )
 }
 
-pub fn render_code_mode_signature(definition: &ToolDefinition) -> String {
+pub fn render_code_mode_signature(
+    definition: &ToolDefinition,
+    composition: SchemaComposition,
+) -> String {
     let input_name = match definition.kind {
         CodeModeToolKind::Function => "args",
         CodeModeToolKind::Freeform => "input",
@@ -558,17 +594,29 @@ pub fn render_code_mode_signature(definition: &ToolDefinition) -> String {
         CodeModeToolKind::Function => definition
             .input_schema
             .as_ref()
-            .map(|schema| match definition.input_schema_max_bytes {
-                Some(max_bytes) => render_json_schema_to_typescript_with_budget(schema, max_bytes),
-                None => render_json_schema_to_typescript(schema),
+            .map(|schema| {
+                render_json_schema_to_typescript_with_budget(
+                    schema,
+                    definition
+                        .input_schema_max_bytes
+                        .unwrap_or(DEFAULT_INPUT_SCHEMA_MAX_BYTES),
+                    composition,
+                )
             })
             .unwrap_or_else(|| "unknown".to_string()),
         CodeModeToolKind::Freeform => "string".to_string(),
     };
+    let render_output_type = |schema: &JsonValue| {
+        render_json_schema_to_typescript_with_budget(
+            schema,
+            DEFAULT_INPUT_SCHEMA_MAX_BYTES,
+            composition,
+        )
+    };
     let output_type = if let Some(structured_content_schema) =
         mcp_structured_content_schema(definition.output_schema.as_ref())
     {
-        let structured_content_type = render_json_schema_to_typescript(structured_content_schema);
+        let structured_content_type = render_output_type(structured_content_schema);
         if structured_content_type == "unknown" {
             "CallToolResult".to_string()
         } else {
@@ -578,7 +626,7 @@ pub fn render_code_mode_signature(definition: &ToolDefinition) -> String {
         definition
             .output_schema
             .as_ref()
-            .map(render_json_schema_to_typescript)
+            .map(render_output_type)
             .unwrap_or_else(|| "unknown".to_string())
     };
     render_method_signature(&definition.name, input_name, &input_type, &output_type)
@@ -653,6 +701,7 @@ mod tests {
     use super::DeferredToolDiscovery;
     use super::ImageDetailVisibility;
     use super::ParsedExecSource;
+    use super::SchemaComposition;
     use super::ToolDefinition;
     use super::ToolNamespaceDescription;
     use super::augment_tool_definition;
@@ -742,7 +791,8 @@ mod tests {
             })),
         };
 
-        let description = augment_tool_definition(definition).description;
+        let description =
+            augment_tool_definition(definition, SchemaComposition::Legacy).description;
         assert!(description.contains("declare const tools"));
         assert!(
             description.contains(
@@ -789,7 +839,8 @@ mod tests {
             })),
         };
 
-        let description = augment_tool_definition(definition).description;
+        let description =
+            augment_tool_definition(definition, SchemaComposition::Legacy).description;
         assert!(description.contains(
             r#"weather_tool(args: {
   // look up weather for a given list of locations
@@ -839,7 +890,8 @@ mod tests {
             }))),
         };
 
-        let description = augment_tool_definition(definition).description;
+        let description =
+            augment_tool_definition(definition, SchemaComposition::Legacy).description;
         assert!(description.contains(
             "mcp__sample__search(args: {}): Promise<CallToolResult<{ results: Array<{ id: string; score: number; }>; }>>;"
         ));
@@ -866,6 +918,7 @@ mod tests {
             DeferredToolDiscovery::Catalog,
             /*incremental_exec_enabled*/ false,
             crate::ToolCatalogFormat::Legacy,
+            SchemaComposition::Legacy,
             /*messages*/ None,
         );
         assert!(definitions.entries.is_empty());
@@ -888,6 +941,7 @@ bar"
             DeferredToolDiscovery::Catalog,
             /*incremental_exec_enabled*/ false,
             crate::ToolCatalogFormat::Legacy,
+            SchemaComposition::Legacy,
             /*messages*/ None,
         );
         assert!(description.contains("`audio(audioUrlOrItem:"));
@@ -954,6 +1008,7 @@ bar"
             DeferredToolDiscovery::Catalog,
             /*incremental_exec_enabled*/ true,
             crate::ToolCatalogFormat::Legacy,
+            SchemaComposition::Legacy,
             /*messages*/ None,
         );
         assert_eq!(description.matches("## mcp__sample").count(), 1);
@@ -1006,6 +1061,7 @@ bar"
             DeferredToolDiscovery::Catalog,
             /*incremental_exec_enabled*/ true,
             crate::ToolCatalogFormat::Legacy,
+            SchemaComposition::Legacy,
             /*messages*/ None,
         );
         assert_eq!(description.matches("## mcp__sample").count(), 2);
@@ -1055,6 +1111,7 @@ bar"
             DeferredToolDiscovery::Catalog,
             /*incremental_exec_enabled*/ false,
             crate::ToolCatalogFormat::Legacy,
+            SchemaComposition::Legacy,
             /*messages*/ None,
         );
 
@@ -1064,7 +1121,7 @@ bar"
 
     #[test]
     fn code_mode_only_description_renders_shared_mcp_types_once() {
-        let first_tool = augment_tool_definition(ToolDefinition {
+        let first_tool = ToolDefinition {
             name: "mcp__sample__alpha".to_string(),
             tool_name: ToolName::namespaced("mcp__sample__", "alpha"),
             description: "First tool".to_string(),
@@ -1099,8 +1156,9 @@ bar"
                 "required": ["content"],
                 "additionalProperties": false
             })),
-        });
-        let second_tool = augment_tool_definition(ToolDefinition {
+        };
+        let first_tool = augment_tool_definition(first_tool, SchemaComposition::Legacy);
+        let second_tool = ToolDefinition {
             name: "mcp__sample__beta".to_string(),
             tool_name: ToolName::namespaced("mcp__sample__", "beta"),
             description: "Second tool".to_string(),
@@ -1135,7 +1193,8 @@ bar"
                 "required": ["content"],
                 "additionalProperties": false
             })),
-        });
+        };
+        let second_tool = augment_tool_definition(second_tool, SchemaComposition::Legacy);
 
         let (description, _) = build_exec_tool_description_and_definitions(
             &[
@@ -1168,6 +1227,7 @@ bar"
             DeferredToolDiscovery::Catalog,
             /*incremental_exec_enabled*/ false,
             crate::ToolCatalogFormat::Legacy,
+            SchemaComposition::Legacy,
             /*messages*/ None,
         );
 
@@ -1211,6 +1271,7 @@ bar"
             DeferredToolDiscovery::Catalog,
             /*incremental_exec_enabled*/ false,
             crate::ToolCatalogFormat::Legacy,
+            SchemaComposition::Legacy,
             /*messages*/ None,
         );
 
@@ -1246,12 +1307,14 @@ bar"
                 DeferredToolDiscovery::Catalog,
                 DeferredToolDiscovery::RankedSearch,
             ] {
-                let enabled_tools = match discovery {
-                    DeferredToolDiscovery::Catalog => Vec::new(),
-                    DeferredToolDiscovery::RankedSearch => vec![search_tool.clone()],
-                };
+                let enabled_tools =
+                    if code_mode_only && discovery == DeferredToolDiscovery::RankedSearch {
+                        std::slice::from_ref(&search_tool)
+                    } else {
+                        &[]
+                    };
                 let (description, _) = build_exec_tool_description_and_definitions(
-                    &enabled_tools,
+                    enabled_tools,
                     &deferred_tools,
                     &BTreeMap::new(),
                     crate::DEFAULT_EXEC_YIELD_TIME_MS,
@@ -1260,6 +1323,7 @@ bar"
                     discovery,
                     /*incremental_exec_enabled*/ false,
                     crate::ToolCatalogFormat::Legacy,
+                    SchemaComposition::Legacy,
                     /*messages*/ None,
                 );
                 assert!(description.contains("Some deferred nested tools may be omitted"));
@@ -1270,7 +1334,7 @@ bar"
                 );
 
                 let (empty_catalog_description, _) = build_exec_tool_description_and_definitions(
-                    &enabled_tools,
+                    enabled_tools,
                     &[],
                     &BTreeMap::new(),
                     crate::DEFAULT_EXEC_YIELD_TIME_MS,
@@ -1279,6 +1343,7 @@ bar"
                     discovery,
                     /*incremental_exec_enabled*/ false,
                     crate::ToolCatalogFormat::Legacy,
+                    SchemaComposition::Legacy,
                     /*messages*/ None,
                 );
                 assert_eq!(description, empty_catalog_description);

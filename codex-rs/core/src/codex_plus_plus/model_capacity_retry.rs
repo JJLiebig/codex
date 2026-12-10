@@ -33,7 +33,6 @@ pub(crate) fn applies_to_sampling(err: &CodexErr, session_source: &SessionSource
 pub(crate) async fn handle_sampling_error(
     capacity_retries: &mut u64,
     retry_state: &mut ResponsesStreamRetryState,
-    max_retries: u64,
     err: CodexErr,
     client_session: &mut ModelClientSession,
     sess: &Session,
@@ -54,7 +53,6 @@ pub(crate) async fn handle_sampling_error(
     } else {
         handle_response_stream_error(
             retry_state,
-            max_retries,
             err,
             client_session,
             sess,

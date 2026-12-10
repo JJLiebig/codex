@@ -17,6 +17,10 @@ pub(super) enum ReconnectPresentation {
 
 #[derive(Default)]
 pub(super) struct ReconnectState {
+    pub(super) startup_cloud_losses: HashMap<
+        (crate::backend_id::BackendId, ThreadId),
+        Box<codex_app_server_protocol::ErrorNotification>,
+    >,
     pub(super) offline: bool,
     pub(super) failed: bool,
     pub(super) presentation: ReconnectPresentation,
@@ -88,7 +92,7 @@ pub(super) async fn reconnect(
                         &local_settings,
                         config.clone(),
                         thread_id,
-                        ResumeModelSettings::PreserveExistingThread,
+                        ResumeModelSettings::Reconnect,
                     )
                     .await
                 {
@@ -199,6 +203,7 @@ impl App {
     pub(super) fn thread_unavailable(&self, id: ThreadId) -> bool {
         !matches!(self.app_server_target, AppServerTarget::Embedded)
             && self
+                .threads
                 .thread_event_channels
                 .get(&id)
                 .is_some_and(|channel| channel.attachment() != ThreadEventAttachment::Live)
@@ -265,6 +270,10 @@ impl App {
     }
 
     pub(super) fn reconnect_thread_id(&self) -> Option<ThreadId> {
+        // Dot rooms are independent of app-server conversations. Resume the parked coding thread.
+        if self.chat_widget.dot_room.is_some() {
+            return self.threads.dots.origin;
+        }
         self.current_displayed_thread_id()
     }
 
@@ -279,16 +288,22 @@ impl App {
             {
                 self.chat_widget.restore_user_message_to_composer(message);
             }
-            if let Some(owner) = self.background_voice.as_mut() {
-                owner.record_realtime_disconnect_failure();
-                owner.reset_realtime_conversation();
+            if self
+                .voice_owner_thread_id()
+                .and_then(|thread| self.backend_registry.owner(thread))
+                == self.app_server_backend_id
+            {
+                if let Some(owner) = self.background_voice.as_mut() {
+                    owner.record_realtime_disconnect_failure();
+                    owner.reset_realtime_conversation();
+                }
+                self.retire_background_voice();
             }
-            self.retire_background_voice();
             self.saved_openings.abandon();
-            for pane in self.sidebars.values_mut() {
+            for pane in self.threads.sidebars.values_mut() {
                 pane.invalidate_discovery(self.app_server_backend_id);
             }
-            if let Some(pane) = self.sidebars.get_mut(&self.sidebar_parent()) {
+            if let Some(pane) = self.threads.sidebars.get_mut(&self.sidebar_parent()) {
                 pane.opening = None;
             }
             self.reconnect.offline = true;
@@ -296,7 +311,7 @@ impl App {
             self.chat_widget.refresh_config_panel(/*notice*/ None);
             self.account_email_request_id = None;
             // Cached blank sessions are usable only while this connection owns a subscription.
-            self.agents_overview.blank_sessions.retain(|id, _| {
+            self.threads.overview.blank_sessions.retain(|id, _| {
                 self.backend_registry
                     .owner(*id)
                     .zip(self.app_server_backend_id)
@@ -311,41 +326,36 @@ impl App {
                 );
             }
             self.cancel_pending_key_chord();
+            // Offline dispatch drops LaunchExternalEditor. Release its input hold too.
+            #[cfg(windows)]
+            self.chat_widget
+                .set_external_editor_state(ExternalEditorState::Closed);
             self.overlay = None;
             self.commit_animation = None;
             self.clear_recap_request(crate::app_event::RecapTrigger::Manual);
-            let displayed_backend = self.displayed_conversation_backend_id();
-            if let Some(backend_id) = displayed_backend {
-                self.backend_registry.disconnect(backend_id);
-                self.cancel_agents_overview_refresh(backend_id);
-                self.reset_agents_overview_discovery(backend_id);
-                let registry = &self.backend_registry;
-                let other_backend =
-                    |id: &ThreadId| registry.owner(*id).is_some_and(|owner| owner != backend_id);
-                self.agents_overview
-                    .refresh_notifications
-                    .retain(|id, _| other_backend(id));
-                self.agents_overview.usage.retain(|id, _| other_backend(id));
-                self.agents_overview
-                    .activity
-                    .retain(|id, _| other_backend(id));
-                self.agents_overview
-                    .last_messages
-                    .retain(|id, _| other_backend(id));
-            } else {
-                if let Some(task) = self.agents_overview.refresh_task.take() {
-                    task.abort();
-                }
-                self.agents_overview.active_refresh = None;
-                self.agents_overview.refresh_show_more = false;
-                self.agents_overview.active_refresh_recent = false;
-                self.agents_overview.active_refresh_thread_ids.clear();
-                self.agents_overview.pending_refresh_backends.clear();
-                self.agents_overview.refresh_notifications.clear();
-                self.agents_overview.usage.clear();
-                self.agents_overview.activity.clear();
-                self.agents_overview.last_messages.clear();
-            }
+            let backend_id = self.thread_views.selected_backend_id();
+            self.backend_registry.disconnect(backend_id);
+            self.cancel_agents_overview_refresh(backend_id);
+            self.reset_agents_overview_discovery(backend_id);
+            let registry = &self.backend_registry;
+            let other_backend =
+                |id: &ThreadId| registry.owner(*id).is_some_and(|owner| owner != backend_id);
+            self.threads
+                .overview
+                .refresh_notifications
+                .retain(|id, _| other_backend(id));
+            self.threads
+                .overview
+                .usage
+                .retain(|id, _| other_backend(id));
+            self.threads
+                .overview
+                .activity
+                .retain(|id, _| other_backend(id));
+            self.threads
+                .overview
+                .last_messages
+                .retain(|id, _| other_backend(id));
             self.agents_overview.pending_pin_change = None;
             self.agents_overview.pending_usage = None;
             self.agents_overview.usage_disabled = false;
@@ -372,6 +382,9 @@ impl App {
                 }
                 ReconnectPresentation::Conversation
             };
+            if self.chat_widget.dot_room.is_some() && self.threads.dots.origin.is_none() {
+                self.reconnect.presentation = ReconnectPresentation::Overview;
+            }
             if (self.agents_overview.workspace.is_open()
                 || self.reconnect.presentation == ReconnectPresentation::Overview)
                 && let Ok(mut state) = self.agents_overview.view_state.lock()
@@ -390,8 +403,8 @@ impl App {
             }
             self.startup_pending_protected_request = false;
             self.abort_all_thread_event_listeners();
-            for (_, (_, task)) in self.dynamic_tool_tasks.drain() {
-                task.abort();
+            if let Some(owner) = self.app_server_backend_id {
+                self.cancel_dynamic_tools_for_backend(owner);
             }
         }
         true
@@ -406,12 +419,13 @@ impl App {
         self.chat_widget.thread_params_mode = app_server.thread_params_mode();
         self.chat_widget.app_server_path_convention = app_server.path_convention();
         self.chat_widget.pending_cloud_turn_settings = app_server.pending_cloud_turn_settings();
-        self.chat_widget.set_local_worktree_operations(
-            !crate::uses_remote_workspace_or_environment(
+        self.thread_views
+            .current_mut()
+            .chat_widget
+            .set_local_worktree_operations(!crate::uses_remote_workspace_or_environment(
                 &self.app_server_target,
                 self.environment_manager.as_ref(),
-            ),
-        );
+            ));
         self.chat_widget.windows_sandbox_local_server =
             !self.app_server_target.uses_remote_workspace()
                 && app_server.app_server_platform_os() == Some("windows");
@@ -450,6 +464,16 @@ impl App {
         let selected = self.overview_selected_thread_id();
         let displayed = self.reconnect_thread_id();
         let mut input = self.chat_widget.capture_thread_input_state();
+        let left_dot = self.chat_widget.dot_room.is_some();
+        if left_dot {
+            input = if let Some(channel) =
+                displayed.and_then(|id| self.threads.thread_event_channels.get(&id))
+            {
+                channel.store.lock().await.input_state.clone()
+            } else {
+                None
+            };
+        }
         if let Some(input) = input.as_mut() {
             input.reconnect_pending = true;
         }
@@ -460,9 +484,12 @@ impl App {
         self.app_event_tx = self.app_event_tx.new_scope(tx);
         self.app_server_backend_id = Some(session.backend_id());
         *app_event_rx = rx;
+        // Snapshot completions target the discarded receiver, even on the same backend.
+        self.model_preview_load = None;
+        self.retain_unconfirmed_dot_sends();
         self.pending_thread_switch_resets = 0;
         self.backtrack.revert_queued = false;
-        for (parent, pane) in &mut self.sidebars {
+        for (parent, pane) in &mut self.threads.sidebars {
             pane.focus_document_request = None;
             pane.agents.pending_link = None;
             if let Some(tab) = pane.diff_tab() {
@@ -471,6 +498,7 @@ impl App {
             for (tab, doc) in &mut pane.documents {
                 if let Some(parent) = parent
                     && doc.backend == session.backend_id()
+                    && !doc.model_loading()
                 {
                     doc.subscribe(*tab, *parent, &session, self.app_event_tx.clone());
                 } else {
@@ -496,7 +524,7 @@ impl App {
                 self.pending_managed_worktree_creation = false;
             }
         }
-        self.agent_navigation.picker_refresh = None;
+        self.threads.agent_navigation.picker_refresh = None;
         self.last_subagent_backfill_attempt = None;
         self.rate_limit_refresh_state.invalidate_recovery();
         session.worktree_source_config_builder = app_server.worktree_source_config_builder.clone();
@@ -528,15 +556,34 @@ impl App {
                 .for_backend(app_server.backend_id(), &mut self.provider_writes)
                 .with_collaboration_modes(bootstrap.collaboration_modes),
         );
-        self.pending_app_server_requests.clear();
+        let interrupted_overview_owner =
+            self.agents_overview.active_refresh.map(|(_, owner)| owner);
+        if let Some(owner) = interrupted_overview_owner {
+            self.cancel_agents_overview_refresh(owner);
+        }
+        let reconnecting = app_server.backend_id();
+        self.threads.forget_parked_stores(reconnecting);
+        let registry = &self.backend_registry;
+        self.threads
+            .pending_app_server_requests
+            .retain_threads(|id| {
+                ThreadId::from_string(id)
+                    .ok()
+                    .and_then(|id| registry.owner(id))
+                    .is_some_and(|owner| owner != reconnecting)
+            });
         // The displayed task was resumed above. Keep offscreen selections pending until those
         // tasks can be resumed from the server too; their old confirmations cannot arrive.
         let pending_displayed_profile = displayed.and_then(|id| {
-            self.pending_server_profiles.remove(&id).or_else(|| {
-                self.agents_overview
-                    .requested_permission_profiles
-                    .remove(&id)
-            })
+            self.threads
+                .pending_server_profiles
+                .remove(&id)
+                .or_else(|| {
+                    self.threads
+                        .overview
+                        .requested_permission_profiles
+                        .remove(&id)
+                })
         });
         if let Some(selection) = &pending_displayed_profile {
             self.runtime_approval_policy_override = None;
@@ -546,20 +593,41 @@ impl App {
             self.runtime_permission_profile_override = None;
         }
         self.pending_primary_events.clear();
+        self.reconnect.startup_cloud_losses.clear();
         self.pending_plugin_enabled_writes.clear();
         self.pending_hook_enabled_writes.clear();
-        self.temporary_structured_requests.clear();
-        for (_, cancellation) in self.pending_thread_titles.drain() {
-            cancellation.cancel();
-        }
-        self.agents_overview.dispatched_requests.clear();
-        let interrupted_overview_owner =
-            self.agents_overview.active_refresh.map(|(_, owner)| owner);
-        if let Some(owner) = interrupted_overview_owner {
-            self.cancel_agents_overview_refresh(owner);
-        }
-        for input in self.agents_overview.input_states.values_mut() {
-            input.reconnect_pending = true;
+        self.threads
+            .temporary_structured_requests
+            .retain(|thread, _| {
+                registry
+                    .owner(*thread)
+                    .is_some_and(|owner| owner != reconnecting)
+            });
+        self.threads
+            .pending_thread_titles
+            .retain(|(thread, _), cancellation| {
+                if registry
+                    .owner(*thread)
+                    .is_some_and(|owner| owner != reconnecting)
+                {
+                    true
+                } else {
+                    cancellation.cancel();
+                    false
+                }
+            });
+        self.threads
+            .overview
+            .dispatched_requests
+            .retain(|thread, _| {
+                registry
+                    .owner(*thread)
+                    .is_some_and(|owner| owner != reconnecting)
+            });
+        for (thread, input) in &mut self.agents_overview.input_states {
+            if registry.owner(*thread) == Some(reconnecting) {
+                input.reconnect_pending = true;
+            }
         }
         self.pending_startup_thread_start = matches!(
             self.reconnect.presentation,
@@ -567,7 +635,13 @@ impl App {
         );
         // Move cached UI state into fresh channels. Old producers retain the old sender/store,
         // so their late requests cannot leak into recovery. Background threads attach on selection.
-        for (&thread_id, channel) in &mut self.thread_event_channels {
+        for (&thread_id, channel) in &mut self.threads.thread_event_channels {
+            if registry
+                .owner(thread_id)
+                .is_some_and(|owner| owner != reconnecting)
+            {
+                continue;
+            }
             let mut replacement = ThreadEventChannel::new(THREAD_EVENT_CHANNEL_CAPACITY);
             replacement.archived = channel.archived || archived_thread == Some(thread_id);
             replacement.backend_id = channel.backend_id;
@@ -584,13 +658,10 @@ impl App {
             );
             store.pending_interactive_replay = Default::default();
             store.pending_interrupt_turn_id = None;
-            store.active = false;
             if let Some(session) = &mut store.session {
                 session.read_only_history = true;
             }
-            store
-                .buffer
-                .retain(|event| matches!(event, ThreadBufferedEvent::Notification(_)));
+            store.retain_notifications();
             if let Some(input) = store.input_state.as_mut() {
                 input.reconnect_pending = true;
             }
@@ -606,7 +677,7 @@ impl App {
         if let Some(mut started) = thread {
             let id = started.session.thread_id;
             if pending_displayed_profile.is_none()
-                && let Some(channel) = self.thread_event_channels.get(&id)
+                && let Some(channel) = self.threads.thread_event_channels.get(&id)
                 && let Some(cached) = channel.store.lock().await.session.as_ref()
             {
                 self.restore_runtime_permissions(&mut started.session, cached);
@@ -617,9 +688,9 @@ impl App {
                 .iter()
                 .any(|turn| turn.status == TurnStatus::InProgress)
             {
-                self.agent_navigation.mark_running(id);
+                self.threads.agent_navigation.mark_running(id);
             } else {
-                self.agent_navigation.mark_stopped(id);
+                self.threads.agent_navigation.mark_stopped(id);
             }
             if self.primary_thread_id == Some(id) {
                 self.restore_sidebar_agent_outcomes(
@@ -631,7 +702,7 @@ impl App {
                 crate::terminal_program_status::set_primary_session(Some(&started.session));
             }
             if started.blocks_direct_input {
-                self.agent_navigation.mark_parent_owned(id);
+                self.threads.agent_navigation.mark_parent_owned(id);
             }
             let prompt_cache = self.prompt_cache_for_thread(id).await;
             let mut channel = ThreadEventChannel::new(THREAD_EVENT_CHANNEL_CAPACITY);
@@ -642,12 +713,11 @@ impl App {
                 store.set_session(started.session, started.turns);
                 store.input_state = input.clone();
             }
-            self.thread_event_channels.insert(id, channel);
+            self.threads.thread_event_channels.insert(id, channel);
         }
         if let Some(id) = displayed
-            && let Some(snapshot) = self.activate_thread_for_replay(id).await
+            && let Some(snapshot) = self.snapshot_for_replay(id).await
         {
-            self.active_thread_id = Some(id);
             self.recap.seed_from_turns(&snapshot.turns, Instant::now());
             if let Err(err) = self
                 .render_thread_snapshot(
@@ -662,20 +732,20 @@ impl App {
                 }
                 return Err(err);
             }
-            self.attach_prompt_cache(id).await;
             self.config = self.chat_widget.config_ref().clone();
             if self.thread_unavailable(id) && !self.chat_widget.is_read_only_view() {
-                self.agent_navigation.mark_stopped(id);
+                self.threads.agent_navigation.mark_stopped(id);
                 self.chat_widget.pause_unavailable_thread();
                 self.chat_widget.add_info_message("This conversation is unavailable. Its cached transcript and draft remain here; input is paused. Open the agent picker or return to the parent to continue.".into(), /*hint*/ None);
             } else {
                 self.schedule_recap_check(id, Instant::now());
             }
         } else {
-            self.active_thread_id = None;
+            self.thread_views.detach();
             self.primary_thread_id = None;
             crate::terminal_program_status::set_primary_session(/*session*/ None);
             self.primary_session_configured = None;
+            self.park_dot();
             let init = self.chatwidget_init_for_forked_or_resumed_thread(
                 tui,
                 self.config.clone(),
@@ -693,7 +763,8 @@ impl App {
             self.repaint_agents_overview();
         } else if self.reconnect.presentation == ReconnectPresentation::Overview {
             let threads = self
-                .agents_overview
+                .threads
+                .overview
                 .threads
                 .values()
                 .flatten()
@@ -714,13 +785,26 @@ impl App {
             );
         }
         // Only accept fresh task-tool calls once this connection and its event queue are adopted.
+        let sender = self.backend_completion_sender(app_server.backend_id());
         if let ThreadToolTransport::Mcp(server) = app_server.thread_tool_transport() {
-            server.reconnect(app_server.request_handle(), self.app_event_tx.clone());
+            server.reconnect(app_server.request_handle(), sender);
         }
         self.reconnect.offline = false;
         if self.chat_widget.refresh_config_panel(/*notice*/ None) {
             self.app_event_tx
                 .send(AppEvent::RefreshConfigReasoningSummary);
+        }
+        self.threads.dots.directory = Default::default();
+        self.restart_dot_subscription();
+        if left_dot {
+            self.threads.dots.origin = None;
+            self.recheck_dot_login(app_server);
+            if let Some(id) = displayed {
+                self.app_event_tx
+                    .send(AppEvent::Dot(crate::dot::Event::RestoreCodingView(id)));
+            }
+        } else if self.overview_selected_index().is_some() {
+            self.discover_dot_for_agents(app_server);
         }
         if self.agents_overview.workspace.is_open()
             || self.reconnect.presentation == ReconnectPresentation::Overview

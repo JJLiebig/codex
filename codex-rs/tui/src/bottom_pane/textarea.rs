@@ -1,6 +1,10 @@
 //! The textarea owns editable composer text, placeholder elements, cursor/wrap state, and a
 //! single-entry kill buffer, including atomic ranges; rich payloads remain composer-owned.
+//! A pending image reservation follows nonoverlapping edits with left affinity at its boundary;
+//! overlapping edits and whole-buffer replacements invalidate it.
 //! Single-line inputs ignore line breaks and scroll horizontally.
+//! A text revision records edits even when they restore identical content; cursor movement
+//! leaves that revision unchanged.
 //!
 //! Whole-buffer replacement APIs intentionally rebuild only the visible draft state. They clear
 //! element ranges and derived cursor/wrapping caches, but they keep the kill buffer intact so a
@@ -56,6 +60,7 @@ use unicode_segmentation::UnicodeSegmentation;
 mod editing;
 mod hyperlinks;
 mod mouse;
+mod paste_anchor;
 pub(in crate::bottom_pane) mod register;
 mod single_line;
 mod vim;
@@ -143,7 +148,11 @@ pub(crate) struct TextElementSnapshot {
 /// will appear to restore stale text from the user's perspective.
 #[derive(Debug)]
 pub(crate) struct TextArea {
+    paste_anchor: Option<paste_anchor::PasteAnchor>,
+    /// Byte position of the original slash in a recalled model prompt, until edited away.
+    pub(super) literal_slash: Option<usize>,
     prefix_insertion_revision: u64,
+    text_revision: u64,
     text: String,
     single_line: bool,
     cursor_pos: usize,
@@ -216,8 +225,11 @@ impl TextArea {
     pub fn new() -> Self {
         let defaults = RuntimeKeymap::defaults();
         Self {
+            paste_anchor: None,
             text: String::new(),
+            literal_slash: None,
             prefix_insertion_revision: 0,
+            text_revision: 0,
             single_line: false,
             cursor_pos: 0,
             mouse_selection: None,
@@ -278,10 +290,13 @@ impl TextArea {
     }
 
     fn set_text_inner(&mut self, text: &str, elements: Option<&[UserTextElement]>) {
+        self.paste_anchor = None;
+        self.literal_slash = None;
         let filtered = self.filter_line_breaks(text);
         let text = filtered.as_ref();
         self.mouse_selection = None;
         // Stage 1: replace the raw text and keep the cursor in a safe byte range.
+        self.text_revision = self.text_revision.wrapping_add(1);
         self.text = text.to_string();
         self.cursor_pos = self.cursor_pos.clamp(0, self.text.len());
         // Stage 2: rebuild element ranges from scratch against the new text.
@@ -462,14 +477,19 @@ impl TextArea {
             return None;
         }
         Some(match self.vim_mode {
-            VimMode::Normal => "Vim: Normal".magenta(),
-            VimMode::Insert => "Vim: Insert".green(),
-            VimMode::Replace => "Vim: Replace".cyan(),
+            VimMode::Normal => "NORMAL".magenta(),
+            VimMode::Insert => "INSERT".green(),
+            VimMode::Replace => "REPLACE".cyan(),
         })
     }
 
     pub fn text(&self) -> &str {
         &self.text
+    }
+
+    /// Changes on text edits, including replacements with identical content.
+    pub(crate) fn text_revision(&self) -> u64 {
+        self.text_revision
     }
 
     /// Changes when an edit inserts text at the beginning, but not when deletion exposes text.
@@ -486,6 +506,10 @@ impl TextArea {
         if pos == 0 && !text.is_empty() {
             self.prefix_insertion_revision = self.prefix_insertion_revision.wrapping_add(1);
         }
+        if !text.is_empty() {
+            self.text_revision = self.text_revision.wrapping_add(1);
+        }
+        self.edit_anchors(pos..pos, text.len());
         self.text.insert_str(pos, text);
         self.wrap_cache.replace(None);
         if pos <= self.cursor_pos {
@@ -523,6 +547,8 @@ impl TextArea {
         if start == 0 && !text.is_empty() {
             self.prefix_insertion_revision = self.prefix_insertion_revision.wrapping_add(1);
         }
+        self.text_revision = self.text_revision.wrapping_add(1);
+        self.edit_anchors(range.clone(), text.len());
         self.text.replace_range(range, text);
         self.wrap_cache.replace(None);
         self.preferred_col = None;
@@ -570,6 +596,50 @@ impl TextArea {
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn cursor_pos(&self, area: Rect) -> Option<(u16, u16)> {
         self.cursor_pos_with_state(area, TextAreaState::default())
+    }
+
+    pub(super) fn can_preview_insertion(&self) -> bool {
+        let target = self.edit_target();
+        !target.replaces_text() && target.start() == self.cursor() && !self.is_vim_replace_mode()
+    }
+
+    /// A preview takes one spare cell on the caret's row. Defer to the editor when the
+    /// insertion might rewrap text or shift multi-column glyphs. For a short ASCII draft
+    /// the suffix can move as already styled cells without re-laying out the text.
+    pub(super) fn preview_suffix_width(&self, area: Rect, x: u16) -> Option<usize> {
+        let text = self.text();
+        let cursor = self.cursor();
+        if x >= area.right().saturating_sub(1) {
+            return None;
+        }
+        // An empty or whitespace-only soft continuation can move back to the previous
+        // row when trailing spaces become interior separators. Use the actual draw's
+        // cached layout. A preflight wrap outside the timed paint can delay queued input.
+        let lines = self.wrapped_lines(area.width);
+        let row = lines
+            .partition_point(|line| line.start <= cursor)
+            .checked_sub(1)?;
+        let start = lines[row].start;
+        if start > 0 && !text[..start].ends_with('\n') && text[start..cursor].trim().is_empty() {
+            return None;
+        }
+        let suffix = &text[cursor..];
+        let suffix_width = if suffix.is_empty() || suffix.starts_with('\n') {
+            0
+        } else {
+            (text.len() + 1 < usize::from(area.width)
+                && suffix.len() + 1 < usize::from(area.right() - x)
+                && text.bytes().all(|b| b.is_ascii_graphic() || b == b' '))
+            .then_some(suffix.len())?
+        };
+
+        let wrap_cache = self.wrap_cache.borrow();
+        let links = wrap_cache
+            .as_ref()?
+            .hyperlinks
+            .get_or_init(|| hyperlinks::HyperlinkCache::new(text, &lines));
+        // Moving existing cells cannot update the destination of an edited URL.
+        (!links.touches_link(text, row, start, cursor)).then_some(suffix_width)
     }
 
     /// Returns an on-screen cursor position within `area`, accounting for wrapping and scrolling.
@@ -1762,7 +1832,9 @@ impl TextArea {
         let inserted_len = new.len();
         let diff = inserted_len as isize - removed_len as isize;
 
-        self.mouse_selection = None;
+        self.shift_selection_origin(end, diff);
+        self.text_revision = self.text_revision.wrapping_add(1);
+        self.edit_anchors(range.clone(), new.len());
         self.text.replace_range(range, new);
         self.wrap_cache.replace(None);
         self.preferred_col = None;

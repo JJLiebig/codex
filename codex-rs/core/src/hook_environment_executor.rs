@@ -19,6 +19,7 @@ use codex_hooks::HookEnvironmentExecutor;
 use codex_hooks::Hooks;
 use codex_network_proxy::NetworkProxy;
 use codex_protocol::models::PermissionProfile;
+use codex_utils_path_uri::PathUri;
 use futures::FutureExt;
 use futures::future::BoxFuture;
 
@@ -32,6 +33,9 @@ use crate::tools::network_approval::remote_network_proxy_launch;
 use crate::tools::sandboxing::ToolError;
 use crate::unified_exec::exec_env_policy_from_shell_policy;
 
+// Each write costs a round trip. 10 MiB fits below both the 16 MiB WebSocket frame
+// limit and the 64 MiB Noise message limit after Base64 encoding.
+const HOOK_INPUT_CHUNK_BYTES: usize = 10 * 1024 * 1024;
 const MAX_HOOK_OUTPUT_BYTES: usize = 1024 * 1024;
 
 pub(crate) fn with_environment_hooks(
@@ -44,6 +48,7 @@ pub(crate) fn with_environment_hooks(
         turn,
         environments,
         /*target_environments*/ &[],
+        /*tool_cwd*/ None,
     )
 }
 
@@ -52,9 +57,18 @@ pub(crate) fn with_tool_environment_hooks(
     turn: &Arc<TurnContext>,
     environments: &TurnEnvironmentSnapshot,
     target_environments: &[&str],
+    tool_cwd: Option<&PathUri>,
 ) -> Hooks {
+    let mut sources = environment_hook_sources(environments, target_environments);
+    if let ([environment_id], Some(cwd)) = (target_environments, tool_cwd)
+        && let Some(source) = sources
+            .iter_mut()
+            .find(|source| source.environment_id == *environment_id)
+    {
+        source.tool_cwd = Some(cwd.clone());
+    }
     session.hooks().with_environment_hooks(
-        environment_hook_sources(environments, target_environments),
+        sources,
         Arc::new(EnvironmentCommandExecutor {
             environments: environments.clone(),
             session: Arc::clone(session),
@@ -77,6 +91,7 @@ pub(crate) fn environment_hook_sources(
         .map(|environment| EnvironmentHookSource {
             environment_id: environment.selection.environment_id.clone(),
             cwd: environment.cwd().clone(),
+            tool_cwd: None,
             hooks: environment.config().environment_hooks.clone(),
         })
         .collect()
@@ -100,14 +115,15 @@ impl EnvironmentCommandExecutor {
             &self.session,
             &self.turn,
             Some(environment),
-            self.turn.network.clone(),
+            self.turn
+                .network_for(environment.permission_profile())
+                .cloned(),
             &environment.selection.environment_id,
             environment.permission_profile(),
             environment.config().network_policy.as_ref(),
             process_id.as_str(),
             /*fallback_policy_decider*/ None,
-        )
-        .await?;
+        )?;
         let network_proxy = if let Some(network) = &network {
             let (launch, _) = remote_network_proxy_launch(environment, network, &self.turn).await?;
             launch.proxy.enabled.then_some(launch)
@@ -167,7 +183,7 @@ impl HookEnvironmentExecutor for EnvironmentCommandExecutor {
         let environment_id = environment_id.to_owned();
         let command = command.to_owned();
         let env = env.clone();
-        let input_json = input_json.to_owned();
+        let input_json = format!("{input_json}\n").into_bytes();
         async move {
             let environment = self
                 .environments
@@ -181,7 +197,6 @@ impl HookEnvironmentExecutor for EnvironmentCommandExecutor {
 
             // Exec-server keeps pipe stdin open and older executors have no close-stdin RPC.
             // JSON is one line: read precisely that line, then give the hook a pipe that reaches EOF.
-            let input_json = format!("{input_json}\n").into_bytes();
             let script = match shell.shell_type {
                 // Start the hook on a new line so a leading `(` doesn't become Bash's arithmetic `((`.
                 ShellType::Sh | ShellType::Bash | ShellType::Zsh => format!(
@@ -216,10 +231,13 @@ impl HookEnvironmentExecutor for EnvironmentCommandExecutor {
             let mut guard = HookProcessGuard(Some(Arc::clone(&process)));
             let events = process.subscribe_events();
             let output = tokio::time::timeout_at(deadline, async {
-                let written = process.write(input_json).await?;
-                if written.status != codex_exec_server::WriteStatus::Accepted {
-                    bail!("hook process did not accept its input: {:?}", written.status);
+                for chunk in input_json.chunks(HOOK_INPUT_CHUNK_BYTES) {
+                    let written = process.write(chunk.to_vec()).await?;
+                    if written.status != codex_exec_server::WriteStatus::Accepted {
+                        bail!("hook process did not accept its input: {:?}", written.status);
+                    }
                 }
+                drop(input_json);
                 // A finished hook can deliver its decision while the read RPC is still queued.
                 tokio::select! {
                     biased;

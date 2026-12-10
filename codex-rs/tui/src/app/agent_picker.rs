@@ -3,10 +3,12 @@
 use super::agent_navigation::AgentPickerThreadVisibility;
 use super::app_server_event_targets::ServerNotificationThreadTarget;
 use super::app_server_event_targets::server_notification_thread_target;
+use super::native_history::NativeHistory;
 use super::sidebar_subagents::PendingLink;
 use super::*;
 use crate::app_event::AgentPickerThreadRefresh;
 use crate::multi_agents::CollabHistoryCell;
+use crate::transcript_view::TranscriptView;
 use codex_app_server_protocol::RequestId;
 use codex_app_server_protocol::SortDirection;
 use codex_app_server_protocol::ThreadListParams;
@@ -18,6 +20,38 @@ use std::collections::HashSet;
 pub(super) const AGENT_PICKER_VIEW_ID: &str = "agent-picker";
 const AGENT_PICKER_PAGE_SIZE: u32 = 100;
 const AGENT_PICKER_MAX_THREADS: usize = 1_000;
+
+fn refresh_collab_rows(
+    widget: &ChatWidget,
+    cells: &mut [Arc<dyn HistoryCell>],
+    view: &mut TranscriptView,
+    mut native: Option<&mut NativeHistory>,
+    mut overlay: Option<&mut Overlay>,
+) -> bool {
+    let mut changed = false;
+    for index in 0..cells.len() {
+        let Some(updated) = cells[index]
+            .as_any()
+            .downcast_ref::<CollabHistoryCell>()
+            .and_then(|cell| cell.refreshed(|id| widget.collab_agent_metadata(id)))
+        else {
+            continue;
+        };
+        let replacement: Arc<dyn HistoryCell> = Arc::new(updated);
+        let range = index..index + 1;
+        view.replace_range(cells, range.clone(), &replacement);
+        if let Some(native) = native.as_deref_mut() {
+            // Update pending output without rewriting scrollback already handed to the terminal.
+            native.consolidate(&cells[range.clone()], &replacement);
+        }
+        if let Some(Overlay::Transcript(overlay)) = overlay.as_deref_mut() {
+            overlay.consolidate_cells(range, Arc::clone(&replacement));
+        }
+        cells[index] = replacement;
+        changed = true;
+    }
+    changed
+}
 
 impl App {
     pub(super) fn prepare_collab_history(
@@ -36,7 +70,7 @@ impl App {
             && let Some(root) = self.primary_thread_id
             && cell.needs_names()
             && (self.initial_history_replay_buffer.is_some()
-                || !self.agent_navigation.queue_picker_refresh(root))
+                || !self.threads.agent_navigation.queue_picker_refresh(root))
         {
             self.refresh_agent_picker_threads(app_server, root);
         }
@@ -44,36 +78,34 @@ impl App {
 
     pub(super) fn refresh_collab_history(&mut self) {
         let mut changed = false;
-        let focused = (&mut self.transcript_cells, &mut self.transcript_view, true);
-        let parked = self
-            .side_companions
-            .values_mut()
-            .map(|pane| (&mut pane.cells, &mut pane.view, false));
-        for (cells, view, is_focused) in std::iter::once(focused).chain(parked) {
-            for index in 0..cells.len() {
-                let Some(updated) = cells[index]
-                    .as_any()
-                    .downcast_ref::<CollabHistoryCell>()
-                    .and_then(|cell| {
-                        cell.refreshed(|id| self.chat_widget.collab_agent_metadata(id))
-                    })
-                else {
-                    continue;
-                };
-                let replacement: Arc<dyn HistoryCell> = Arc::new(updated);
-                let range = index..index + 1;
-                view.replace_range(cells, range.clone(), &replacement);
-                if is_focused {
-                    // Update pending output without rewriting scrollback already handed to the terminal.
-                    self.native_history
-                        .consolidate(&cells[range.clone()], &replacement);
-                    if let Some(Overlay::Transcript(overlay)) = &mut self.overlay {
-                        overlay.consolidate_cells(range, Arc::clone(&replacement));
-                    }
-                }
-                cells[index] = replacement;
-                changed = true;
+        let selected = self.thread_views.current_key();
+        let metadata = Arc::clone(&self.chat_widget.collab_agent_metadata);
+        for (key, view) in self
+            .thread_views
+            .iter_including_voice_mut(&mut self.background_voice)
+        {
+            if let (Some(selected), Some(key)) = (selected, key)
+                && key.backend_id != selected.backend_id
+            {
+                continue;
             }
+            view.chat_widget.collab_agent_metadata = Arc::clone(&metadata);
+            changed |= refresh_collab_rows(
+                &view.chat_widget,
+                &mut view.transcript_cells,
+                &mut view.transcript_view,
+                Some(&mut view.native_history),
+                self.overlay.as_mut().filter(|_| key == selected),
+            );
+        }
+        for pane in self.threads.side_companions.values_mut() {
+            changed |= refresh_collab_rows(
+                &self.thread_views.current().chat_widget,
+                &mut pane.cells,
+                &mut pane.view,
+                /*native*/ None,
+                /*overlay*/ None,
+            );
         }
         if changed {
             self.chat_widget.request_redraw();
@@ -85,7 +117,7 @@ impl App {
         app_server: &AppServerSession,
         root: ThreadId,
     ) {
-        let Some(request_id) = self.agent_navigation.begin_picker_refresh(root) else {
+        let Some(request_id) = self.threads.agent_navigation.begin_picker_refresh(root) else {
             return;
         };
         let request_handle = app_server.request_handle();
@@ -181,9 +213,11 @@ impl App {
         result: Result<AgentPickerThreadRefresh, String>,
     ) -> Option<PendingLink> {
         let completion = self
+            .threads
             .agent_navigation
             .finish_picker_refresh(root, request_id)?;
         let pending_link = self
+            .threads
             .sidebars
             .get_mut(&Some(root))
             .and_then(|pane| pane.agents.pending_link.take());
@@ -209,10 +243,11 @@ impl App {
                 );
             }
             let live = self
+                .threads
                 .thread_event_channels
                 .get(&thread_id)
                 .is_some_and(|channel| channel.attachment() == ThreadEventAttachment::Live);
-            let previous = self.agent_navigation.get(&thread_id);
+            let previous = self.threads.agent_navigation.get(&thread_id);
             let is_running = matches!(thread.status, ThreadStatus::Active { .. });
             let update_liveness = previous.is_none() || !is_running;
             let is_closed = !live && matches!(thread.status, ThreadStatus::NotLoaded);
@@ -238,12 +273,16 @@ impl App {
                 .agent_role
                 .or_else(|| previous.and_then(|entry| entry.agent_role.clone()));
             if thread.can_accept_direct_input == Some(false) {
-                self.agent_navigation.mark_parent_owned(thread_id);
+                self.threads.agent_navigation.mark_parent_owned(thread_id);
             }
             self.upsert_agent_picker_thread(thread_id, agent_nickname, agent_role, is_closed);
-            self.agent_navigation.set_agent_path(thread_id, agent_path);
+            self.threads
+                .agent_navigation
+                .set_agent_path(thread_id, agent_path);
             if !live && update_liveness {
-                self.agent_navigation.set_running(thread_id, is_running);
+                self.threads
+                    .agent_navigation
+                    .set_running(thread_id, is_running);
             }
             if sidebar_agent && !live {
                 self.seed_discovered_sidebar_agent(root, thread_id, &thread.status);
@@ -271,7 +310,9 @@ impl App {
                 );
             }
         }
-        self.agent_navigation.prune_untracked_picker_exclusions();
+        self.threads
+            .agent_navigation
+            .prune_untracked_picker_exclusions();
 
         self.refresh_collab_history();
         self.refresh_agent_picker();
@@ -281,7 +322,7 @@ impl App {
             if pending_link
                 .as_ref()
                 .is_some_and(|link| !self.is_confirmed_sidebar_agent(root, link.agent))
-                && let Some(pane) = self.sidebars.get_mut(&Some(root))
+                && let Some(pane) = self.threads.sidebars.get_mut(&Some(root))
             {
                 pane.agents.pending_link = pending_link.take();
             }
@@ -305,12 +346,13 @@ impl App {
         visibility: AgentPickerThreadVisibility,
     ) {
         if matches!(visibility, AgentPickerThreadVisibility::Hidden) {
-            self.agent_navigation.mark_stopped(thread_id);
-            if let Some(channel) = self.thread_event_channels.get_mut(&thread_id) {
+            self.threads.agent_navigation.mark_stopped(thread_id);
+            if let Some(channel) = self.threads.thread_event_channels.get_mut(&thread_id) {
                 channel.mark_replay_only();
             }
         }
-        self.agent_navigation
+        self.threads
+            .agent_navigation
             .set_picker_thread_visibility(thread_id, visibility);
     }
 
@@ -330,11 +372,12 @@ impl App {
             return;
         };
         let refresh_uncached_thread = matches!(visibility, AgentPickerThreadVisibility::Visible)
-            && self.agent_navigation.get(&thread_id).is_none();
+            && self.threads.agent_navigation.get(&thread_id).is_none();
         self.set_agent_picker_thread_visibility(thread_id, visibility);
         if refresh_uncached_thread
             && let Some(primary_thread_id) = self.primary_thread_id
             && !self
+                .threads
                 .agent_navigation
                 .queue_picker_refresh(primary_thread_id)
         {
@@ -346,6 +389,7 @@ impl App {
     pub(super) fn refresh_agent_picker(&mut self) -> bool {
         self.sync_active_agent_label();
         let pending = self
+            .threads
             .agent_navigation
             .pending_approval_threads()
             .map(|id| self.thread_label(id))
@@ -357,7 +401,13 @@ impl App {
         let selected = self
             .chat_widget
             .selected_index_for_present_view(AGENT_PICKER_VIEW_ID)
-            .and_then(|index| self.agent_navigation.picker_row_ids.get(index).copied());
+            .and_then(|index| {
+                self.threads
+                    .agent_navigation
+                    .picker_row_ids
+                    .get(index)
+                    .copied()
+            });
         let params = self.agent_picker_selection_view_params(selected);
         self.chat_widget
             .replace_selection_view_if_present(AGENT_PICKER_VIEW_ID, params)

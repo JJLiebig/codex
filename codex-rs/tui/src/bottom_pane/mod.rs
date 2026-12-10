@@ -60,7 +60,6 @@ pub(crate) use bottom_pane_view::BottomPaneView;
 pub(crate) use bottom_pane_view::ViewCompletion;
 pub(crate) use bottom_pane_view::ViewPresentation;
 use codex_app_server_protocol::SkillMetadata;
-use codex_app_server_protocol::ToolRequestUserInputParams;
 use codex_features::Features;
 use codex_file_search::FileMatch;
 use codex_plugin::PluginCapabilitySummary;
@@ -127,6 +126,7 @@ pub(crate) use async_questions::QuestionSubmission;
 pub(crate) use mcp_server_elicitation::McpServerElicitationFormRequest;
 pub(crate) use mcp_server_elicitation::McpServerElicitationOverlay;
 pub(crate) use request_user_input::RequestUserInputOverlay;
+pub(crate) use request_user_input::UserInputRequest;
 pub(crate) use status_line_style::StatusLineAccent;
 pub(crate) use status_line_style::status_line_from_segments;
 pub(crate) use voice_strip::VoiceStripPhase;
@@ -254,6 +254,8 @@ pub(crate) use selection_tabs::SelectionTab;
 /// Keeping a single value ensures Ctrl+C and Ctrl+D behave identically.
 pub(crate) const QUIT_SHORTCUT_TIMEOUT: Duration = Duration::from_secs(1);
 
+pub(crate) const PASTE_REVIEW_HINT: &str = "Paste pending. Review the draft before sending.";
+
 const PROMPT_TYPING_IDLE_DELAY: Duration = Duration::from_secs(1);
 
 /// Whether Ctrl+C/Ctrl+D require a second press to quit.
@@ -277,6 +279,7 @@ pub(crate) enum CancellationEvent {
 pub(crate) use chat_composer::ChatComposer;
 pub(crate) use chat_composer::ChatComposerConfig;
 pub(crate) use chat_composer::ClipboardPasteTarget;
+pub(crate) use chat_composer::CommandPrefixHandling;
 pub(crate) use chat_composer::ComposerDraftSnapshot;
 pub(crate) use chat_composer::DisconnectedCommandState;
 pub(crate) use chat_composer::InputResult;
@@ -511,6 +514,15 @@ impl BottomPane {
         self.composer.command_center_enabled = true;
     }
 
+    pub(crate) fn set_dot_command_enabled(&mut self, enabled: bool) {
+        self.composer.dots_enabled = enabled;
+    }
+
+    pub(crate) fn enable_dot_images(&mut self) {
+        self.composer.dot_images = true;
+        self.composer.set_image_paste_enabled(/*enabled*/ true);
+    }
+
     pub(crate) fn agents_navigation_key_available(&self) -> bool {
         let left = KeyEvent::from(KeyCode::Left);
         self.composer.agents_navigation_key_available()
@@ -679,13 +691,22 @@ impl BottomPane {
         self.request_redraw();
     }
 
-    pub fn set_service_tier_commands(&mut self, commands: Vec<ServiceTierCommand>) {
-        self.composer.set_service_tier_commands(commands);
+    pub fn set_service_tier_commands(
+        &mut self,
+        commands: Vec<ServiceTierCommand>,
+        speeds: crate::slash_command_settings::ModelSpeeds,
+    ) {
+        self.composer.set_service_tier_commands(commands, speeds);
         self.request_redraw();
     }
 
     pub fn set_goal_command_enabled(&mut self, enabled: bool) {
         self.composer.set_goal_command_enabled(enabled);
+        self.request_redraw();
+    }
+
+    pub(crate) fn set_pets_command_enabled(&mut self, enabled: bool) {
+        self.composer.set_pets_command_enabled(enabled);
         self.request_redraw();
     }
 
@@ -1023,6 +1044,13 @@ impl BottomPane {
                 )
             };
 
+            if self.queued_prompt_needs_draw() {
+                self.suppress_current_view_key_until_release(
+                    routed_key,
+                    Instant::now(),
+                    ActivationKeySuppression::ViewTransition,
+                );
+            }
             if ctrl_c_completed {
                 self.pop_active_view_with_completion(completion);
                 if let Some(next_view) = self.view_stack.last()
@@ -1246,15 +1274,15 @@ impl BottomPane {
         text_elements: Vec<TextElement>,
         local_image_paths: Vec<PathBuf>,
         mention_bindings: Vec<MentionBinding>,
-        shell_prefix: ShellPrefixHandling,
+        command_prefix: CommandPrefixHandling,
     ) {
         self.composer.edit_stored_draft(|composer| {
-            composer.set_text_content_with_shell_prefix(
+            composer.set_text_content_with_command_prefix(
                 text,
                 text_elements,
                 local_image_paths,
                 mention_bindings,
-                shell_prefix,
+                command_prefix,
             );
             composer.move_cursor_to_end();
         });
@@ -1318,6 +1346,10 @@ impl BottomPane {
     #[cfg(test)]
     pub(crate) fn composer_local_image_paths(&self) -> Vec<PathBuf> {
         self.composer.local_image_paths()
+    }
+
+    pub(crate) fn composer_text_revision(&self) -> u64 {
+        self.composer.text_revision()
     }
 
     pub(crate) fn composer_text_with_pending(&self) -> String {
@@ -1965,6 +1997,11 @@ impl BottomPane {
         !self.view_stack.is_empty()
     }
 
+    pub(crate) fn queued_prompt_needs_draw(&self) -> bool {
+        self.active_view()
+            .is_some_and(BottomPaneView::queued_prompt_needs_draw)
+    }
+
     pub(crate) fn active_view_accepts_input_when_disconnected(&self) -> bool {
         self.active_view()
             .is_some_and(BottomPaneView::accepts_input_when_disconnected)
@@ -2191,7 +2228,7 @@ impl BottomPane {
     }
 
     /// Called when the agent requests user input.
-    pub fn push_user_input_request(&mut self, request: ToolRequestUserInputParams) {
+    pub fn push_user_input_request(&mut self, request: UserInputRequest) {
         let request = if let Some(view) = self.view_stack.last_mut() {
             match view.try_consume_user_input_request(request) {
                 Some(request) => request,
@@ -2441,7 +2478,38 @@ impl BottomPane {
         }
     }
 
+    pub(crate) fn reserve_image_paste(&mut self, cancel: tokio_util::sync::CancellationToken) {
+        self.prepare_composer_clipboard_paste();
+        self.composer.reserve_image_paste(cancel);
+    }
+
+    pub(crate) fn image_paste_is_current(&self) -> bool {
+        !self.has_active_view() && self.composer.image_paste_is_current()
+    }
+
+    pub(crate) fn finish_image_paste(&mut self, paths: Vec<tempfile::TempPath>) {
+        self.composer.finish_image_paste(paths);
+    }
+
     pub(crate) fn is_in_paste_burst(&self) -> bool {
+        self.composer.is_in_paste_burst() || self.other_editor_in_paste_burst()
+    }
+
+    pub(crate) fn prepare_typing_preview(&mut self) -> bool {
+        // Popup selections are filtered by the committed draft. Paint both together.
+        self.no_modal_or_popup_active()
+            && !self.other_editor_in_paste_burst()
+            && self
+                .composer
+                .prepare_typing_preview(tokio::time::Instant::now().into_std())
+    }
+
+    pub(crate) fn finish_typing_preview(&mut self) {
+        self.composer
+            .finish_typing_preview(tokio::time::Instant::now().into_std());
+    }
+
+    fn other_editor_in_paste_burst(&self) -> bool {
         self.view_stack
             .last()
             .is_some_and(|view| view.is_in_paste_burst())
@@ -2449,7 +2517,6 @@ impl BottomPane {
                 .questions
                 .as_deref()
                 .is_some_and(bottom_pane_view::BottomPaneView::is_in_paste_burst)
-            || self.composer.is_in_paste_burst()
     }
 
     pub(crate) fn on_history_lookup_response(&mut self, response: HistoryLookupResponse) {
@@ -2498,9 +2565,9 @@ impl BottomPane {
             .flush_pending_input_with_shell_prefix(ShellPrefixHandling::Literal);
     }
 
-    pub(crate) fn attach_image(&mut self, path: PathBuf) {
+    pub(crate) fn attach_images(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
         if !self.has_active_view() {
-            self.composer.attach_image(path);
+            self.composer.attach_images(paths);
             self.request_redraw();
         }
     }
@@ -2546,6 +2613,7 @@ impl BottomPane {
     pub(crate) fn backdrop_with_options<'a>(
         &'a self,
         mut options: ComposerRenderOptions<'a>,
+        status_override: Option<String>,
     ) -> RenderableItem<'a> {
         let views = if self.centered_dialog().is_some() {
             options.is_dialog_backdrop = true;
@@ -2553,7 +2621,7 @@ impl BottomPane {
         } else {
             &self.view_stack
         };
-        self.renderable_for_views(options, views, /*status_override*/ None)
+        self.renderable_for_views(options, views, status_override)
     }
 
     fn renderable_for_views<'a>(
@@ -2887,7 +2955,8 @@ mod tests {
         let mut pane = test_pane(AppEventSender::new(tx));
         pane.composer.handle_key_event(KeyCode::Char('a').into());
         pane.prepare_composer_clipboard_paste();
-        pane.attach_image(std::path::PathBuf::from("example.png"));
+        pane.attach_images([PathBuf::from("first.png"), PathBuf::from("second.png")]);
+        assert_eq!(pane.composer.current_text(), "a[Image #1][Image #2]");
         pane.composer.handle_key_event(KeyCode::F(7).into());
         assert_eq!(pane.composer.current_text(), "a");
         assert!(pane.composer.local_image_paths().is_empty());
@@ -2937,12 +3006,10 @@ mod tests {
             pane.handle_key_event(KeyEvent::from(KeyCode::Char(ch)));
         }
         assert!(pane.composer.is_in_paste_burst());
-        let request = ToolRequestUserInputParams {
-            thread_id: "thread".into(),
-            turn_id: "turn".into(),
-            item_id: "call".into(),
+        let request = UserInputRequest {
+            request_id: codex_app_server_protocol::RequestId::String("call".into()),
+            thread_id: codex_protocol::ThreadId::new(),
             is_blocking: true,
-            auto_resolution_ms: None,
             questions: vec![codex_app_server_protocol::ToolRequestUserInputQuestion {
                 id: "question".into(),
                 header: String::new(),
@@ -4526,6 +4593,3 @@ mod tests {
         assert_eq!(lower_view_handle_calls.get(), 0);
     }
 }
-
-#[path = "codex_plus_plus/transient_status.rs"]
-mod transient_status;

@@ -57,10 +57,15 @@ use std::time::Duration;
 use tracing::instrument;
 use url::Url;
 
+mod account_skills;
 mod catalog_cache;
 mod plugin_capabilities;
 mod remote_installed_plugin_sync;
 mod search;
+
+pub use account_skills::AccountSkill;
+pub use account_skills::fetch_cloud_account_skills;
+pub use account_skills::is_account_skill_uri;
 mod share;
 
 #[cfg(test)]
@@ -433,6 +438,7 @@ pub struct RemotePluginShareSummary {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct RemotePluginDetail {
+    pub(crate) scope: RemotePluginScope,
     pub marketplace_name: String,
     pub marketplace_display_name: String,
     pub summary: RemotePluginSummary,
@@ -767,6 +773,8 @@ struct RemotePluginReleaseInterfaceResponse {
 struct RemotePluginReleaseResponse {
     #[serde(default)]
     version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    requires_local_executor: Option<bool>,
     display_name: String,
     description: String,
     #[serde(flatten)]
@@ -1420,6 +1428,37 @@ pub(crate) async fn fetch_remote_installed_plugins(
     .await
 }
 
+/// Reads the signed-in account's Cloud-compatible installations without materializing bundles.
+pub async fn fetch_cloud_installed_plugin_marketplaces(
+    config: &RemotePluginServiceConfig,
+    auth: &CodexAuth,
+) -> Result<Vec<RemoteMarketplace>, RemotePluginCatalogError> {
+    let auth = ensure_chatgpt_auth(Some(auth))?;
+    let plugins = fetch_installed_plugins(
+        config,
+        auth,
+        RemoteInstalledPluginScope::All,
+        /*include_download_urls*/ false,
+        InstalledPluginDisplayAssets::Skip,
+    )
+    .await?
+    .into_iter()
+    .filter(|item| {
+        item.enabled
+            && item.plugin.availability == PluginAvailability::Available
+            && item.plugin.disabled_reason.is_none()
+            && item.plugin.release.requires_local_executor != Some(true)
+            && is_valid_remote_plugin_id(&item.plugin.id)
+    })
+    .map(|item| remote_installed_plugin_to_cache_entry(&item))
+    .collect::<Result<Vec<_>, _>>()?;
+    let marketplaces = REMOTE_INSTALLED_MARKETPLACE_DISPLAY_ORDER.map(|(name, _)| name);
+    Ok(group_remote_installed_plugins_by_marketplaces(
+        &plugins,
+        &marketplaces,
+    ))
+}
+
 pub(crate) async fn fetch_remote_installed_plugins_with_display_assets(
     config: &RemotePluginServiceConfig,
     auth: Option<&CodexAuth>,
@@ -1638,6 +1677,7 @@ async fn build_remote_plugin_detail(
         effective_remote_plugin_apps_and_mcp_servers(&plugin.release, auth);
 
     Ok(RemotePluginDetail {
+        scope: plugin.scope,
         marketplace_name,
         marketplace_display_name: scope.marketplace_display_name().to_string(),
         summary: build_remote_plugin_summary(&plugin, installed_plugin.as_ref())?,

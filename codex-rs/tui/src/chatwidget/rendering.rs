@@ -125,6 +125,7 @@ impl BlockedThreadNotice<'_> {
             ReadOnlyThread::ExternalWriter => {
                 ("🔒  ", "This conversation is open in another app", "    ")
             }
+            ReadOnlyThread::Unarchived => ("", "This thread was unarchived", ""),
             ReadOnlyThread::Archived => ("", "This thread was archived", ""),
         };
         let title: Line<'static> = vec![prefix.into(), title.bold()].into();
@@ -219,7 +220,12 @@ impl BlockedThreadNotice<'_> {
 }
 
 impl ChatWidget {
-    pub(crate) fn prepare_composer_images(&mut self, protocol: Option<crate::pets::ImageProtocol>) {
+    pub(crate) fn prepare_composer_images(
+        &mut self,
+        protocol: Option<crate::pets::ImageProtocol>,
+        cell_size: Option<(u32, u32)>,
+        frames: &crate::tui::FrameRequester,
+    ) {
         self.composer_images = protocol
             .filter(|_| {
                 !self.bottom_pane.composer_local_images().is_empty()
@@ -228,20 +234,34 @@ impl ChatWidget {
             .and_then(|protocol| {
                 crate::transcript_image::composer::ComposerImages::for_terminal(
                     protocol,
+                    cell_size,
                     self.composer_images.take(),
+                    frames,
                 )
             });
     }
 
     pub(crate) fn as_renderable(&self) -> RenderableItem<'_> {
-        self.as_renderable_with_options(crate::bottom_pane::ComposerRenderOptions::default())
+        self.as_renderable_with_options(
+            crate::bottom_pane::ComposerRenderOptions::default(),
+            /*backdrop_right_inset*/ 0,
+        )
     }
 
     pub(crate) fn as_renderable_with_options<'a>(
         &'a self,
         options: crate::bottom_pane::ComposerRenderOptions<'a>,
+        backdrop_right_inset: u16,
     ) -> RenderableItem<'a> {
-        let backdrop = self.as_backdrop_renderable(options);
+        let mut backdrop = self.as_backdrop_renderable(options);
+        if backdrop_right_inset > 0 {
+            backdrop = backdrop.inset(Insets::tlbr(
+                /*top*/ 0,
+                /*left*/ 0,
+                /*bottom*/ 0,
+                backdrop_right_inset,
+            ));
+        }
         match self.centered_dialog() {
             Some(dialog) => RenderableItem::Owned(Box::new(crate::bottom_pane::DialogOverlay {
                 backdrop,
@@ -354,6 +374,37 @@ impl ChatWidget {
         &'a self,
         options: crate::bottom_pane::ComposerRenderOptions<'a>,
     ) -> RenderableItem<'a> {
+        if let Some(opening) = &self.opening_dot
+            && self.no_modal_or_popup_active()
+        {
+            let mode = crate::motion::MotionMode::from_animations_enabled(
+                self.local_settings.tui.animations && self.local_settings.tui.effects.progress,
+            );
+            let glyph =
+                crate::motion::loading_glyph(opening.started_at, mode, &self.frame_requester);
+            let name = opening.display_name.as_deref().unwrap_or_default();
+            let name = history_cell::sanitize_user_text(name.into()).replace(['\n', '\t'], " ");
+            let name = name.trim();
+            let name = if name.is_empty() { "your Dot" } else { name };
+            let mut column = FlexRenderable::new();
+            column.push(
+                /*flex*/ 1,
+                RenderableItem::Owned(Box::new(Paragraph::new(Line::from(vec![
+                    format!("  {glyph} Summoning {name}…").into(),
+                    "  Esc to cancel".dim(),
+                ])))),
+            );
+            column.push(/*flex*/ 0, self.composer_pane_renderable(options));
+            return RenderableItem::Owned(Box::new(column));
+        }
+        if let Some(indicator) = &self.dot_typing
+            && self.no_modal_or_popup_active()
+        {
+            let mut column = FlexRenderable::new();
+            column.push(/*flex*/ 0, RenderableItem::Borrowed(indicator));
+            column.push(/*flex*/ 0, self.composer_pane_renderable(options));
+            return RenderableItem::Owned(Box::new(column));
+        }
         self.composer_pane_renderable(options)
     }
 
@@ -405,11 +456,19 @@ impl ChatWidget {
             }
             options.separate_status_line = options.command_popup_placement
                 != crate::bottom_pane::CommandPopupPlacement::AboveComposer;
+            if options.dot_reply_panel && self.dot_reply.is_some() {
+                options.max_height = options.max_height.map(|rows| rows.saturating_sub(2).max(3));
+            }
             let bottom_pane = self
                 .bottom_pane
-                .as_renderable_with_status_override(options, self.compact_transient_status());
+                .backdrop_with_options(options, self.compact_transient_status());
             let above_composer = if self.quick_dial_menu && !options.floating_shortcuts {
                 RenderableItem::Owned(Box::new(self.quick_dial_hud()))
+            } else if let Some(target) = &self.dot_reply {
+                RenderableItem::Owned(Box::new(crate::dot::ComposerQuote {
+                    target,
+                    show_cancel: !options.dot_reply_panel,
+                }))
             } else if let Some((cycle, environment)) = self.visible_new_backend_control() {
                 let mut spans = vec!["  ".into(), cycle.unwrap_or("Cloud").into()];
                 let keymap = self.bottom_pane.keymap();

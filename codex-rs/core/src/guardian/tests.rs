@@ -601,7 +601,11 @@ async fn build_guardian_prompt_includes_parent_turn_denied_reads() -> anyhow::Re
 #[tokio::test]
 async fn approval_permissions_use_the_owning_environment() -> anyhow::Result<()> {
     let (session, mut turn) = crate::session::tests::make_session_and_context().await;
-    let mut secondary = turn.initial_environments.primary().unwrap().clone();
+    let mut secondary = turn
+        .initial_environments
+        .resolve_env(/*target*/ None)
+        .unwrap()
+        .clone();
     let cwd = test_path_buf("/guardian-secondary").abs();
     let denied = cwd.join("private");
     secondary.selection.environment_id = "secondary".to_string();
@@ -661,12 +665,11 @@ async fn approval_permissions_use_the_owning_environment() -> anyhow::Result<()>
         port: 443,
         trigger: None,
     };
+    let mut host_only = context.clone();
+    host_only.environments.environments.clear();
     assert_eq!(
         super::permissions::for_environment(&context, /*environment_id*/ None)?,
-        super::permissions::for_environment(
-            &context,
-            Some(codex_exec_server::LOCAL_ENVIRONMENT_ID),
-        )?,
+        super::permissions::for_environment(&host_only, /*environment_id*/ None)?,
     );
     let requests = [
         network_request("secondary"),
@@ -1165,7 +1168,11 @@ async fn guardian_exec_command_uses_executor_cwd_convention(
     expected_cwd: &str,
 ) -> serde_json::Result<()> {
     let (_session, mut turn) = crate::session::tests::make_session_and_context().await;
-    let mut executor = turn.initial_environments.primary().unwrap().clone();
+    let mut executor = turn
+        .initial_environments
+        .resolve_env(/*target*/ None)
+        .unwrap()
+        .clone();
     executor.selection.environment_id = codex_exec_server::REMOTE_ENVIRONMENT_ID.to_string();
     executor.executor_platform_os = platform_os.map(str::to_owned);
     turn.initial_environments
@@ -1462,7 +1469,7 @@ async fn guardian_reuse_respects_effective_policy_and_personality_opt_out(
     }
     let requests = responses.requests();
     assert_eq!(requests.len(), 4);
-    let contract = guardian_output_contract_prompt();
+    let contract = guardian_output_contract_prompt(/*deny_threshold_basis_points*/ None);
     for (request, policy) in requests
         .iter()
         .zip(["captured policy", "changed action policy"])
@@ -2502,6 +2509,7 @@ async fn guardian_reused_trunk_ignores_stale_prior_turn_completion() -> anyhow::
             msg: EventMsg::TurnComplete(TurnCompleteEvent {
                 root_turn_id: None,
                 turn_id: "stale-turn".to_string(),
+                client_turn_id: None,
                 started_at: None,
                 last_agent_message: Some(
                     "{\"risk_level\":\"high\",\"user_authorization\":\"low\",\"outcome\":\"deny\",\"rationale\":\"stale guardian rationale\"}"
@@ -3449,6 +3457,7 @@ async fn guardian_review_session_config_preserves_parent_network_proxy() {
         ReasoningSummary::default(),
         /*personality*/ None,
         ResolvedModelMessages::bundled(),
+        /*deny_threshold_basis_points*/ None,
         ReviewRetrieval::ConversationHistory,
     )
     .expect("guardian config");
@@ -3559,8 +3568,9 @@ async fn guardian_review_session_config_preserves_context_overrides_for_same_eff
         &guardian_config,
         &review_model,
         Vec::new(),
-        serde_json::json!({}),
-    );
+        /*deny_threshold_basis_points*/ None,
+    )
+    .into_request();
     assert_eq!(
         (
             request.thread_settings.summary,
@@ -3692,8 +3702,9 @@ async fn guardian_review_session_config_uses_explicit_provider_catalog_limits_fo
         &guardian_config,
         &review_model,
         Vec::new(),
-        serde_json::json!({}),
-    );
+        /*deny_threshold_basis_points*/ None,
+    )
+    .into_request();
     assert_eq!(
         (
             request.thread_settings.summary,
@@ -3784,6 +3795,7 @@ async fn guardian_review_session_config_uses_live_network_proxy_state() {
         ReasoningSummary::default(),
         /*personality*/ None,
         ResolvedModelMessages::bundled(),
+        /*deny_threshold_basis_points*/ None,
         ReviewRetrieval::ConversationHistory,
     )
     .expect("guardian config");
@@ -3842,6 +3854,7 @@ async fn guardian_review_session_config_isolates_parent_customizations() {
         ReasoningSummary::default(),
         /*personality*/ None,
         ResolvedModelMessages::bundled(),
+        /*deny_threshold_basis_points*/ None,
         ReviewRetrieval::ConversationHistory,
     )
     .expect("guardian config");
@@ -3867,7 +3880,7 @@ async fn guardian_review_session_config_isolates_parent_customizations() {
                 defaults.policy,
                 "",
                 defaults.policy_template,
-                guardian_output_contract_prompt(),
+                &guardian_output_contract_prompt(/*deny_threshold_basis_points*/ None),
             )
             .render()
             .expect_text()
@@ -3890,6 +3903,7 @@ async fn guardian_review_session_config_keeps_bedrock_provider_for_bedrock_gpt_5
         ReasoningSummary::default(),
         /*personality*/ None,
         ResolvedModelMessages::bundled(),
+        /*deny_threshold_basis_points*/ None,
         ReviewRetrieval::ConversationHistory,
     )
     .expect("guardian config");
@@ -3968,6 +3982,7 @@ async fn guardian_review_session_config_uses_requirements_guardian_policy_config
         ReasoningSummary::default(),
         /*personality*/ None,
         ResolvedModelMessages::from_model(&model),
+        /*deny_threshold_basis_points*/ None,
         ReviewRetrieval::ConversationHistory,
     )
     .expect("guardian config");
@@ -3985,7 +4000,7 @@ async fn guardian_review_session_config_uses_requirements_guardian_policy_config
                         .auto_review()
                         .policy_template
                 ),
-                guardian_output_contract_prompt(),
+                &guardian_output_contract_prompt(/*deny_threshold_basis_points*/ None),
             )
             .render()
             .expect_text()

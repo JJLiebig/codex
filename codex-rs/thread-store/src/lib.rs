@@ -45,6 +45,7 @@ pub use local::RolloutMigrationOutcome;
 pub use local::RolloutMigrationProgress;
 pub use local::RolloutMigrationReport;
 pub use local::RolloutMigrationStatus;
+pub use local::TurnChange;
 pub use local_history_account::LocalHistoryAccount;
 pub use original_history::OriginalHistoryItem;
 pub use original_history::OriginalHistoryRead;

@@ -61,6 +61,10 @@ pub(super) async fn open_thread_link(
             }
         }
     };
+    let child = (thread_id != root).then(|| Arc::new(app_server.backend_id().thread(thread_id)));
+    if let Some(child) = &child {
+        app.thread_views.linked_child = Arc::downgrade(child);
+    }
     if app.primary_thread_id != Some(root) || thread_id == root {
         // Keep the requested child on this stack until its cloud root has attached.
         let control = if thread_id != root
@@ -85,7 +89,7 @@ pub(super) async fn open_thread_link(
     if thread_id != root && app.primary_thread_id == Some(root) {
         for ancestor in ancestors.into_iter().rev().skip(1) {
             if ancestor != thread_id
-                && app.agent_navigation.get(&ancestor).is_none()
+                && app.threads.agent_navigation.get(&ancestor).is_none()
                 && !app
                     .refresh_agent_picker_thread_liveness(app_server, ancestor)
                     .await
@@ -105,4 +109,16 @@ pub(super) async fn open_thread_link(
             .await?;
     }
     Ok(AppRunControl::Continue)
+}
+
+/// Keep a parent's follow-ups queued while a link passes through it to reach a child.
+/// If the child fails to attach, the release reaches the parent while it's still selected.
+pub(super) fn defer_parent_input(views: &mut ThreadViews) {
+    if let Some(child) = views.linked_child.upgrade()
+        && views.current_key() != Some(*child)
+    {
+        let widget = &mut views.current_mut().chat_widget;
+        let release = AppEvent::ResumeQueuedInput(widget.pause_input_for_resume_handoff());
+        widget.event_sender().send(release);
+    }
 }

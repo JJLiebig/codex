@@ -95,7 +95,9 @@ pub(crate) async fn persist_settings(
                     cache_auto_redeem_settings(&mut app.config, retained);
                 }
                 if disable_weekly || requested_auto_redeem.is_some() {
-                    app.chat_widget
+                    app.thread_views
+                        .current_mut()
+                        .chat_widget
                         .sync_codex_plus_plus_settings_config(&app.config);
                     sync_scheduler(app);
                 }
@@ -151,7 +153,9 @@ pub(crate) async fn persist_settings(
     app.config.weekly_usage_window_auto_start = effective_weekly;
     app.config.model_capacity_retry_mode = effective_capacity;
     app.config.codex_plus_plus_tool_activity = effective_tool_activity;
-    app.chat_widget
+    app.thread_views
+        .current_mut()
+        .chat_widget
         .sync_codex_plus_plus_settings_config(&app.config);
     if let Err(err) = app.refresh_in_memory_config_from_disk().await {
         tracing::error!(error = %err, "failed to refresh Codex++ settings");
@@ -168,7 +172,9 @@ pub(crate) async fn persist_settings(
             cache_auto_redeem_settings(&mut app.config, retained);
         }
         if disable_weekly || requested_auto_redeem.is_some() {
-            app.chat_widget
+            app.thread_views
+                .current_mut()
+                .chat_widget
                 .sync_codex_plus_plus_settings_config(&app.config);
             sync_scheduler(app);
         }
@@ -176,7 +182,9 @@ pub(crate) async fn persist_settings(
             .codex_plus_plus_settings_verification_failed(err.to_string());
         return;
     }
-    app.chat_widget
+    app.thread_views
+        .current_mut()
+        .chat_widget
         .sync_codex_plus_plus_settings_config(&app.config);
     sync_scheduler(app);
     let effective_auto_redeem =
@@ -211,7 +219,9 @@ pub(crate) async fn refresh_settings(app: &mut App) -> bool {
             .add_error_message(format!("Unable to load Codex++ settings: {err}"));
         return false;
     }
-    app.chat_widget
+    app.thread_views
+        .current_mut()
+        .chat_widget
         .sync_codex_plus_plus_settings_config(&app.config);
     sync_scheduler(app);
     true

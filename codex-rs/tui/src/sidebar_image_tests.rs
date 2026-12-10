@@ -1,10 +1,14 @@
 #![cfg(test)]
 
 use super::SidebarImage;
+use crate::pets::ImageProtocol;
+use crate::pets::KittyPlacement;
 use image::Rgb;
 use image::RgbImage;
 use image::codecs::jpeg::JpegEncoder;
 use pretty_assertions::assert_eq;
+use ratatui::buffer::Buffer;
+use ratatui::layout::Rect;
 
 #[test]
 fn sequential_jpeg_above_raster_limit_opens_at_sidebar_size() {
@@ -32,7 +36,7 @@ fn split_progressive_preview_requires_intact_scans_and_enough_memory() {
     let decode = |input: &[u8], budget| {
         let mut limits = image::Limits::default();
         limits.max_alloc = Some(budget);
-        super::jpeg::decode_scaled(input, limits)
+        crate::image_decode::scaled_jpeg(input, limits).map(|preview| (preview.image, preview.size))
     };
     let required = 3 * 4 * 6 * 2 + 5 * 7 * 3; // padded 4:2:0 DC blocks + RGB pixels
     assert!(decode(&bytes, required - 1).is_none());
@@ -48,4 +52,38 @@ fn split_progressive_preview_requires_intact_scans_and_enough_memory() {
     assert!(decode(&bytes[..rst0 - 1], required).is_none());
     bytes[rst0 + 1] = 0xd1;
     assert!(decode(&bytes, required).is_none());
+}
+
+#[test]
+fn sidebar_sends_pixels_directly_even_on_file_based_terminals() {
+    let mut bytes = Vec::new();
+    JpegEncoder::new(&mut bytes)
+        .encode_image(&RgbImage::new(16, 16))
+        .unwrap();
+    let mut preview = SidebarImage::decode(&bytes).unwrap();
+    let area = Rect::new(0, 0, 24, 8);
+    for protocol in [ImageProtocol::KittyLocalFile, ImageProtocol::Kitty] {
+        let placement = preview
+            .paint(
+                area,
+                &mut Buffer::empty(area),
+                Some(protocol),
+                Some((8, 16)),
+            )
+            .unwrap();
+        let mut output = Vec::new();
+        let file = placement
+            .image
+            .draw(
+                &mut output,
+                placement.area,
+                placement.first_row,
+                KittyPlacement::Cursor(1),
+            )
+            .unwrap();
+        assert!(file.is_none());
+        let output = String::from_utf8(output).unwrap();
+        assert!(output.contains("t=d,f=100"));
+        assert!(output.contains("iVBORw0KGgo"));
+    }
 }

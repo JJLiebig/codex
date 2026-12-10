@@ -484,8 +484,8 @@ async fn late_network_denial_grace_observes_cancellation_after_exit() -> anyhow:
     Arc::make_mut(&mut turn.config).permissions.network = None;
     let mut remote = turn
         .initial_environments
-        .primary()
-        .expect("primary environment")
+        .resolve_env(/*target*/ None)
+        .expect("default environment")
         .clone();
     let remote_id = codex_exec_server::REMOTE_ENVIRONMENT_ID;
     let (attachment, _guard, _) = EnvironmentAttachment::new(
@@ -510,7 +510,9 @@ async fn late_network_denial_grace_observes_cancellation_after_exit() -> anyhow:
     let environments = TurnEnvironmentSnapshot {
         environments: vec![TurnEnvironmentState::Ready(remote)],
     };
-    let remote = environments.primary().expect("remote environment");
+    let remote = environments
+        .resolve_env(/*target*/ None)
+        .expect("remote environment");
 
     for register_shared_listener in [false, true] {
         let approval = begin_network_approval(
@@ -537,7 +539,6 @@ async fn late_network_denial_grace_observes_cancellation_after_exit() -> anyhow:
                 network_policy: remote.config().network_policy.clone(),
             }),
         )
-        .await
         .expect("build network proxy")
         .expect("network approval");
         let callback = approval
@@ -580,8 +581,14 @@ async fn late_network_denial_grace_observes_cancellation_after_exit() -> anyhow:
     Ok(())
 }
 
-#[tokio::test(start_paused = true)]
-async fn cancelled_write_after_remote_exit_preserves_output_and_normal_cleanup() {
+async fn remote_terminal(
+    write_status: codex_exec_server::WriteStatus,
+    tty: bool,
+) -> (
+    UnifiedExecContext,
+    TerminalSession,
+    tokio::sync::mpsc::UnboundedReceiver<Cleanup>,
+) {
     let (session, turn, _events) = crate::session::tests::make_session_and_context_with_rx().await;
     let manager = &session.services.unified_exec_manager;
     let context = UnifiedExecContext::new(
@@ -592,10 +599,10 @@ async fn cancelled_write_after_remote_exit_preserves_output_and_normal_cleanup()
     );
     let environment = turn
         .initial_environments
-        .primary()
-        .expect("primary environment");
-    let (process, mut observed) = remote_process_with_cleanup(
-        codex_exec_server::WriteStatus::StdinClosed,
+        .resolve_env(/*target*/ None)
+        .expect("default environment");
+    let (process, observed) = remote_process_with_cleanup(
+        write_status,
         /*terminate_error*/ None,
         /*sandbox_type*/ None,
     )
@@ -623,7 +630,7 @@ async fn cancelled_write_after_remote_exit_preserves_output_and_normal_cleanup()
         /*plugin_attribution*/ None,
         Instant::now(),
         process_id,
-        /*tty*/ false,
+        tty,
         /*network_approval*/ None,
         /*network_denial_monitor*/ None,
         /*publication*/ None,
@@ -631,6 +638,61 @@ async fn cancelled_write_after_remote_exit_preserves_output_and_normal_cleanup()
         Arc::clone(&process.output_handles().output_buffer),
         Arc::new(AtomicBool::new(false)),
     );
+    let terminal = manager.resolve_terminal(process_id).await.unwrap();
+    (context, terminal, observed)
+}
+
+#[tokio::test(start_paused = true)]
+async fn accepted_terminal_input_starts_the_output_window_immediately() {
+    let (context, terminal, _cleanup) =
+        remote_terminal(codex_exec_server::WriteStatus::Accepted, /*tty*/ true).await;
+    let manager = &context.session.services.unified_exec_manager;
+    let mut write = Box::pin(
+        manager.write_stdin(
+            &context,
+            WriteStdinRequest {
+                terminal: &terminal,
+                input: "hello\n",
+                yield_time_ms: MIN_YIELD_TIME_MS,
+                max_output_tokens: None,
+                truncation_policy: context
+                    .step_context
+                    .turn
+                    .model_info()
+                    .truncation_policy
+                    .into(),
+                interaction_event: None,
+            },
+        ),
+    );
+    // The mock acknowledges immediately. Output can arrive anywhere in the yield window.
+    let started = Instant::now();
+    assert!(futures::poll!(&mut write).is_pending());
+    let output = terminal.process.output_handles();
+    output
+        .output_buffer
+        .lock()
+        .await
+        .push_chunk(ExecOutputStream::Stdout, b"reply");
+    output.output_notify.notify_waiters();
+    assert!(futures::poll!(&mut write).is_pending());
+    let response = write.await.unwrap();
+    assert_eq!(started.elapsed(), response.wall_time);
+    assert_eq!(response.raw_output, CapturedStream::from("reply"));
+    assert_eq!(response.process_id, Some(terminal.process_id));
+    manager.release_process_id(terminal.process_id).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelled_write_after_remote_exit_preserves_output_and_normal_cleanup() {
+    let (context, terminal, mut observed) = remote_terminal(
+        codex_exec_server::WriteStatus::StdinClosed,
+        /*tty*/ false,
+    )
+    .await;
+    let manager = &context.session.services.unified_exec_manager;
+    let process_id = terminal.process_id;
+    let process = &terminal.process;
 
     // A rejected write ends collection without an exit report from the executor.
     assert!(matches!(
@@ -645,13 +707,17 @@ async fn cancelled_write_after_remote_exit_preserves_output_and_normal_cleanup()
         .push_chunk(ExecOutputStream::Stdout, b"final output");
 
     // A surviving Code Mode call still has a live call token after its turn is cancelled.
-    let terminal = manager.resolve_terminal(process_id).await.unwrap();
     let request = |input| WriteStdinRequest {
         terminal: &terminal,
         input,
         yield_time_ms: MIN_YIELD_TIME_MS,
         max_output_tokens: None,
-        truncation_policy: turn.model_info().truncation_policy.into(),
+        truncation_policy: context
+            .step_context
+            .turn
+            .model_info()
+            .truncation_policy
+            .into(),
         interaction_event: None,
     };
     context.step_context.turn_cancellation.cancel();
@@ -664,7 +730,6 @@ async fn cancelled_write_after_remote_exit_preserves_output_and_normal_cleanup()
     assert_eq!(poll.raw_output, CapturedStream::from("final output"));
 
     drop(terminal);
-    drop(process);
     manager.release_process_id(process_id).await;
     assert_eq!(observed.recv().await, Some(Cleanup::Terminate));
     assert_eq!(observed.recv().await, None);
@@ -681,8 +746,8 @@ async fn failed_initial_end_for_unstored_process_uses_fallback_output() {
     );
     let environment = turn
         .initial_environments
-        .primary()
-        .expect("primary environment");
+        .resolve_env(/*target*/ None)
+        .expect("default environment");
     let prepared = ParsedExecCommand::parse(
         r#"{"cmd":"echo before"}"#,
         &session,
@@ -861,7 +926,7 @@ async fn pruning_does_not_evict_live_process_while_exited_process_is_finalizing(
                 environment_id: codex_exec_server::LOCAL_ENVIRONMENT_ID.to_string(),
                 permissions: super::super::TerminalPermissions::for_launch(
                     turn.initial_environments
-                        .primary()
+                        .resolve_env(/*target*/ None)
                         .expect("turn environment"),
                     &turn,
                     super::super::TerminalSandboxSource::Native,

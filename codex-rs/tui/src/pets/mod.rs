@@ -49,8 +49,8 @@ pub(crate) use image_protocol::PetImageUnsupportedReason;
 pub(crate) use image_protocol::detect_pet_image_support;
 pub(crate) use image_protocol::kitty_delete_image;
 pub(crate) use image_protocol::kitty_move_image;
+pub(crate) use image_protocol::kitty_transmit_png_bytes;
 pub(crate) use image_protocol::kitty_transmit_png_file_with_id;
-pub(crate) use image_protocol::kitty_transmit_png_with_id;
 pub(crate) use picker::PET_PICKER_VIEW_ID;
 pub(crate) use picker::build_pet_picker_params;
 pub(crate) use preview::PetPickerPreviewState;
@@ -159,11 +159,21 @@ pub(crate) fn render_pet_picker_preview_image(
     )
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct PetImageRenderState {
     last_sixel_clear_area: Option<SixelClearArea>,
     last_kitty_id: Option<u32>,
     spare_kitty_id: Option<u32>,
+}
+
+impl PetImageRenderState {
+    pub(crate) fn has_sixel_area(&self) -> bool {
+        self.last_sixel_clear_area.is_some()
+    }
+
+    pub(crate) fn forget_sixel_area(&mut self) {
+        self.last_sixel_clear_area = None;
+    }
 }
 
 fn render_pet_image(
