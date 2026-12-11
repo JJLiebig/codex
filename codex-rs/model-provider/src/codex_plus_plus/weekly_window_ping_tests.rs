@@ -323,6 +323,7 @@ async fn ambiguous_outcomes_are_not_replayed_and_the_attempt_is_bounded() {
             ApiError::ModelNotFound {
                 message: "model unavailable".to_string(),
                 status: None,
+                subreason: None,
             },
         ]
         .map(|error| classify_error(&error)),
