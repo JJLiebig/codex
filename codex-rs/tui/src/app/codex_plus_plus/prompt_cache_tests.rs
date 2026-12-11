@@ -100,16 +100,21 @@ async fn prompt_cache_survives_background_completion_rebuild_and_switch() {
         .metadata
         .as_mut()
         .unwrap()["input_tokens_details"]["cached_tokens"] = json!(0);
-    // A background miss changes the latest percentage without a delayed warning on activation.
-    app.clear_active_thread().await;
-    app.ensure_thread_channel(first)
-        .store
-        .lock()
-        .await
-        .push_notification(
-            codex_app_server_protocol::ServerNotification::RawResponseCompleted(miss.clone()),
-        );
-    app.activate_thread_channel(first).await;
+    // The parked widget receives live events, but its cache miss must stay quiet.
+    app.configure_test_thread_quiet(first);
+    let first_key = app.thread_view_key(first);
+    let second_key = app.thread_view_key(second);
+    let (widget, _sender, _events, _ops) = make_chatwidget_manual_with_sender().await;
+    app.insert_attached_widget(second_key, widget);
+    app.select_loaded_view(second_key);
+    assert_eq!(app.inactive_view_key(first), Some(first_key));
+    app.enqueue_thread_notification(
+        first,
+        codex_app_server_protocol::ServerNotification::RawResponseCompleted(miss.clone()),
+    )
+    .await
+    .unwrap();
+    app.select_loaded_view(first_key);
     assert_eq!(
         app.chat_widget.prompt_cache.status_line(),
         ("Cache 0.0%".into(), None)

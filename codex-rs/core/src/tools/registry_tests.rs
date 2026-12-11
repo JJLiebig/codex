@@ -50,7 +50,7 @@ async fn approval_receipt_requires_exact_call_payload_and_target() {
         invocation
             .step_context
             .environments
-            .primary()
+            .resolve_env(/*target*/ None)
             .unwrap()
             .selection(),
     );

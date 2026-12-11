@@ -163,11 +163,11 @@ impl App {
                     | AppEvent::ConfirmDaemonUpdate(_)
                     | AppEvent::RunDaemonUpdate(_)
                     | AppEvent::ThreadInterruptFailed(_)
+                    | AppEvent::OlderThreadHistoryLoaded { .. }
                     | AppEvent::InsertHistoryCell(_)
                     | AppEvent::InsertRecoveredHistoryCell { .. }
                     | AppEvent::CompleteBackgroundCommand(_)
                     | AppEvent::CommitRealtimeTranscriptHistory
-                    | AppEvent::ParkSideCompanion { .. }
                     | AppEvent::SideCreated { .. }
                     | AppEvent::SideChatRemovalFinished { .. }
                     | AppEvent::SideChatArchived { .. }
@@ -180,7 +180,7 @@ impl App {
                     | AppEvent::SidebarDocumentLoaded { .. }
                     | AppEvent::SidebarFilesLoaded { .. }
                     | AppEvent::SavedSideChatsLoaded { .. }
-                    | AppEvent::SideReplayFinished(_)
+                    | AppEvent::ThreadReplayFinished(_)
                     | AppEvent::ResetTranscriptForThreadSwitch
                     | AppEvent::ResetTranscriptForThreadSwitchPreservingScreen
                     | AppEvent::FinishPromptRevert { .. }
@@ -379,8 +379,10 @@ impl App {
             {
                 self.skill_load_warnings.startup_complete = true;
             }
-            AppEvent::PluginMentionsLoaded { ref cwd, .. }
-                if cwds_differ(cwd, self.config.cwd.as_path()) => {}
+            AppEvent::PluginMentionsLoaded { backend, request_id, ref cwd, .. }
+                if backend != app_server.backend_id()
+                    || self.chat_widget.pending_plugin_mentions_refresh != Some(request_id)
+                    || cwds_differ(cwd, self.config.cwd.as_path()) => {}
             AppEvent::ChooseNewSessionCheckout { name }
                 if self.chat_widget.managed_worktree_available() =>
             {
@@ -643,11 +645,11 @@ impl App {
                     self.request_older_history_page(app_server, thread_id);
                 }
             }
-            AppEvent::OlderThreadHistoryLoaded {
-                thread_id,
-                cursor,
-                result,
-            } => {
+            AppEvent::OlderThreadHistoryLoaded { key, cursor, result } => {
+                if key.backend_id != app_server.backend_id() {
+                    return Ok(AppRunControl::Continue);
+                }
+                let thread_id = key.thread_id;
                 if let Err(err) = self
                     .handle_older_history_page(tui, app_server, thread_id, &cursor, result)
                     .await
@@ -1133,8 +1135,11 @@ impl App {
                 self.thread_views.detach();
                 self.recap.reset_for_new_thread(Instant::now());
                 self.recap.seed_from_turns(&retained_turns, Instant::now());
-                self.retain_realtime_replay_state_before_replace();
-                self.forget_realtime_replay_thread(thread_id);
+                self.threads.retain_realtime_replay_state(
+                    &mut self.thread_views.current_mut().chat_widget,
+                    /*preserve_display*/ false,
+                );
+                self.threads.forget_realtime_replay_thread(thread_id);
                 if let Some(pane) = self.threads.sidebars.get_mut(&Some(thread_id)) {
                     pane.clear_files();
                 }
@@ -1176,28 +1181,29 @@ impl App {
                 }
                 self.begin_thread_switch_history_replay_buffer();
             }
-            AppEvent::ParkSideCompanion { pair, owner } => self.finish_side_capture(pair, owner),
             AppEvent::ResetTranscriptForThreadSwitch => {
                 self.reset_for_thread_switch(tui)?;
                 self.pending_thread_switch_resets -= 1;
             }
-            AppEvent::SideReplayFinished(id) => {
+            AppEvent::ThreadReplayFinished(id) => {
                 self.pending_thread_switch_resets -= 1;
                 let finished_current_replay = self.pending_thread_switch_resets == 0
                     && self.current_displayed_thread_id() == Some(id);
+                if finished_current_replay {
+                    self.resume_visible_history(app_server, id);
+                }
                 // Keys typed against the old frame must not answer the newly revealed modal.
                 self.startup_protected_input_boundary |=
                     finished_current_replay && self.chat_widget.has_active_modal();
-                if finished_current_replay && let Some(companion) = self.threads.side_companions.remove(&id)
+                if finished_current_replay && let Some(before_replay) = self.before_replay.take()
                 {
                     let replay_may_have_output = match self.threads.thread_event_channels.get(&id) {
                         Some(channel) => channel.store.lock().await.replay_may_have_output,
                         None => true,
                     };
-                    self.transcript_view = companion.view;
+                    self.transcript_view = before_replay;
                     let thread_view = self.thread_views.current_mut();
                     thread_view.transcript_view.restore_after_replay(
-                        &companion.cells,
                         &thread_view.transcript_cells,
                         replay_may_have_output,
                         thread_view.chat_widget.active_cell_transcript_key(),
@@ -1288,6 +1294,11 @@ impl App {
                     self.transcript_view.history = if self.scrollback_has_older_history { TranscriptHistoryState::Partial } else { TranscriptHistoryState::Complete };
                 }
                 self.finish_initial_history_replay_buffer(tui);
+                if self.pending_thread_switch_resets == 0
+                    && let Some(id) = self.current_displayed_thread_id()
+                {
+                    self.resume_visible_history(app_server, id);
+                }
             }
             event @ (AppEvent::ConsolidateAgentMessage { .. }
                 | AppEvent::CorrectFlushedAgentMessage { .. }
@@ -1808,7 +1819,11 @@ impl App {
                 self.chat_widget
                     .open_plugin_uninstall_loading_popup(&plugin_display_name);
             }
-            AppEvent::PluginsLoaded { cwd, result } => {
+            AppEvent::PluginsLoaded { generation, .. }
+            | AppEvent::PluginMentionsLoaded { generation, .. }
+            | AppEvent::PluginRemoteSectionsLoaded { generation, .. }
+                if generation != self.chat_widget.plugin_account_generation => {}
+            AppEvent::PluginsLoaded { cwd, result, .. } => {
                 self.chat_widget.on_plugins_loaded(cwd, result);
             }
             AppEvent::OpenPluginsList { cwd, response } => {
@@ -1818,6 +1833,7 @@ impl App {
                 cwd,
                 marketplaces,
                 section_errors,
+                ..
             } => {
                 self.chat_widget.on_plugin_remote_sections_loaded(
                     cwd,
@@ -1838,21 +1854,26 @@ impl App {
                 self.fetch_marketplace_upgrade(app_server, cwd, marketplace_name);
             }
             AppEvent::MarketplaceAddLoaded {
+                owner,
                 cwd,
                 source,
                 result,
             } => {
                 let add_succeeded = result.is_ok();
+                if add_succeeded {
+                    self.refresh_parked_plugin_inventory(owner);
+                }
                 self.chat_widget
                     .on_marketplace_add_loaded(cwd.clone(), source, result);
                 if add_succeeded && self.chat_widget.config_ref().cwd.as_path() == cwd.as_path() {
                     self.fetch_plugins_list(app_server, cwd);
                 }
             }
-            AppEvent::MarketplaceUpgradeLoaded { cwd, result } => {
+            AppEvent::MarketplaceUpgradeLoaded { owner, cwd, result } => {
                 let marketplace_contents_changed =
                     matches!(&result, Ok(response) if !response.upgraded_roots.is_empty());
                 if marketplace_contents_changed {
+                    self.refresh_parked_plugin_inventory(owner);
                     self.refresh_plugin_mentions_after_config_write();
                 }
                 self.chat_widget
@@ -1874,12 +1895,16 @@ impl App {
                 );
             }
             AppEvent::MarketplaceRemoveLoaded {
+                owner,
                 cwd,
                 marketplace_name,
                 marketplace_display_name,
                 result,
             } => {
                 let remove_succeeded = result.is_ok();
+                if remove_succeeded {
+                    self.refresh_parked_plugin_inventory(owner);
+                }
                 self.chat_widget.on_marketplace_remove_loaded(
                     cwd.clone(),
                     marketplace_name,
@@ -1927,6 +1952,7 @@ impl App {
                 self.set_plugin_enabled(app_server, cwd, plugin_id, enabled);
             }
             AppEvent::PluginInstallLoaded {
+                owner,
                 cwd,
                 location,
                 plugin_name,
@@ -1935,6 +1961,7 @@ impl App {
             } => {
                 let install_succeeded = result.is_ok();
                 if install_succeeded {
+                    self.refresh_parked_plugin_inventory(owner);
                     self.refresh_plugin_mentions_after_config_write();
                 }
                 let should_refresh_plugin_detail = self.chat_widget.on_plugin_install_loaded(
@@ -1963,11 +1990,15 @@ impl App {
                 }
             }
             AppEvent::PluginEnabledSet {
+                owner,
                 cwd,
                 plugin_id,
                 enabled,
                 result,
             } => {
+                if result.is_ok() {
+                    self.refresh_parked_plugin_inventory(owner);
+                }
                 let queued_enabled = self
                     .pending_plugin_enabled_writes
                     .get_mut(&plugin_id)
@@ -2637,7 +2668,7 @@ impl App {
                     self.chat_widget
                         .recover_inline_permission_profile_selection();
                 }
-                self.app_event_tx.send(AppEvent::SettingsSelectionSettled);
+                self.chat_widget.event_sender().send(AppEvent::SettingsSelectionSettled);
             }
             AppEvent::SettingsSelectionSettled => {
                 if !self.chat_widget.permission_popup_pending
@@ -2987,7 +3018,7 @@ impl App {
                                 let inline = self.chat_widget.complete_inline_permission_profile_selection();
                                 self.select_permission_profile(app_server, selection).await;
                                 if inline {
-                                    self.app_event_tx.send(AppEvent::SettingsSelectionClosed);
+                                    self.chat_widget.event_sender().send(AppEvent::SettingsSelectionClosed);
                                 }
                             } else {
                                 self.chat_widget.event_sender().send(AppEvent::CodexOp(
@@ -3004,10 +3035,10 @@ impl App {
                                         /*collaboration_mode*/ None,
                                     ),
                                 ));
-                                self.app_event_tx.send(AppEvent::UpdateAskForApprovalPolicy(
+                                self.chat_widget.event_sender().send(AppEvent::UpdateAskForApprovalPolicy(
                                     AskForApproval::from(preset.approval),
                                 ));
-                                self.app_event_tx
+                                self.chat_widget.event_sender()
                                     .send(AppEvent::UpdateActivePermissionProfile(
                                         preset.active_permission_profile.clone(),
                                     ));
@@ -3024,7 +3055,7 @@ impl App {
                         .chat_widget
                         .recover_inline_permission_profile_selection()
                     {
-                        self.app_event_tx.send(AppEvent::SettingsSelectionClosed);
+                        self.chat_widget.event_sender().send(AppEvent::SettingsSelectionClosed);
                     } else {
                         self.chat_widget
                             .retain_input_after_failed_permission_selection();
@@ -3079,6 +3110,7 @@ impl App {
                 );
             }
             AppEvent::PluginUninstallLoaded {
+                owner,
                 cwd,
                 plugin_id: _plugin_id,
                 plugin_display_name,
@@ -3086,6 +3118,7 @@ impl App {
             } => {
                 let uninstall_succeeded = result.is_ok();
                 if uninstall_succeeded {
+                    self.refresh_parked_plugin_inventory(owner);
                     self.refresh_plugin_mentions_after_config_write();
                 }
                 self.chat_widget.on_plugin_uninstall_loaded(
@@ -3099,14 +3132,40 @@ impl App {
                     self.fetch_plugins_list(app_server, cwd);
                 }
             }
+            AppEvent::RefreshCloudPluginPicker => {
+                if app_server.thread_params_mode() == crate::ThreadParamsMode::Cloud
+                    && self.chat_widget.pending_plugin_mentions_refresh.is_none()
+                {
+                    self.refresh_plugin_mentions(app_server);
+                }
+            }
             AppEvent::RefreshPluginMentions => {
                 self.refresh_plugin_mentions(app_server);
             }
-            AppEvent::PluginMentionsLoaded { mut plugins, .. } => {
+            AppEvent::PluginMentionsLoaded { mut result, .. } => {
+                self.chat_widget.pending_plugin_mentions_refresh = None;
                 if !self.config.features.enabled(Feature::Plugins) {
-                    plugins = None;
+                    result = Ok(None);
                 }
-                self.chat_widget.on_plugin_mentions_loaded(plugins);
+                if app_server.thread_params_mode() == crate::ThreadParamsMode::Cloud {
+                    self.chat_widget.on_cloud_plugin_mentions_loaded(result);
+                } else {
+                    self.chat_widget.on_plugin_mentions_loaded(result);
+                }
+            }
+            AppEvent::OpenCloudPluginDetail { thread_id, plugin_id } => {
+                if app_server.thread_params_mode() == crate::ThreadParamsMode::Cloud
+                    && self.chat_widget.thread_id() == Some(thread_id)
+                {
+                    self.chat_widget.open_cloud_plugin_detail(&plugin_id);
+                }
+            }
+            AppEvent::OpenCloudPluginsList { thread_id } => {
+                if app_server.thread_params_mode() == crate::ThreadParamsMode::Cloud
+                    && self.chat_widget.thread_id() == Some(thread_id)
+                {
+                    self.chat_widget.show_cached_cloud_plugins();
+                }
             }
             AppEvent::OpenRealtimeSettings => {
                 if crate::boxed_future!(self.ensure_voice_account()).await {
@@ -3300,7 +3359,7 @@ impl App {
                     .complete_inline_permission_profile_selection();
                 self.select_permission_profile(app_server, selection).await;
                 if inline_selection {
-                    self.app_event_tx.send(AppEvent::SettingsSelectionClosed);
+                    self.chat_widget.event_sender().send(AppEvent::SettingsSelectionClosed);
                 }
             }
             AppEvent::UpdateApprovalsReviewer(policy) => {
@@ -4046,7 +4105,7 @@ impl App {
                 if self.reject_pending_permission_change() {
                     self.chat_widget
                         .retain_input_after_failed_permission_selection();
-                    self.app_event_tx.send(AppEvent::SettingsSelectionClosed);
+                    self.chat_widget.event_sender().send(AppEvent::SettingsSelectionClosed);
                     return Ok(AppRunControl::Continue);
                 }
                 #[cfg(any(target_os = "windows", test))]
@@ -4055,7 +4114,7 @@ impl App {
                     && self.chat_widget.windows_sandbox_config.requirements.is_none()
                     && !self.refresh_windows_sandbox_config(app_server).await
                 {
-                    self.app_event_tx.send(AppEvent::SettingsSelectionClosed);
+                    self.chat_widget.event_sender().send(AppEvent::SettingsSelectionClosed);
                     return Ok(AppRunControl::Continue);
                 }
                 self.chat_widget
@@ -4064,7 +4123,7 @@ impl App {
             AppEvent::OpenPermissionsPopup | AppEvent::OpenApprovalsPopup => {
                 self.chat_widget.permission_popup_pending = false;
                 if self.reject_pending_permission_change() {
-                    self.app_event_tx.send(AppEvent::SettingsSelectionClosed);
+                    self.chat_widget.event_sender().send(AppEvent::SettingsSelectionClosed);
                     return Ok(AppRunControl::Continue);
                 }
                 #[cfg(any(target_os = "windows", test))]
@@ -4073,7 +4132,7 @@ impl App {
                     && self.chat_widget.windows_sandbox_config.requirements.is_none()
                     && !self.refresh_windows_sandbox_config(app_server).await
                 {
-                    self.app_event_tx.send(AppEvent::SettingsSelectionClosed);
+                    self.chat_widget.event_sender().send(AppEvent::SettingsSelectionClosed);
                     return Ok(AppRunControl::Continue);
                 }
                 if app_server.uses_remote_workspace() {

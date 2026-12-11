@@ -299,14 +299,13 @@ pub(crate) async fn run_pre_tool_use_hooks(
 
     let reason = reason.trim_end_matches('.');
 
-    if (matches!(
-        tool_name.name(),
-        "Bash" | "PowerShell" | "cmd.exe" | "apply_patch"
-    )) && let Some(command) = tool_input.get("command").and_then(Value::as_str)
+    if matches!(tool_name.name(), "Bash" | "apply_patch")
+        || tool_name
+            .matcher_aliases()
+            .iter()
+            .any(|alias| alias == "Bash")
     {
-        PreToolUseHookResult::Blocked(format!(
-            "Command blocked by PreToolUse hook: {reason}. Command: {command}"
-        ))
+        PreToolUseHookResult::Blocked(format!("Command blocked by PreToolUse hook: {reason}"))
     } else {
         PreToolUseHookResult::Blocked(format!(
             "Tool call blocked by PreToolUse hook: {reason}. Tool: {}",

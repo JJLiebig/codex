@@ -38,11 +38,17 @@ pub(crate) struct ResolvedExecCommandShell {
     pub(crate) execution_target: Option<ExecCommandShellTarget>,
 }
 
+const POWERSHELL_HOOK_NAME: &str = "PowerShell";
+const CMD_HOOK_NAME: &str = "cmd.exe";
+
+pub(crate) const EXEC_COMMAND_HOOK_MATCHER_NAMES: [&str; 3] =
+    ["Bash", POWERSHELL_HOOK_NAME, CMD_HOOK_NAME];
+
 fn exec_command_hook_tool_name(shell_type: ShellType) -> HookToolName {
     match shell_type {
         ShellType::Bash | ShellType::Sh | ShellType::Zsh => HookToolName::bash(),
-        ShellType::PowerShell => HookToolName::new("PowerShell").with_matcher_alias("Bash"),
-        ShellType::Cmd => HookToolName::new("cmd.exe").with_matcher_alias("Bash"),
+        ShellType::PowerShell => HookToolName::new(POWERSHELL_HOOK_NAME).with_matcher_alias("Bash"),
+        ShellType::Cmd => HookToolName::new(CMD_HOOK_NAME).with_matcher_alias("Bash"),
     }
 }
 

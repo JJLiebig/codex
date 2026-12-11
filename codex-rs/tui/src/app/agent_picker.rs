@@ -3,12 +3,10 @@
 use super::agent_navigation::AgentPickerThreadVisibility;
 use super::app_server_event_targets::ServerNotificationThreadTarget;
 use super::app_server_event_targets::server_notification_thread_target;
-use super::native_history::NativeHistory;
 use super::sidebar_subagents::PendingLink;
 use super::*;
 use crate::app_event::AgentPickerThreadRefresh;
 use crate::multi_agents::CollabHistoryCell;
-use crate::transcript_view::TranscriptView;
 use codex_app_server_protocol::RequestId;
 use codex_app_server_protocol::SortDirection;
 use codex_app_server_protocol::ThreadListParams;
@@ -21,36 +19,32 @@ pub(super) const AGENT_PICKER_VIEW_ID: &str = "agent-picker";
 const AGENT_PICKER_PAGE_SIZE: u32 = 100;
 const AGENT_PICKER_MAX_THREADS: usize = 1_000;
 
-fn refresh_collab_rows(
-    widget: &ChatWidget,
-    cells: &mut [Arc<dyn HistoryCell>],
-    view: &mut TranscriptView,
-    mut native: Option<&mut NativeHistory>,
-    mut overlay: Option<&mut Overlay>,
-) -> bool {
-    let mut changed = false;
-    for index in 0..cells.len() {
-        let Some(updated) = cells[index]
-            .as_any()
-            .downcast_ref::<CollabHistoryCell>()
-            .and_then(|cell| cell.refreshed(|id| widget.collab_agent_metadata(id)))
-        else {
-            continue;
-        };
-        let replacement: Arc<dyn HistoryCell> = Arc::new(updated);
-        let range = index..index + 1;
-        view.replace_range(cells, range.clone(), &replacement);
-        if let Some(native) = native.as_deref_mut() {
-            // Update pending output without rewriting scrollback already handed to the terminal.
-            native.consolidate(&cells[range.clone()], &replacement);
+impl ThreadView {
+    fn refresh_collab_rows(&mut self, mut overlay: Option<&mut Overlay>) -> bool {
+        let cells = &mut self.transcript_cells;
+        let mut changed = false;
+        for index in 0..cells.len() {
+            let Some(updated) = cells[index]
+                .as_any()
+                .downcast_ref::<CollabHistoryCell>()
+                .and_then(|cell| cell.refreshed(|id| self.chat_widget.collab_agent_metadata(id)))
+            else {
+                continue;
+            };
+            let replacement: Arc<dyn HistoryCell> = Arc::new(updated);
+            let range = index..index + 1;
+            self.transcript_view
+                .replace_range(cells, range.clone(), &replacement);
+            self.native_history
+                .consolidate(&cells[range.clone()], &replacement);
+            if let Some(Overlay::Transcript(overlay)) = overlay.as_deref_mut() {
+                overlay.consolidate_cells(range, Arc::clone(&replacement));
+            }
+            cells[index] = replacement;
+            changed = true;
         }
-        if let Some(Overlay::Transcript(overlay)) = overlay.as_deref_mut() {
-            overlay.consolidate_cells(range, Arc::clone(&replacement));
-        }
-        cells[index] = replacement;
-        changed = true;
+        changed
     }
-    changed
 }
 
 impl App {
@@ -84,28 +78,16 @@ impl App {
             .thread_views
             .iter_including_voice_mut(&mut self.background_voice)
         {
+            if view.parked.is_some() && key != selected {
+                continue;
+            }
             if let (Some(selected), Some(key)) = (selected, key)
                 && key.backend_id != selected.backend_id
             {
                 continue;
             }
             view.chat_widget.collab_agent_metadata = Arc::clone(&metadata);
-            changed |= refresh_collab_rows(
-                &view.chat_widget,
-                &mut view.transcript_cells,
-                &mut view.transcript_view,
-                Some(&mut view.native_history),
-                self.overlay.as_mut().filter(|_| key == selected),
-            );
-        }
-        for pane in self.threads.side_companions.values_mut() {
-            changed |= refresh_collab_rows(
-                &self.thread_views.current().chat_widget,
-                &mut pane.cells,
-                &mut pane.view,
-                /*native*/ None,
-                /*overlay*/ None,
-            );
+            changed |= view.refresh_collab_rows(self.overlay.as_mut().filter(|_| key == selected));
         }
         if changed {
             self.chat_widget.request_redraw();
@@ -345,11 +327,10 @@ impl App {
         thread_id: ThreadId,
         visibility: AgentPickerThreadVisibility,
     ) {
-        if matches!(visibility, AgentPickerThreadVisibility::Hidden) {
-            self.threads.agent_navigation.mark_stopped(thread_id);
-            if let Some(channel) = self.threads.thread_event_channels.get_mut(&thread_id) {
-                channel.mark_replay_only();
-            }
+        if matches!(visibility, AgentPickerThreadVisibility::Hidden)
+            && let Some(channel) = self.threads.thread_event_channels.get_mut(&thread_id)
+        {
+            channel.mark_replay_only();
         }
         self.threads
             .agent_navigation
@@ -361,10 +342,8 @@ impl App {
         app_server: &AppServerSession,
         notification: &ServerNotification,
     ) {
-        let visibility = match notification {
-            ServerNotification::ThreadArchived(_) => AgentPickerThreadVisibility::Hidden,
-            ServerNotification::ThreadUnarchived(_) => AgentPickerThreadVisibility::Visible,
-            _ => return,
+        let Some(visibility) = AgentPickerThreadVisibility::for_notification(notification) else {
+            return;
         };
         let ServerNotificationThreadTarget::Thread(thread_id) =
             server_notification_thread_target(notification)

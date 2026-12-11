@@ -94,7 +94,23 @@ jobs:
       - uses: taiki-e/install-action@44c6d64aa62cd779e873306675c7a58e86d6d532 # v2.62.49
         if: matrix.suite == 'Rust install context'
         with:
-          tool: just@1.51.0,nextest@0.9.103
+          tool: ${{ runner.os == 'Windows' && 'nextest@0.9.103' || 'just@1.51.0,nextest@0.9.103' }}
+
+      - name: Install pinned just on Windows
+        if: matrix.suite == 'Rust install context' && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP 'just-1.51.0-x86_64-pc-windows-msvc.zip'
+          $tools = Join-Path $env:RUNNER_TEMP 'codex-fast-check-tools'
+          curl.exe --fail --silent --show-error --location `
+            'https://github.com/casey/just/releases/download/1.51.0/just-1.51.0-x86_64-pc-windows-msvc.zip' `
+            --output $archive
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ((Get-FileHash -LiteralPath $archive).Hash -ne '09d1138b6845e73f04bff5e26be3f57663bddca25e36fe6241d28a5aa310b64e') {
+            throw 'Unexpected just archive checksum'
+          }
+          Expand-Archive -LiteralPath $archive -DestinationPath $tools
+          Add-Content -LiteralPath $env:GITHUB_PATH -Value $tools
 
       - name: Test fork install and update policy
         if: matrix.suite == 'Rust install context'

@@ -236,14 +236,21 @@ async fn compact_history_policy_keeps_complete_transcript_and_raw_output() {
             /*x*/ 0, /*y*/ 0, /*width*/ 80, /*height*/ 20,
         );
         let mut buffer = Buffer::empty(area);
-        view.render_parked(
-            area,
-            &mut buffer,
-            cells,
-            active,
-            &[],
-            /*collapse_turn_details*/ true,
-        );
+        let summary = view.sync_live_tool_summary(cells, /*enabled*/ true, active);
+        if view.is_detailed() {
+            view.sync_live_tail(area.width, /*key*/ None, |width| {
+                active.map(|cell| cell.transcript_hyperlink_lines(width))
+            });
+        } else {
+            view.sync_tool_tail(
+                area.width,
+                /*key*/ None,
+                summary,
+                active,
+                |_| Vec::new(),
+            );
+        }
+        view.render_passive(area, &mut buffer, cells);
         (area.top()..area.bottom())
             .map(|row| {
                 (area.left()..area.right())
