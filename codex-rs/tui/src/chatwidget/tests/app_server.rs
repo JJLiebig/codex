@@ -1810,7 +1810,8 @@ async fn live_app_server_collab_wait_items_render_history() {
 
         › Ask Codex to do anything
 
-          gpt-5.6-sol default · C:\tmp\project
+          GPT-5.6-Sol default · C:\tmp\project
+          ? for shortcuts
         "###
     );
     chat.on_mcp_server_status_updated(mcp_starting);
@@ -1821,8 +1822,11 @@ async fn live_app_server_collab_wait_items_render_history() {
     chat.config.codex_plus_plus_tool_activity = codex_config::ToolActivityPresentation::Compact;
     chat.reconcile_compact_tool_activity_status();
     chat.finalize_turn();
-    let popup = render_bottom_popup(&chat, /*width*/ 80);
-    assert!(popup.contains("Booting MCP server: slow"));
+    assert_eq!(
+        chat.status_state.current_status.header,
+        "Booting MCP server: slow"
+    );
+    assert!(!chat.bottom_pane.status_indicator_visible());
     chat.config.codex_plus_plus_tool_activity = codex_config::ToolActivityPresentation::Full;
 
     chat.handle_server_notification(
@@ -1863,8 +1867,11 @@ async fn live_app_server_collab_wait_items_render_history() {
         )),
         /*replay_kind*/ None,
     );
-    let popup = render_bottom_popup(&chat, /*width*/ 80);
-    assert!(popup.contains("Booting MCP server: slow"));
+    assert_eq!(
+        chat.status_state.current_status.header,
+        "Booting MCP server: slow"
+    );
+    assert!(!chat.bottom_pane.status_indicator_visible());
 
     let combined = drain_insert_history(&mut rx)
         .into_iter()

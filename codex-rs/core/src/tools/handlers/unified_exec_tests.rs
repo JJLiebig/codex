@@ -544,7 +544,7 @@ async fn exec_command_pre_tool_use_payload_resolves_remote_target() -> anyhow::R
     let (session, mut turn) = make_session_and_context().await;
     let environment_config = turn
         .initial_environments
-        .primary()
+        .resolve_env(/*target*/ None)
         .unwrap()
         .config()
         .clone();
@@ -566,7 +566,10 @@ async fn exec_command_pre_tool_use_payload_resolves_remote_target() -> anyhow::R
     };
     let turn = Arc::new(turn);
     let step_context = StepContext::for_test(Arc::clone(&turn));
-    let environment = step_context.environments.primary().unwrap();
+    let environment = step_context
+        .environments
+        .resolve_env(Some("remote"))
+        .unwrap();
     let mut execution_target = environment.selection();
     execution_target.cwd = remote_cwd.join("reviewed")?;
     let environments = ToolEnvironments::single_executor(environment);
@@ -623,7 +626,10 @@ async fn exec_command_pre_tool_use_payload_resolves_local_shell_identity() -> an
         let (session, turn) = make_session_and_context().await;
         let turn = Arc::new(turn);
         let step_context = StepContext::for_test(Arc::clone(&turn));
-        let environment = step_context.environments.primary().unwrap();
+        let environment = step_context
+            .environments
+            .resolve_env(/*target*/ None)
+            .unwrap();
         let mut expected_target =
             crate::tools::codex_plus_plus::pre_tool_use_review::PreToolUseExecutionTarget::from(
                 environment.selection(),

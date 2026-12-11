@@ -1302,11 +1302,16 @@ pub async fn login_with_access_token(
     .await
 }
 
+#[derive(Debug, Error)]
+#[error("{0}")]
+struct WorkspaceDenied(String);
+
 fn ensure_auth_workspace_allowed(
     expected_workspace_ids: Option<&[String]>,
     account_id: &str,
 ) -> std::io::Result<()> {
     crate::server::ensure_workspace_account_allowed(expected_workspace_ids, account_id)
+        .map_err(WorkspaceDenied)
         .map_err(|message| std::io::Error::new(std::io::ErrorKind::PermissionDenied, message))
 }
 
@@ -1470,10 +1475,24 @@ impl AuthConfig {
 
     /// Applies the mode filter to the selected source before hydrating its credentials.
     /// A disallowed stored login or `CODEX_ACCESS_TOKEN` returns no credentials.
-    pub async fn load_auth_with_modes(
+    pub fn load_auth_with_modes(
         &self,
         enable_codex_api_key_env: bool,
         allowed_auth_modes: Option<&[AuthMode]>,
+    ) -> impl std::future::Future<Output = std::io::Result<Option<CodexAuth>>> + Send {
+        self.load_auth_with_cached_auth(
+            enable_codex_api_key_env,
+            allowed_auth_modes,
+            /*cached_auth*/ None,
+        )
+    }
+
+    /// Reloads the selected source, reusing hydrated metadata only for an unchanged credential.
+    pub async fn load_auth_with_cached_auth(
+        &self,
+        enable_codex_api_key_env: bool,
+        allowed_auth_modes: Option<&[AuthMode]>,
+        cached_auth: Option<&CodexAuth>,
     ) -> std::io::Result<Option<CodexAuth>> {
         let allowed_login_methods = self.allowed_login_methods();
         let workspaces = self.effective_chatgpt_workspaces();
@@ -1489,10 +1508,18 @@ impl AuthConfig {
             self.keyring_backend_kind,
             agent_identity_authapi_base_url.as_deref(),
             &self.auth_route_config,
-            /*cached_auth*/ None,
+            cached_auth,
             allowed_auth_modes,
         )
-        .await?;
+        .await;
+        if cached_auth.is_some()
+            && let Err(error) = &auth
+            && let Some(cause) = error.get_ref()
+            && cause.is::<WorkspaceDenied>()
+        {
+            return Ok(None);
+        }
+        let auth = auth?;
         if !imported_account_refresh::root_auth_is_account_marker(auth.as_ref()) {
             return Ok(auth.filter(|auth| self.allows_auth(auth)));
         }

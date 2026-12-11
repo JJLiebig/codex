@@ -1211,6 +1211,7 @@ mod tests {
             &Features::with_defaults(),
             RetainedImageBudget::Disabled,
             &FileAudioDurations::default(),
+            /*legacy_herdr_mail*/ false,
         );
         assert_eq!(
             raw(retained),
