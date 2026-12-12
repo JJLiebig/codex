@@ -4,6 +4,7 @@ use super::super::*;
 use crate::bottom_pane::RestrictedInputMode;
 use crate::codex_plus_plus::herdr_mail;
 use crate::terminal_program_status::ProgramStatusKind;
+use crate::tui::TuiEvent;
 use codex_protocol::user_input::MAX_USER_INPUT_TEXT_CHARS;
 
 #[cfg(test)]
@@ -56,38 +57,105 @@ impl ChatWidget {
         self.bottom_pane.program_status_blocked_kind()
     }
 
-    // A delivery can already be in flight when the user expands a question.
+    fn herdr_input_blocked(&self) -> bool {
+        self.bottom_pane.has_active_view()
+            || !self.bottom_pane.composer_input_enabled()
+            || self.blocks_direct_input
+            || self.is_read_only_view()
+            || self.has_provider_error()
+    }
+
+    // Pair mail before a newly opened approval can discard its paste and
+    // interpret the delivery's Enter as a decision.
+    pub(crate) fn intercept_blocked_herdr_input(&mut self, event: &TuiEvent) -> bool {
+        match event {
+            TuiEvent::Paste(text) if self.in_herdr && self.herdr_input_blocked() => {
+                self.stage_herdr_paste(&text.replace("\r\n", "\n").replace('\r', "\n"))
+            }
+            TuiEvent::Key(key)
+                if self
+                    .pending_herdr_pastes
+                    .front()
+                    .is_some_and(|first| first.is_none() || self.herdr_input_blocked()) =>
+            {
+                self.handle_herdr_paste_key(*key, /*restriction*/ None)
+            }
+            _ => false,
+        }
+    }
+
     // Terminal pastes have no origin metadata. As in the main composer, a
     // standalone envelope is mail. A quoted or mixed paste stays literal.
-    pub(in crate::chatwidget) fn protect_question_draft_from_mail(&self, text: &str) -> bool {
-        self.in_herdr
-            && !self.bottom_pane.has_active_view()
-            && !self.blocks_direct_input
-            && self
+    pub(in crate::chatwidget) fn stage_herdr_paste(&mut self, text: &str) -> bool {
+        if !self.in_herdr
+            || !self
                 .bottom_pane
                 .questions
                 .as_ref()
                 .is_some_and(|q| q.unanswered_count() > 0)
-            && codex_protocol::codex_plus_plus::herdr_mail::parse(text).is_some()
+            || codex_protocol::codex_plus_plus::herdr_mail::parse(text).is_none()
+        {
+            return false;
+        }
+        // None means the message is already held, but its terminal key is still due.
+        let pending = if self.herdr_input_blocked() {
+            Self::hold_mail(&mut self.input_queue, text.to_owned());
+            self.refresh_pending_input_preview();
+            None
+        } else {
+            Some(text.to_owned())
+        };
+        self.pending_herdr_pastes.push_back(pending);
+        true
     }
 
-    // If reconnect drops the trailing keys, the next Enter belongs to the user.
+    fn hold_mail(queue: &mut InputQueueState, text: String) {
+        queue.recovered_queue = true;
+        queue
+            .queued_user_messages
+            .push_back(UserMessage::from(text).into());
+        queue
+            .queued_user_message_history_records
+            .push_back(UserMessageHistoryRecord::UserMessageText);
+    }
+
+    // A draft snapshot can be reopened in a different terminal context.
+    pub(in crate::chatwidget) fn recover_herdr_pastes(&self, queue: &mut InputQueueState) {
+        for text in self
+            .offline_herdr_pastes
+            .iter()
+            .chain(self.pending_herdr_pastes.iter().flatten())
+        {
+            Self::hold_mail(queue, text.clone());
+        }
+    }
+
+    // Only a same-target reconnect keeps the original terminal input stream.
+    pub(crate) fn capture_reconnecting_input(&mut self) -> Option<ThreadInputState> {
+        let pending = std::mem::take(&mut self.pending_herdr_pastes);
+        let mut input = self.capture_thread_input_state()?;
+        input.pending_herdr_pastes = pending;
+        Some(input)
+    }
+
     pub(crate) fn hold_herdr_mail_before_input_drain(&mut self) {
         self.offline_herdr_pastes
-            .extend(self.pending_herdr_pastes.drain(..));
+            .extend(self.pending_herdr_pastes.drain(..).flatten());
     }
 
-    // Otherwise an unfinished paste travels with the editor across a reconnect.
-    pub(in crate::chatwidget) fn recover_offline_herdr_pastes(&self, queue: &mut InputQueueState) {
-        for text in &self.offline_herdr_pastes {
-            queue.recovered_queue = true;
-            queue
-                .queued_user_messages
-                .push_back(UserMessage::from(text.clone()).into());
-            queue
-                .queued_user_message_history_records
-                .push_back(UserMessageHistoryRecord::UserMessageText);
+    // Mail stays with the departing conversation. Its trailing keys still
+    // belong to the terminal, even when the new conversation has a modal.
+    pub(crate) fn inherit_herdr_submit_keys(&mut self, previous: &mut Self) {
+        if previous.pending_herdr_pastes.is_empty() {
+            return;
         }
+        for paste in previous.pending_herdr_pastes.drain(..) {
+            if let Some(text) = paste {
+                Self::hold_mail(&mut previous.input_queue, text);
+            }
+            self.pending_herdr_pastes.push_back(None);
+        }
+        previous.refresh_pending_input_preview();
     }
 
     pub(in crate::chatwidget) fn handle_herdr_paste_key(
@@ -111,6 +179,9 @@ impl ChatWidget {
         let Some(text) = self.pending_herdr_pastes.pop_front() else {
             return false;
         };
+        let Some(text) = text else {
+            return true;
+        };
         // This path bypasses the composer's normal length check.
         let actual_chars = text.chars().count();
         if actual_chars > MAX_USER_INPUT_TEXT_CHARS {
@@ -121,6 +192,11 @@ impl ChatWidget {
         }
         if restriction.is_some() {
             self.offline_herdr_pastes.push(text);
+            return true;
+        }
+        if self.herdr_input_blocked() {
+            Self::hold_mail(&mut self.input_queue, text);
+            self.refresh_pending_input_preview();
             return true;
         }
         let message = UserMessage::from(text);

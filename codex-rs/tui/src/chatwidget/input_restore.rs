@@ -911,9 +911,9 @@ impl ChatWidget {
         let mut queue = self.input_queue.clone();
         let mut prompt = self.safety_buffering_prompt.clone();
         queue.recover_undispatched(&mut prompt, self.safety_buffering_source);
-        self.recover_offline_herdr_pastes(&mut queue);
+        self.recover_herdr_pastes(&mut queue);
         Some(ThreadInputState {
-            pending_herdr_pastes: self.pending_herdr_pastes.clone(),
+            pending_herdr_pastes: Default::default(),
             provider_error: self.provider_error.clone(),
             questions: self
                 .bottom_pane
@@ -974,7 +974,6 @@ impl ChatWidget {
             .as_ref()
             .and_then(|state| state.provider_error.clone());
         self.offline_herdr_pastes.clear();
-        self.pending_herdr_pastes.clear();
         let preserve_in_flight_turn = restore_mode.preserve_in_flight_turn;
         let restored_task_running = preserve_in_flight_turn
             && (self.bottom_pane.is_task_running()
@@ -985,7 +984,8 @@ impl ChatWidget {
                     .as_ref()
                     .is_some_and(|state| state.agent_turn_running));
         if let Some(input_state) = input_state {
-            self.pending_herdr_pastes = input_state.pending_herdr_pastes;
+            self.pending_herdr_pastes
+                .extend(input_state.pending_herdr_pastes);
             self.bottom_pane.restore_questions(input_state.questions);
             self.initial_user_message = input_state.initial_user_message;
             self.input_queue.startup_submission = input_state.startup_submission;

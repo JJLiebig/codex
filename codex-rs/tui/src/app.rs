@@ -880,6 +880,9 @@ impl App {
         if let TuiEvent::Key(key) = &mut event {
             *key = self.resolve_key_layout(tui, *key);
         }
+        if self.chat_widget.intercept_blocked_herdr_input(&event) {
+            return Ok(AppRunControl::Continue);
+        }
         if matches!(event, TuiEvent::Draw) && tui::mouse_capture_disabled() {
             self.sidebar_press = None;
             self.chat_widget.end_composer_drag();

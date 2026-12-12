@@ -566,7 +566,7 @@ pub(crate) struct ChatWidget {
     account_identity_freshness: crate::codex_plus_plus::AccountIdentityFreshness,
     usage_reset_wait: Option<codex_plus_plus::UsageResetWait>,
     in_herdr: bool,
-    pending_herdr_pastes: std::collections::VecDeque<String>,
+    pending_herdr_pastes: std::collections::VecDeque<Option<String>>,
     offline_herdr_pastes: Vec<String>,
     last_resumed_usage_reset_at: Option<i64>,
     config: Config,
