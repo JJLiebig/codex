@@ -1999,8 +1999,7 @@ impl BottomPane {
     }
 
     /// Include requests behind a picker or delayed while the user is typing.
-    /// Unanswered async questions block even while the agent keeps running.
-    pub(crate) fn program_status_blocked_kind(&self) -> Option<ProgramStatusKind> {
+    pub(crate) fn modal_blocked_kind(&self) -> Option<ProgramStatusKind> {
         self.view_stack
             .iter()
             .rev()
@@ -2016,12 +2015,15 @@ impl BottomPane {
                     .front()
                     .map(|delayed| delayed.request.program_status_blocked_kind())
             })
-            .or_else(|| {
-                self.questions
-                    .as_ref()
-                    .is_some_and(|questions| questions.unanswered_count() > 0)
-                    .then_some(ProgramStatusKind::Question)
-            })
+    }
+
+    pub(crate) fn program_status_blocked_kind(&self) -> Option<ProgramStatusKind> {
+        self.modal_blocked_kind().or_else(|| {
+            self.questions
+                .as_ref()
+                .is_some_and(|questions| questions.unanswered_count() > 0)
+                .then_some(ProgramStatusKind::Question)
+        })
     }
 
     pub(crate) fn has_centered_view(&self) -> bool {

@@ -48,27 +48,9 @@ pub(super) fn settings_item(
     };
     let actions = action
         .map(|action| {
+            let save_settings = settings_save_action(selection, save_weekly);
             vec![Box::new(move |tx: &AppEventSender| {
-                tx.send(AppEvent::PersistCodexPlusPlusSettings {
-                    automatic_account_selection: selected(
-                        &selection.automatic,
-                        AutomaticOn,
-                        AutomaticOff,
-                    ),
-                    weekly_usage_window_auto_start: save_weekly
-                        .then(|| selected(&selection.weekly, WeeklyOn, WeeklyOff)),
-                    auto_redeem_resets: save_weekly.then(|| selection.selected_auto_redeem()),
-                    model_capacity_retry_mode: selected(
-                        &selection.capacity_indefinite,
-                        CapacityIndefinite,
-                        CapacityBounded,
-                    ),
-                    tool_activity: selected(
-                        &selection.compact_tool_activity,
-                        ActivityCompact,
-                        ActivityFull,
-                    ),
-                });
+                save_settings(tx);
                 tx.send(match action {
                     DcgAction::InstallAndEnable => AppEvent::OpenDcgInstallConfirmation,
                     _ => AppEvent::ManageDcg(action),
@@ -84,10 +66,6 @@ pub(super) fn settings_item(
         dismiss_on_select: true,
         ..Default::default()
     }
-}
-
-fn selected<T: Copy>(value: &AtomicBool, on: T, off: T) -> T {
-    [off, on][usize::from(value.load(Ordering::Relaxed))]
 }
 
 pub(super) fn confirmation_params() -> SelectionViewParams {

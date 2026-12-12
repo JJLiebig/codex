@@ -312,7 +312,8 @@ impl ChatWidget {
                 .iter()
                 .position(|message| {
                     crate::async_question_reply::parse(&message.text).is_some()
-                        || crate::codex_plus_plus::herdr_mail::separate_queued_submission(message)
+                        || self.in_herdr
+                            && crate::codex_plus_plus::herdr_mail::is_plain_delivery(message)
                 })
                 .map(|index| index.max(/*other*/ 1))
                 .unwrap_or(self.input_queue.rejected_steers_queue.len());

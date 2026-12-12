@@ -1822,6 +1822,7 @@ pub(crate) enum AppEvent {
         auto_redeem_resets: Option<codex_config::AutoRedeemResets>,
         model_capacity_retry_mode: ModelCapacityRetryMode,
         tool_activity: ToolActivityPresentation,
+        herdr_questions: codex_config::HerdrQuestions,
     },
 
     OpenCodexPlusPlusSettings,

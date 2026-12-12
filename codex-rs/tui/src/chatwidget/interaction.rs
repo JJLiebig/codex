@@ -721,6 +721,13 @@ impl ChatWidget {
         if !self.startup_submission_has_protected_input() {
             self.cancel_startup_submission();
         }
+        if let Some(previous) = self.pending_herdr_paste.take() {
+            self.bottom_pane.handle_paste(previous);
+        }
+        if self.protect_question_draft_from_mail(&text) {
+            self.pending_herdr_paste = Some(text);
+            return;
+        }
         self.bottom_pane.handle_paste(text);
         self.refresh_startup_recovery();
     }

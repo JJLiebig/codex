@@ -6,6 +6,7 @@ use crate::history_cell::WebSearchCell;
 
 mod compact_activity;
 mod completion_wait;
+mod herdr_questions;
 mod prompt_cache;
 mod usage_reset_resume;
 pub(super) use usage_reset_resume::UsageResetWait;

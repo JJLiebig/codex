@@ -988,6 +988,7 @@ pub struct Config {
     pub weekly_usage_window_auto_start: WeeklyUsageWindowAutoStart,
     pub model_capacity_retry_mode: ModelCapacityRetryMode,
     pub codex_plus_plus_tool_activity: ToolActivityPresentation,
+    pub codex_plus_plus_herdr_questions: codex_config::HerdrQuestions,
     /// Definition for MCP servers that Codex can reach out to for tool calls.
     pub mcp_servers: Constrained<HashMap<String, McpServerConfig>>,
 
@@ -4991,6 +4992,7 @@ impl Config {
                 .weekly_usage_window_auto_start
                 .unwrap_or_default(),
             model_capacity_retry_mode: cfg.model_capacity_retry_mode.unwrap_or_default(),
+            codex_plus_plus_herdr_questions: cfg.codex_plus_plus_herdr_questions.unwrap_or_default(),
             codex_plus_plus_tool_activity: cfg
                 .codex_plus_plus_tool_activity
                 .unwrap_or_default(),

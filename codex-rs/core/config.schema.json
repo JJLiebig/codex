@@ -2776,6 +2776,23 @@
       },
       "type": "object"
     },
+    "HerdrQuestions": {
+      "additionalProperties": false,
+      "description": "Retention of unanswered async questions in native Herdr sessions.",
+      "properties": {
+        "keep_on_message": {
+          "default": true,
+          "description": "Keep questions when receiving Herdr peer mail.",
+          "type": "boolean"
+        },
+        "keep_on_turn_completion": {
+          "default": true,
+          "description": "Keep questions and drafts after normal turn completion.",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
     "History": {
       "additionalProperties": false,
       "description": "Settings that govern if and what will be written to `~/.codex/history.jsonl`.",
@@ -8474,6 +8491,14 @@
     "codex_plus_plus_dcg_nux_shown": {
       "description": "Whether the global Destructive Command Guard introduction was shown.",
       "type": "boolean"
+    },
+    "codex_plus_plus_herdr_questions": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/HerdrQuestions"
+        }
+      ],
+      "description": "Keep unanswered questions in Herdr when mail arrives or a turn completes."
     },
     "codex_plus_plus_tool_activity": {
       "allOf": [

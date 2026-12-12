@@ -565,6 +565,8 @@ pub(crate) struct ChatWidget {
     pub(crate) needs_config_rebuild: bool,
     account_identity_freshness: crate::codex_plus_plus::AccountIdentityFreshness,
     usage_reset_wait: Option<codex_plus_plus::UsageResetWait>,
+    in_herdr: bool,
+    pending_herdr_paste: Option<String>,
     last_resumed_usage_reset_at: Option<i64>,
     config: Config,
     pub(crate) weekly_start_supported: bool,

@@ -1,0 +1,160 @@
+use super::*;
+use crate::chatwidget::tests::assert_no_submit_op;
+use crate::chatwidget::tests::handle_turn_completed;
+use crate::chatwidget::tests::handle_turn_started;
+use crate::chatwidget::tests::make_chatwidget_manual;
+use crate::chatwidget::tests::next_submit_op;
+use crate::chatwidget::tests::render_bottom_popup;
+use crate::terminal_program_status::ProgramStatus;
+use codex_protocol::items::AsyncUserInputQuestion;
+use pretty_assertions::assert_eq;
+
+const MAIL: &str = r#"<hc from="t2">Ready</hc>"#;
+
+fn ask(chat: &mut ChatWidget) {
+    chat.thread_id = Some(ThreadId::new());
+    chat.in_herdr = true;
+    chat.show_welcome_banner = false;
+    handle_turn_started(chat, "turn");
+    chat.add_async_questions(
+        "first",
+        &[AsyncUserInputQuestion {
+            title: "Which way?".into(),
+            options: None,
+        }],
+    );
+}
+
+#[tokio::test]
+async fn herdr_question_survives_completion_and_in_flight_peer_paste() {
+    let (mut chat, _rx, mut ops) = make_chatwidget_manual(/*model_override*/ None).await;
+    ask(&mut chat);
+    assert_eq!(chat.desired_program_status(), ProgramStatus::Working);
+    chat.handle_key_event(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT));
+    chat.handle_paste("left".into());
+    handle_turn_completed(&mut chat, "turn", /*duration_ms*/ None);
+    assert_eq!(
+        chat.desired_program_status(),
+        ProgramStatus::Blocked(ProgramStatusKind::Question)
+    );
+    chat.handle_paste(MAIL.into());
+    chat.handle_key_event(KeyEvent::from(KeyCode::Right));
+    assert_no_submit_op(&mut ops);
+    chat.handle_key_event(KeyEvent::from(KeyCode::Enter));
+    let AppCommand::UserTurn {
+        client_user_message_id,
+        items,
+        ..
+    } = next_submit_op(&mut ops)
+    else {
+        panic!("expected peer mail")
+    };
+    assert!(herdr_mail::is_marked(&client_user_message_id));
+    assert_eq!(
+        items,
+        vec![UserInput::Text {
+            text: MAIL.into(),
+            text_elements: vec![]
+        }]
+    );
+    handle_turn_started(&mut chat, "mail");
+    assert_eq!(chat.bottom_pane.composer_text(), "");
+    chat.handle_key_event(KeyEvent::from(KeyCode::Enter));
+    let AppCommand::UserTurn { items, .. } = next_submit_op(&mut ops) else {
+        panic!("expected answer")
+    };
+    let [UserInput::Text { text, .. }] = items.as_slice() else {
+        panic!("expected one text answer")
+    };
+    assert_eq!(
+        crate::async_question_reply::display_text(text).as_deref(),
+        Some("> Which way?\n\nleft")
+    );
+    assert_eq!(chat.bottom_pane.question_editor().unanswered_count(), 0);
+}
+
+#[tokio::test]
+async fn herdr_question_toggles_apply_independently_on_queue_and_delivery() {
+    for keep_on_message in [false, true] {
+        for keep_on_turn_completion in [false, true] {
+            let (mut chat, _rx, mut ops) = make_chatwidget_manual(/*model_override*/ None).await;
+            ask(&mut chat);
+            chat.config.codex_plus_plus_herdr_questions = codex_config::HerdrQuestions {
+                keep_on_message,
+                keep_on_turn_completion,
+            };
+            chat.queue_user_message(UserMessage::from(MAIL.to_owned()));
+            assert_eq!(
+                chat.bottom_pane.question_editor().unanswered_count(),
+                usize::from(keep_on_message)
+            );
+            assert_no_submit_op(&mut ops);
+            handle_turn_completed(&mut chat, "turn", /*duration_ms*/ None);
+            let AppCommand::UserTurn {
+                client_user_message_id,
+                ..
+            } = next_submit_op(&mut ops)
+            else {
+                panic!("expected queued mail")
+            };
+            assert!(herdr_mail::is_marked(&client_user_message_id));
+            assert_eq!(
+                chat.bottom_pane.question_editor().unanswered_count(),
+                usize::from(keep_on_message && keep_on_turn_completion)
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn herdr_question_survives_direct_steer_only_with_peer_retention_enabled() {
+    for keep in [false, true] {
+        let (mut chat, _rx, mut ops) = make_chatwidget_manual(/*model_override*/ None).await;
+        ask(&mut chat);
+        chat.config.codex_plus_plus_herdr_questions.keep_on_message = keep;
+        chat.handle_paste(MAIL.into());
+        chat.handle_key_event(KeyEvent::from(KeyCode::Enter));
+        let AppCommand::UserTurn {
+            client_user_message_id,
+            ..
+        } = next_submit_op(&mut ops)
+        else {
+            panic!("expected peer steer")
+        };
+        assert!(herdr_mail::is_marked(&client_user_message_id));
+        assert_eq!(
+            chat.bottom_pane.question_editor().unanswered_count(),
+            usize::from(keep)
+        );
+    }
+}
+
+#[tokio::test]
+async fn herdr_completed_question_remains_answerable_until_a_human_follow_up() {
+    let (mut chat, _rx, mut ops) = make_chatwidget_manual(/*model_override*/ None).await;
+    ask(&mut chat);
+    handle_turn_completed(&mut chat, "turn", /*duration_ms*/ None);
+    assert_ne!(
+        chat.desired_program_status(),
+        ProgramStatus::Blocked(ProgramStatusKind::Question)
+    );
+    insta::assert_snapshot!(
+        "herdr_question_after_completion",
+        render_bottom_popup(&chat, /*width*/ 80)
+            .lines()
+            .take(2)
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    chat.handle_paste(format!("Review this {MAIL}"));
+    chat.handle_key_event(KeyEvent::from(KeyCode::Enter));
+    let AppCommand::UserTurn {
+        client_user_message_id,
+        ..
+    } = next_submit_op(&mut ops)
+    else {
+        panic!("expected follow-up")
+    };
+    assert!(!herdr_mail::is_marked(&client_user_message_id));
+    assert_eq!(chat.bottom_pane.question_editor().unanswered_count(), 0);
+}

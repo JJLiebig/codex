@@ -3409,6 +3409,7 @@ impl App {
                 auto_redeem_resets,
                 model_capacity_retry_mode,
                 tool_activity,
+                herdr_questions,
             } => {
                 crate::codex_plus_plus::persist_settings(
                     self,
@@ -3418,6 +3419,7 @@ impl App {
                     auto_redeem_resets,
                     Some(model_capacity_retry_mode),
                     tool_activity,
+                    herdr_questions,
                 )
                 .await;
                 self.chat_widget.reconcile_compact_tool_activity_status();

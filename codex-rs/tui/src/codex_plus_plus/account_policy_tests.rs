@@ -60,6 +60,10 @@ async fn settings_reload_external_changes_and_expiry_opt_out_survives_save() {
         .unwrap();
     let automatic = app.config.automatic_account_selection;
     let activity = app.config.codex_plus_plus_tool_activity;
+    let questions = codex_config::HerdrQuestions {
+        keep_on_message: false,
+        keep_on_turn_completion: true,
+    };
     persist_settings(
         &mut app,
         &server,
@@ -71,13 +75,20 @@ async fn settings_reload_external_changes_and_expiry_opt_out_survives_save() {
         }),
         /*model_capacity_retry_mode*/ None,
         activity,
+        questions,
     )
     .await;
+    server.shutdown().await.unwrap();
     let config = crate::legacy_core::config::ConfigBuilder::default()
         .codex_home(home.path().into())
         .build()
         .await
         .unwrap();
+    assert_eq!(config.codex_plus_plus_herdr_questions, questions);
+    assert_eq!(
+        app.chat_widget.config_ref().codex_plus_plus_herdr_questions,
+        questions
+    );
     assert_eq!(
         crate::codex_plus_plus::auto_redeem_resets_settings(&config.config_layer_stack),
         None

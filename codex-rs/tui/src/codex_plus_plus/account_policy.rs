@@ -18,6 +18,7 @@ pub(crate) async fn persist_settings(
     auto_redeem_resets: Option<AutoRedeemResets>,
     model_capacity_retry_mode: Option<ModelCapacityRetryMode>,
     tool_activity: ToolActivityPresentation,
+    herdr_questions: codex_config::HerdrQuestions,
 ) {
     let automatic = match automatic_account_selection {
         AutomaticAccountSelection::Enabled => "enabled",
@@ -65,6 +66,10 @@ pub(crate) async fn persist_settings(
             ToolActivityPresentation::Full => "full",
             ToolActivityPresentation::Compact => "compact",
         }),
+    ));
+    writes.push(crate::config_update::replace_config_value(
+        "codex_plus_plus_herdr_questions",
+        serde_json::json!(herdr_questions),
     ));
     let write_error = crate::config_update::write_config_batch(app_server.request_handle(), writes)
         .await
@@ -195,6 +200,7 @@ pub(crate) async fn persist_settings(
         && requested_auto_redeem.is_none_or(|requested| effective_auto_redeem == requested)
         && model_capacity_retry_mode.is_none_or(|capacity| effective_capacity == capacity)
         && effective_tool_activity == tool_activity
+        && app.config.codex_plus_plus_herdr_questions == herdr_questions
     {
         app.chat_widget.codex_plus_plus_settings_persisted(
             effective_automatic,

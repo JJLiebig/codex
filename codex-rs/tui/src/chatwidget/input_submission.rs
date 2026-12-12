@@ -172,13 +172,15 @@ impl ChatWidget {
             || self.pending_image_submission.is_some()
             || self.safety_recourse.is_some()
         {
-            let model_prompt = matches!(
-                source,
-                UserMessageSource::Prompt
-                    | UserMessageSource::DirectEnter
-                    | UserMessageSource::StartupPrompt
-            ) && (shell_escape_policy == ShellEscapePolicy::Disallow
-                || !user_message.text.starts_with('!'));
+            let model_prompt =
+                matches!(
+                    source,
+                    UserMessageSource::Prompt
+                        | UserMessageSource::DirectEnter
+                        | UserMessageSource::StartupPrompt
+                ) && !self.keep_questions_for_queued_mail(&user_message, source, &history_record)
+                    && (shell_escape_policy == ShellEscapePolicy::Disallow
+                        || !user_message.text.starts_with('!'));
             // A prepared submission was accepted before any messages queued behind it.
             let queue_index = if prepared_images.is_some() {
                 0
@@ -209,13 +211,15 @@ impl ChatWidget {
             return (true, None);
         }
         if !self.is_session_configured() {
-            let model_prompt = matches!(
-                source,
-                UserMessageSource::Prompt
-                    | UserMessageSource::DirectEnter
-                    | UserMessageSource::StartupPrompt
-            ) && (shell_escape_policy == ShellEscapePolicy::Disallow
-                || !user_message.text.starts_with('!'));
+            let model_prompt =
+                matches!(
+                    source,
+                    UserMessageSource::Prompt
+                        | UserMessageSource::DirectEnter
+                        | UserMessageSource::StartupPrompt
+                ) && !self.keep_questions_for_queued_mail(&user_message, source, &history_record)
+                    && (shell_escape_policy == ShellEscapePolicy::Disallow
+                        || !user_message.text.starts_with('!'));
             tracing::warn!("cannot submit user message before session is configured; queueing");
             self.input_queue
                 .queued_user_messages
@@ -358,7 +362,8 @@ impl ChatWidget {
 
         let client_user_message_id = crate::codex_plus_plus::herdr_mail::client_message_id(
             &items,
-            source == UserMessageSource::Prompt
+            self.in_herdr
+                && source == UserMessageSource::Prompt
                 && history_record == UserMessageHistoryRecord::UserMessageText
                 && mention_bindings.is_empty(),
         );
@@ -593,7 +598,9 @@ impl ChatWidget {
         if source != UserMessageSource::SafetyRecourse && !self.submit_op(op.clone()) {
             return (false, None);
         }
-        if source != UserMessageSource::QuestionAnswer {
+        if source != UserMessageSource::QuestionAnswer
+            && !self.keep_questions_for_mail(herdr_delivery)
+        {
             self.bottom_pane.clear_pending_questions();
         }
         self.dismiss_backend_banner_for_new_turn();

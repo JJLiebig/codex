@@ -1,0 +1,104 @@
+//! Keep peer deliveries independent of the human's async question editor.
+
+use super::super::*;
+use crate::codex_plus_plus::herdr_mail;
+use crate::terminal_program_status::ProgramStatusKind;
+use codex_protocol::user_input::MAX_USER_INPUT_TEXT_CHARS;
+
+#[cfg(test)]
+#[path = "herdr_questions_tests.rs"]
+mod tests;
+
+impl ChatWidget {
+    pub(in crate::chatwidget) fn keep_questions_after_turn(&self) -> bool {
+        self.in_herdr
+            && self
+                .config
+                .codex_plus_plus_herdr_questions
+                .keep_on_turn_completion
+    }
+
+    pub(in crate::chatwidget) fn keep_questions_for_mail(&self, herdr_delivery: bool) -> bool {
+        herdr_delivery && self.config.codex_plus_plus_herdr_questions.keep_on_message
+    }
+
+    pub(in crate::chatwidget) fn keep_questions_for_queued_mail(
+        &self,
+        message: &UserMessage,
+        source: UserMessageSource,
+        history: &UserMessageHistoryRecord,
+    ) -> bool {
+        self.in_herdr
+            && self.config.codex_plus_plus_herdr_questions.keep_on_message
+            && matches!(
+                source,
+                UserMessageSource::Prompt | UserMessageSource::DirectEnter
+            )
+            && *history == UserMessageHistoryRecord::UserMessageText
+            && herdr_mail::is_plain_delivery(message)
+    }
+
+    pub(in crate::chatwidget) fn question_aware_blocked_kind(&self) -> Option<ProgramStatusKind> {
+        // Herdr withholds mail from blocked terminals. A retained question in the
+        // footer must not indefinitely block delivery after the turn finishes.
+        if self.in_herdr
+            && (self.config.codex_plus_plus_herdr_questions.keep_on_message
+                || (self.keep_questions_after_turn() && !self.is_user_turn_pending_or_running()))
+            && self
+                .bottom_pane
+                .questions
+                .as_ref()
+                .is_some_and(|q| !q.expanded)
+        {
+            return self.bottom_pane.modal_blocked_kind();
+        }
+        self.bottom_pane.program_status_blocked_kind()
+    }
+
+    // A delivery can already be in flight when the user expands a question.
+    // Keep its bracketed paste and submit key together, outside both drafts.
+    pub(in crate::chatwidget) fn protect_question_draft_from_mail(&self, text: &str) -> bool {
+        self.in_herdr
+            && !self.bottom_pane.has_active_view()
+            && !self.blocks_direct_input
+            && self.bottom_pane.questions.as_ref().is_some_and(|q| {
+                q.expanded || (q.unanswered_count() > 0 && !self.bottom_pane.composer_is_empty())
+            })
+            && codex_protocol::codex_plus_plus::herdr_mail::parse(text).is_some()
+    }
+
+    pub(in crate::chatwidget) fn handle_herdr_paste_key(&mut self, key: KeyEvent) -> bool {
+        let Some(text) = self.pending_herdr_paste.take() else {
+            return false;
+        };
+        // Windows Herdr can send Right before Enter to end a paste burst.
+        if key.kind != KeyEventKind::Press || key_hint::plain(KeyCode::Right).is_press(key) {
+            self.pending_herdr_paste = Some(text);
+            return true;
+        }
+        if !key_hint::plain(KeyCode::Enter).is_press(key)
+            && !key_hint::plain(KeyCode::Tab).is_press(key)
+        {
+            self.bottom_pane.handle_paste(text);
+            return false;
+        }
+        // This path bypasses the composer's normal length check.
+        let actual_chars = text.chars().count();
+        if actual_chars > MAX_USER_INPUT_TEXT_CHARS {
+            self.add_error_message(format!(
+                "Message exceeds the maximum length of {MAX_USER_INPUT_TEXT_CHARS} characters ({actual_chars} provided)."
+            ));
+            return true;
+        }
+        let message = UserMessage::from(text);
+        if key.code == KeyCode::Tab
+            || !self.can_submit_prompt_now()
+            || self.only_user_shell_commands_running()
+        {
+            self.queue_user_message(message);
+        } else {
+            self.submit_prompt(message, UserMessageSource::DirectEnter);
+        }
+        true
+    }
+}

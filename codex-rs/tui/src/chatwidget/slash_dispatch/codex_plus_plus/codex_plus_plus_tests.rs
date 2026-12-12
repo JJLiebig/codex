@@ -32,6 +32,7 @@ fn settings_view(
                 Some(AutoRedeemResets::default()),
                 capacity,
                 ToolActivityPresentation::Full,
+                HerdrQuestions::default(),
                 weekly_supported,
                 None,
                 &keymap,
@@ -102,6 +103,7 @@ async fn custom_provider_keeps_maintenance_controls_snapshot() {
             Some(AutoRedeemResets::default()),
             ModelCapacityRetryMode::Bounded,
             ToolActivityPresentation::Full,
+            config.codex_plus_plus_herdr_questions,
             crate::codex_plus_plus::preflight_native_account_maintenance(&config).is_ok(),
             /*dcg_status*/ None,
             &keymap,
@@ -139,6 +141,10 @@ fn unsupported_settings_save_only_the_visible_settings() {
             auto_redeem_resets: None,
             model_capacity_retry_mode: ModelCapacityRetryMode::Bounded,
             tool_activity: ToolActivityPresentation::Full,
+            herdr_questions: HerdrQuestions {
+                keep_on_message: true,
+                keep_on_turn_completion: true,
+            },
         })
     );
 }
@@ -189,6 +195,7 @@ fn redemption_rows_describe_configured_thresholds() {
         Some(configured),
         CapacityBounded,
         ActivityFull,
+        HerdrQuestions::default(),
         /*weekly_supported*/ true,
         /*dcg_status*/ None,
         &settings_list_keymap(RuntimeKeymap::defaults().list),
@@ -228,6 +235,10 @@ fn weekly_setting_saves_full_selection() {
             }),
             model_capacity_retry_mode: ModelCapacityRetryMode::Bounded,
             tool_activity: ToolActivityPresentation::Full,
+            herdr_questions: HerdrQuestions {
+                keep_on_message: true,
+                keep_on_turn_completion: true,
+            },
         })
     );
 }
@@ -258,6 +269,10 @@ fn capacity_setting_saves_indefinite_mode() {
             }),
             model_capacity_retry_mode: ModelCapacityRetryMode::Indefinite,
             tool_activity: ToolActivityPresentation::Full,
+            herdr_questions: HerdrQuestions {
+                keep_on_message: true,
+                keep_on_turn_completion: true,
+            },
         })
     );
 }
@@ -283,6 +298,31 @@ fn compact_tool_activity_saves_full_selection() {
             ..
         })
     );
+}
+
+#[test]
+fn herdr_question_toggles_save_independently() {
+    for row in [6, 7] {
+        let (mut view, mut rx) = settings_view(AutomaticOn, WeeklyOn, CapacityBounded);
+        for _ in 0..row {
+            view.handle_key_event(KeyEvent::from(KeyCode::Down));
+        }
+        view.handle_key_event(KeyEvent::from(KeyCode::Char(' ')));
+        view.handle_key_event(KeyEvent::from(KeyCode::Enter));
+        let AppEvent::PersistCodexPlusPlusSettings {
+            herdr_questions, ..
+        } = rx.try_recv().unwrap()
+        else {
+            panic!("expected settings save")
+        };
+        assert_eq!(
+            herdr_questions,
+            HerdrQuestions {
+                keep_on_message: row != 6,
+                keep_on_turn_completion: row != 7,
+            }
+        );
+    }
 }
 
 #[test]

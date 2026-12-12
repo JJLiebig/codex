@@ -11,10 +11,10 @@ expression: "render_settings(AutomaticAccountSelection::Disabled,\nWeeklyUsageWi
                                       minutes.
   3. [ ] Compact tool activity        Keep routine tool details in Ctrl+T instead of
                                       the main conversation.
-
-
-
-
+  4. [*] Keep questions on messages   Herdr peer messages won't dismiss an open
+                                      question
+  5. [*] Keep questions after turns   Question and draft stay after a successful
+                                      Herdr turn
 
 
 

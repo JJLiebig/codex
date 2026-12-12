@@ -321,6 +321,8 @@ pub struct ConfigToml {
 
     /// How Codex++ presents routine tool activity in the main TUI conversation.
     pub codex_plus_plus_tool_activity: Option<ToolActivityPresentation>,
+    /// Keep unanswered questions in Herdr when mail arrives or a turn completes.
+    pub codex_plus_plus_herdr_questions: Option<crate::HerdrQuestions>,
     /// Whether the global Destructive Command Guard introduction was shown.
     pub codex_plus_plus_dcg_nux_shown: Option<bool>,
     /// Definition for MCP servers that Codex can reach out to for tool calls.

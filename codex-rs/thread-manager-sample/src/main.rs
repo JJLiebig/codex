@@ -335,6 +335,7 @@ async fn new_config(
         automatic_account_selection: Default::default(),
         weekly_usage_window_auto_start: Default::default(),
         codex_plus_plus_tool_activity: Default::default(),
+        codex_plus_plus_herdr_questions: Default::default(),
         mcp_servers: Constrained::allow_any(HashMap::new()),
         mcp_enterprise_managed_auth: None,
         non_prefixed_mcp_tool_servers: None,
