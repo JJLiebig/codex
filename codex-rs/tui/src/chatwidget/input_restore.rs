@@ -911,6 +911,7 @@ impl ChatWidget {
         let mut queue = self.input_queue.clone();
         let mut prompt = self.safety_buffering_prompt.clone();
         queue.recover_undispatched(&mut prompt, self.safety_buffering_source);
+        self.recover_pending_herdr_pastes(&mut queue);
         Some(ThreadInputState {
             provider_error: self.provider_error.clone(),
             questions: self
@@ -971,6 +972,7 @@ impl ChatWidget {
         let provider_error = input_state
             .as_ref()
             .and_then(|state| state.provider_error.clone());
+        self.pending_herdr_pastes.clear();
         let preserve_in_flight_turn = restore_mode.preserve_in_flight_turn;
         let restored_task_running = preserve_in_flight_turn
             && (self.bottom_pane.is_task_running()

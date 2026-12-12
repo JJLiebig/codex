@@ -229,7 +229,7 @@ impl ChatWidget {
         if self.handle_startup_submission_key(key_event) {
             return KeyEventAction::None;
         }
-        if self.handle_question_key(key_event) {
+        if self.handle_herdr_paste_key(key_event) || self.handle_question_key(key_event) {
             return KeyEventAction::None;
         }
         if self.bottom_pane.has_active_view()

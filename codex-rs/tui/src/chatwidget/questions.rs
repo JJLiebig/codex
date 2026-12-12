@@ -168,9 +168,6 @@ impl ChatWidget {
     }
 
     pub(super) fn handle_question_key(&mut self, key: KeyEvent) -> bool {
-        if self.handle_herdr_paste_key(key) {
-            return true;
-        }
         if self.bottom_pane.has_active_view() {
             return false;
         }

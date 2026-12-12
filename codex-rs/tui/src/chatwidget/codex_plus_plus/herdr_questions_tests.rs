@@ -111,6 +111,33 @@ async fn herdr_peer_mail_preserves_buffered_human_typing_and_delivery_order() {
 }
 
 #[tokio::test]
+async fn herdr_mail_during_disconnect_recovers_for_review_without_submitting() {
+    use crate::bottom_pane::RestrictedInputMode;
+
+    let (mut chat, _rx, mut ops) = make_chatwidget_manual(/*model_override*/ None).await;
+    ask(&mut chat);
+    chat.pause_for_disconnect();
+    chat.handle_paste(MAIL.into());
+    for key in [KeyCode::Null, KeyCode::Enter] {
+        chat.handle_restricted_key(KeyEvent::from(key), RestrictedInputMode::Disconnected);
+    }
+    assert!(chat.queued_user_message_texts().is_empty());
+    assert_eq!(chat.bottom_pane.question_editor().unanswered_count(), 1);
+    assert_no_submit_op(&mut ops);
+
+    let input = chat.capture_thread_input_state();
+    let (mut resumed, _rx, mut resumed_ops) = make_chatwidget_manual(/*model_override*/ None).await;
+    resumed.in_herdr = true;
+    resumed.thread_id = chat.thread_id;
+    resumed.restore_reconnected_input(input, &[]);
+    assert_eq!(resumed.queued_user_message_texts(), [MAIL]);
+    assert!(resumed.input_queue.recovered_queue);
+    assert!(!resumed.maybe_send_next_queued_input());
+    assert_eq!(resumed.bottom_pane.question_editor().unanswered_count(), 1);
+    assert_no_submit_op(&mut resumed_ops);
+}
+
+#[tokio::test]
 async fn herdr_question_toggles_apply_independently_on_queue_and_delivery() {
     for keep_on_message in [false, true] {
         for keep_on_turn_completion in [false, true] {

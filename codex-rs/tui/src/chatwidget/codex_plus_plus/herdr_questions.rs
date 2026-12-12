@@ -69,6 +69,20 @@ impl ChatWidget {
             && codex_protocol::codex_plus_plus::herdr_mail::parse(text).is_some()
     }
 
+    // A replacement widget cannot attribute a later Enter to an old paste.
+    // Offer these as unsent drafts for review, with automatic delivery paused.
+    pub(in crate::chatwidget) fn recover_pending_herdr_pastes(&self, queue: &mut InputQueueState) {
+        for text in &self.pending_herdr_pastes {
+            queue.recovered_queue = true;
+            queue
+                .queued_user_messages
+                .push_back(UserMessage::from(text.clone()).into());
+            queue
+                .queued_user_message_history_records
+                .push_back(UserMessageHistoryRecord::UserMessageText);
+        }
+    }
+
     pub(in crate::chatwidget) fn handle_herdr_paste_key(&mut self, key: KeyEvent) -> bool {
         if self.pending_herdr_pastes.is_empty() || key.kind != KeyEventKind::Press {
             return false;
