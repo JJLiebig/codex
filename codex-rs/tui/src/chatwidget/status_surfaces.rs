@@ -332,7 +332,7 @@ impl ChatWidget {
     /// Reports the displayed thread's actual state independently of terminal
     /// title/notification settings. Replays never produce an unseen result.
     pub(crate) fn desired_program_status(&self) -> ProgramStatus {
-        if let Some(kind) = self.bottom_pane.program_status_blocked_kind() {
+        if let Some(kind) = self.question_aware_blocked_kind() {
             ProgramStatus::Blocked(kind)
         } else if self.is_user_turn_pending_or_running()
             || (self.status_state.program_status_after_turn == ProgramStatus::Done

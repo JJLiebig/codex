@@ -73,6 +73,8 @@ impl ChatWidget {
         if turns.iter().any(|turn| {
             Some(turn.id.as_str()) == self.last_turn_id()
                 && turn.status != codex_app_server_protocol::TurnStatus::InProgress
+                && !(turn.status == codex_app_server_protocol::TurnStatus::Completed
+                    && self.keep_questions_after_turn())
         }) && let Some(drafts) = self.take_question_drafts()
         {
             self.bottom_pane.append_question_drafts(&drafts);

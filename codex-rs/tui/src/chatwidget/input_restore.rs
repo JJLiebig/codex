@@ -278,11 +278,12 @@ impl ChatWidget {
     ) -> Option<(QueuedUserMessage, UserMessageHistoryRecord)> {
         if self.input_queue.rejected_steers_queue.is_empty() {
             let queue = &mut self.input_queue;
-            let message = queue.queued_user_messages.pop_front()?;
+            let index = queue.next_automatic_follow_up()?;
+            let message = queue.queued_user_messages.remove(index)?;
             let mut next_history = || {
                 queue
                     .queued_user_message_history_records
-                    .pop_front()
+                    .remove(index)
                     .unwrap_or(UserMessageHistoryRecord::UserMessageText)
             };
             let history = next_history();
@@ -295,11 +296,11 @@ impl ChatWidget {
                 return Some((message, history));
             };
             // Merge only at dispatch: until now each steer could still receive its own echo.
-            let count = queue.queued_user_messages.iter().take_while(|row| {
+            let count = queue.queued_user_messages.iter().skip(index).take_while(|row| {
                 matches!(&row.delivery, MessageDelivery::RetrySteer { turn_id: id, ready: true, .. } if id == turn_id)
             }).count();
             let mut messages = vec![(message.into_user_message(), history)];
-            for row in queue.queued_user_messages.drain(..count) {
+            for row in queue.queued_user_messages.drain(index..index + count) {
                 messages.push((row.into_user_message(), next_history()));
             }
             let (message, history) = merge_user_messages_with_history_record(messages);
@@ -312,7 +313,8 @@ impl ChatWidget {
                 .iter()
                 .position(|message| {
                     crate::async_question_reply::parse(&message.text).is_some()
-                        || crate::codex_plus_plus::herdr_mail::separate_queued_submission(message)
+                        || self.in_herdr
+                            && crate::codex_plus_plus::herdr_mail::is_plain_delivery(message)
                 })
                 .map(|index| index.max(/*other*/ 1))
                 .unwrap_or(self.input_queue.rejected_steers_queue.len());
@@ -764,7 +766,7 @@ impl ChatWidget {
             let record = records
                 .pop_front()
                 .unwrap_or(UserMessageHistoryRecord::UserMessageText);
-            if !restore(&message) {
+            if message.delivery == MessageDelivery::HeldHerdrMail || !restore(&message) {
                 self.input_queue.queued_user_messages.push_back(message);
                 self.input_queue
                     .queued_user_message_history_records
@@ -910,7 +912,9 @@ impl ChatWidget {
         let mut queue = self.input_queue.clone();
         let mut prompt = self.safety_buffering_prompt.clone();
         queue.recover_undispatched(&mut prompt, self.safety_buffering_source);
+        self.recover_herdr_pastes(&mut queue);
         Some(ThreadInputState {
+            pending_herdr_pastes: Default::default(),
             provider_error: self.provider_error.clone(),
             questions: self
                 .bottom_pane
@@ -970,6 +974,7 @@ impl ChatWidget {
         let provider_error = input_state
             .as_ref()
             .and_then(|state| state.provider_error.clone());
+        self.offline_herdr_pastes.clear();
         let preserve_in_flight_turn = restore_mode.preserve_in_flight_turn;
         let restored_task_running = preserve_in_flight_turn
             && (self.bottom_pane.is_task_running()
@@ -980,6 +985,8 @@ impl ChatWidget {
                     .as_ref()
                     .is_some_and(|state| state.agent_turn_running));
         if let Some(input_state) = input_state {
+            self.pending_herdr_pastes
+                .extend(input_state.pending_herdr_pastes);
             self.bottom_pane.restore_questions(input_state.questions);
             self.initial_user_message = input_state.initial_user_message;
             self.input_queue.startup_submission = input_state.startup_submission;

@@ -88,6 +88,7 @@ impl ThreadView {
         retained.features == config.features
             && retained.model_providers == config.model_providers
             && retained.codex_plus_plus_tool_activity == config.codex_plus_plus_tool_activity
+            && retained.codex_plus_plus_herdr_questions == config.codex_plus_plus_herdr_questions
     }
 
     pub(super) fn matches_account(&self, account: &ChatWidget) -> bool {

@@ -229,7 +229,9 @@ impl ChatWidget {
         if self.handle_startup_submission_key(key_event) {
             return KeyEventAction::None;
         }
-        if self.handle_question_key(key_event) {
+        if self.handle_herdr_paste_key(key_event, /*restriction*/ None)
+            || self.handle_question_key(key_event)
+        {
             return KeyEventAction::None;
         }
         if self.bottom_pane.has_active_view()
@@ -720,6 +722,9 @@ impl ChatWidget {
         }
         if !self.startup_submission_has_protected_input() {
             self.cancel_startup_submission();
+        }
+        if self.stage_herdr_paste(&text) {
+            return;
         }
         self.bottom_pane.handle_paste(text);
         self.refresh_startup_recovery();

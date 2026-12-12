@@ -1,0 +1,6 @@
+---
+source: tui/src/chatwidget/codex_plus_plus/herdr_questions_tests.rs
+expression: "render_bottom_popup(&chat, 80).lines().take(2).collect::<Vec<_>>().join(\"\\n\")"
+---
+• Queued follow-up inputs
+  ? 1 question

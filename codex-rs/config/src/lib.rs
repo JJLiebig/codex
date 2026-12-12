@@ -101,6 +101,7 @@ pub use codex_execpolicy_rules::RequirementsExecPolicy;
 #[cfg(target_os = "macos")]
 pub use codex_home_symlink::allowed_symlinked_codex_home;
 pub use codex_plus_plus::AutoRedeemResets;
+pub use codex_plus_plus::HerdrQuestions;
 pub use codex_plus_plus::ModelCapacityRetryMode;
 pub use codex_plus_plus::ToolActivityPresentation;
 pub use codex_plus_plus::WeeklyUsageWindowAutoStart;

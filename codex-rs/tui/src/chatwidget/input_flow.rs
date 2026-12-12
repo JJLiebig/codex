@@ -27,6 +27,15 @@ impl ChatWidget {
                 ))
     }
 
+    pub(super) fn can_submit_prompt_now(&self) -> bool {
+        !self.cloud_input_waiting()
+            && self.is_session_configured()
+            && !self.is_plan_streaming_in_tui()
+            && !self.input_queue.submissions_paused()
+            && !self.input_queue.rate_limit_recovery_pending
+            && (!self.input_queue.user_turn_pending_start || self.turn_lifecycle.agent_turn_running)
+    }
+
     pub(super) fn handle_composer_input_result(
         &mut self,
         input_result: InputResult,
@@ -134,14 +143,7 @@ impl ChatWidget {
                     return;
                 }
                 self.app_event_tx.send(AppEvent::FollowTranscript);
-                let should_submit_now = !self.cloud_input_waiting()
-                    && self.is_session_configured()
-                    && !self.is_plan_streaming_in_tui()
-                    && !self.input_queue.submissions_paused()
-                    && !self.input_queue.rate_limit_recovery_pending
-                    && (!self.input_queue.user_turn_pending_start
-                        || self.turn_lifecycle.agent_turn_running);
-                if should_submit_now {
+                if self.can_submit_prompt_now() {
                     if self.only_user_shell_commands_running()
                         && !user_message.text.starts_with('!')
                     {
@@ -287,6 +289,11 @@ impl ChatWidget {
                         })
                 });
             let model_prompt = source == UserMessageSource::Prompt
+                && !self.keep_questions_for_queued_mail(
+                    &user_message,
+                    source,
+                    &UserMessageHistoryRecord::UserMessageText,
+                )
                 && (action == QueuedInputAction::Literal
                     || action == QueuedInputAction::Plain && !user_message.text.starts_with('!')
                     || queued_slash_prompt);

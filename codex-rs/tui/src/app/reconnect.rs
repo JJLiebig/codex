@@ -485,6 +485,7 @@ impl App {
         let discard_replaced_view_input = self.chat_widget.cancel_active_disconnected_view();
         if discard_replaced_view_input {
             tui.pause_events();
+            self.chat_widget.hold_herdr_mail_before_input_drain();
         }
         let Reconnected {
             mut session,
@@ -495,7 +496,7 @@ impl App {
         session.model_provider_override = self.harness_overrides.model_provider.clone();
         let selected = self.overview_selected_thread_id();
         let displayed = self.reconnect_thread_id();
-        let mut input = self.chat_widget.capture_thread_input_state();
+        let mut input = self.chat_widget.capture_reconnecting_input();
         let left_dot = self.chat_widget.dot_room.is_some();
         if left_dot {
             input = if let Some(channel) =

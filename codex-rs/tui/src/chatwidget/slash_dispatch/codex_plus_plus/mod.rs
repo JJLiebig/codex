@@ -16,6 +16,7 @@ use ToolActivityPresentation::Full as ActivityFull;
 use WeeklyUsageWindowAutoStart::Disabled as WeeklyOff;
 use WeeklyUsageWindowAutoStart::Enabled as WeeklyOn;
 use codex_config::AutoRedeemResets;
+use codex_config::HerdrQuestions;
 use codex_config::ModelCapacityRetryMode;
 use codex_config::ToolActivityPresentation;
 use codex_config::WeeklyUsageWindowAutoStart;
@@ -41,6 +42,7 @@ impl ChatWidget {
             crate::codex_plus_plus::auto_redeem_resets_settings(&self.config.config_layer_stack),
             self.config.model_capacity_retry_mode,
             self.config.codex_plus_plus_tool_activity,
+            self.config.codex_plus_plus_herdr_questions,
             self.weekly_start_supported,
             Some(dcg_status),
             &list_keymap,
@@ -72,6 +74,7 @@ impl ChatWidget {
         self.config.weekly_usage_window_auto_start = config.weekly_usage_window_auto_start;
         self.config.model_capacity_retry_mode = config.model_capacity_retry_mode;
         self.config.codex_plus_plus_tool_activity = config.codex_plus_plus_tool_activity;
+        self.config.codex_plus_plus_herdr_questions = config.codex_plus_plus_herdr_questions;
         self.config.config_layer_stack = config.config_layer_stack.clone();
     }
 
@@ -107,6 +110,8 @@ struct SettingsSelection {
     auto_redeem_thresholds: AutoRedeemResets,
     capacity_indefinite: Arc<AtomicBool>,
     compact_tool_activity: Arc<AtomicBool>,
+    keep_on_message: Arc<AtomicBool>,
+    keep_on_turn_completion: Arc<AtomicBool>,
 }
 
 impl SettingsSelection {
@@ -142,6 +147,7 @@ fn codex_plus_plus_settings_params(
     current_auto_redeem: Option<AutoRedeemResets>,
     current_capacity: ModelCapacityRetryMode,
     current_tool_activity: ToolActivityPresentation,
+    questions: HerdrQuestions,
     weekly_supported: bool,
     dcg_status: Option<DcgStatus>,
     list_keymap: &ListKeymap,
@@ -168,6 +174,8 @@ fn codex_plus_plus_settings_params(
         },
         capacity_indefinite: Arc::new(AtomicBool::new(current_capacity == CapacityIndefinite)),
         compact_tool_activity: Arc::new(AtomicBool::new(current_tool_activity == ActivityCompact)),
+        keep_on_message: Arc::new(AtomicBool::new(questions.keep_on_message)),
+        keep_on_turn_completion: Arc::new(AtomicBool::new(questions.keep_on_turn_completion)),
     };
     let mut items = vec![settings_item(
         "Automatic account selection",
@@ -231,6 +239,20 @@ fn codex_plus_plus_settings_params(
         selection.clone(),
         weekly_supported,
     ));
+    items.push(settings_item(
+        "Keep questions on messages",
+        "Herdr peer messages won't dismiss an open question",
+        Arc::clone(&selection.keep_on_message),
+        selection.clone(),
+        weekly_supported,
+    ));
+    items.push(settings_item(
+        "Keep questions after turns",
+        "Question and draft stay after a successful Herdr turn",
+        Arc::clone(&selection.keep_on_turn_completion),
+        selection,
+        weekly_supported,
+    ));
     SelectionViewParams {
         title: Some("Codex++ Settings".to_string()),
         subtitle: Some("Select the settings to enable.".to_string()),
@@ -285,6 +307,10 @@ fn settings_save_action(
                 CapacityIndefinite
             } else {
                 CapacityBounded
+            },
+            herdr_questions: HerdrQuestions {
+                keep_on_message: selection.keep_on_message.load(Ordering::Relaxed),
+                keep_on_turn_completion: selection.keep_on_turn_completion.load(Ordering::Relaxed),
             },
             tool_activity: if selection.compact_tool_activity.load(Ordering::Relaxed) {
                 ActivityCompact

@@ -222,7 +222,7 @@ impl ChatWidget {
         let had_pending_steers = !self.input_queue.pending_steers.is_empty();
         self.refresh_pending_input_preview();
 
-        if !from_replay && !self.has_queued_follow_up_messages() && !had_pending_steers {
+        if !from_replay && !had_pending_steers {
             self.maybe_prompt_plan_implementation();
         }
         // Keep this flag for replayed completion events so a subsequent live TurnComplete can
@@ -271,7 +271,7 @@ impl ChatWidget {
         if !self.collaboration_modes_enabled() {
             return;
         }
-        if self.has_queued_follow_up_messages() {
+        if self.input_queue.has_automatic_follow_up() {
             return;
         }
         if self.active_mode_kind() != ModeKind::Plan {
@@ -340,6 +340,7 @@ impl ChatWidget {
 
     pub(crate) fn has_unsent_input(&self) -> bool {
         !self.composer_is_empty()
+            || self.unsent_herdr_mail().next().is_some()
             || self.has_undispatched_input()
             || self.pending_image_submission.is_some()
             || self.has_queued_follow_up_messages()

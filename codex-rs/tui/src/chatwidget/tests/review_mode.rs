@@ -427,6 +427,7 @@ async fn restore_thread_input_state_restores_pending_steers_without_downgrading_
             provider_error: None,
             pending_thread_settings: None,
             questions: None,
+            pending_herdr_pastes: VecDeque::new(),
             initial_user_message: None,
             startup_submission: None,
             composer: None,

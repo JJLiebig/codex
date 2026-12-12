@@ -88,6 +88,8 @@ pub(super) enum MessageDelivery {
     },
     AwaitingAttachment(Box<crate::app_command::AppCommand>),
     Unsent,
+    /// Available for explicit recall, independent of automatic queue delivery.
+    HeldHerdrMail,
     AwaitingDispatch(DispatchReceipt),
     Unconfirmed(Option<String>),
 }
@@ -132,6 +134,7 @@ impl QueuedUserMessage {
             MessageDelivery::HeldSteer { client_id, .. }
             | MessageDelivery::RetrySteer { client_id, .. } => Some(client_id),
             MessageDelivery::Unsent
+            | MessageDelivery::HeldHerdrMail
             | MessageDelivery::RestoreIfInterrupted(_)
             | MessageDelivery::AwaitingAttachment(_) => None,
         }
@@ -200,6 +203,7 @@ impl ThreadComposerState {
 pub(crate) struct ThreadInputState {
     pub(crate) provider_error: Option<codex_app_server_protocol::ModelProviderError>,
     pub(crate) questions: Option<crate::bottom_pane::QuestionState>,
+    pub(super) pending_herdr_pastes: VecDeque<Option<String>>,
     pub(crate) pending_thread_settings:
         Option<codex_app_server_protocol::ThreadSettingsUpdatedNotification>,
     pub(super) initial_user_message: Option<UserMessage>,
@@ -991,6 +995,7 @@ impl ThreadInputState {
 
     pub(crate) fn has_unsent_input(&self) -> bool {
         self.composer.is_some()
+            || self.pending_herdr_pastes.iter().any(Option::is_some)
             || !self.queued_user_messages.is_empty()
             || !self.rejected_steers_queue.is_empty()
     }

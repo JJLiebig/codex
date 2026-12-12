@@ -13,7 +13,6 @@ pub(crate) fn client_version() -> String {
 pub(crate) fn client_message_id(items: &[UserInput], plain_prompt: bool) -> String {
     let id = uuid::Uuid::new_v4();
     if plain_prompt
-        && herdr_mail::in_herdr()
         && matches!(items, [UserInput::Text { text, text_elements }]
             if text_elements.is_empty() && herdr_mail::parse(text).is_some())
     {
@@ -27,9 +26,8 @@ pub(crate) fn is_marked(client_id: &str) -> bool {
     client_id.starts_with(herdr_mail::CLIENT_ID_PREFIX)
 }
 
-pub(crate) fn separate_queued_submission(message: &crate::chatwidget::UserMessage) -> bool {
-    herdr_mail::in_herdr()
-        && message.text_elements.is_empty()
+pub(crate) fn is_plain_delivery(message: &crate::chatwidget::UserMessage) -> bool {
+    message.text_elements.is_empty()
         && message.local_images.is_empty()
         && message.remote_image_urls.is_empty()
         && message.mention_bindings.is_empty()
