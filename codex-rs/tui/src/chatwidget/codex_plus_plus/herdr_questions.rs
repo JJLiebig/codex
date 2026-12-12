@@ -71,8 +71,13 @@ impl ChatWidget {
             && codex_protocol::codex_plus_plus::herdr_mail::parse(text).is_some()
     }
 
-    // Only completed offline deliveries need manual review. A paste still
-    // awaiting its submit key travels with the editor across a reconnect.
+    // If reconnect drops the trailing keys, the next Enter belongs to the user.
+    pub(crate) fn hold_herdr_mail_before_input_drain(&mut self) {
+        self.offline_herdr_pastes
+            .extend(self.pending_herdr_pastes.drain(..));
+    }
+
+    // Otherwise an unfinished paste travels with the editor across a reconnect.
     pub(in crate::chatwidget) fn recover_offline_herdr_pastes(&self, queue: &mut InputQueueState) {
         for text in &self.offline_herdr_pastes {
             queue.recovered_queue = true;

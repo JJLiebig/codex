@@ -485,6 +485,7 @@ impl App {
         let discard_replaced_view_input = self.chat_widget.cancel_active_disconnected_view();
         if discard_replaced_view_input {
             tui.pause_events();
+            self.chat_widget.hold_herdr_mail_before_input_drain();
         }
         let Reconnected {
             mut session,

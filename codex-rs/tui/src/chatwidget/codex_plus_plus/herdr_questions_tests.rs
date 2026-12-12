@@ -142,6 +142,35 @@ async fn herdr_mail_during_disconnect_recovers_for_review_without_submitting() {
 }
 
 #[tokio::test]
+async fn herdr_input_drain_holds_mail_and_leaves_enter_for_the_user() {
+    let (mut chat, _rx, _ops) = make_chatwidget_manual(/*model_override*/ None).await;
+    ask(&mut chat);
+    chat.handle_paste("my draft".into());
+    chat.handle_paste(MAIL.into());
+    chat.pause_for_disconnect();
+    chat.hold_herdr_mail_before_input_drain();
+    let input = chat.capture_thread_input_state();
+    let (mut resumed, _rx, mut ops) = make_chatwidget_manual(/*model_override*/ None).await;
+    resumed.in_herdr = true;
+    resumed.thread_id = chat.thread_id;
+    resumed.restore_reconnected_input(input, &[]);
+    assert_eq!(resumed.queued_user_message_texts(), [MAIL]);
+    assert!(!resumed.maybe_send_next_queued_input());
+    assert_no_submit_op(&mut ops);
+    resumed.handle_key_event(KeyEvent::from(KeyCode::Enter));
+    let AppCommand::UserTurn { items, .. } = next_submit_op(&mut ops) else {
+        panic!("expected human draft")
+    };
+    assert_eq!(
+        items,
+        vec![UserInput::Text {
+            text: "my draft".into(),
+            text_elements: vec![]
+        }]
+    );
+}
+
+#[tokio::test]
 async fn herdr_reconnect_between_paste_and_enter_preserves_a_quoted_answer() {
     let (mut chat, _rx, mut ops) = make_chatwidget_manual(/*model_override*/ None).await;
     ask(&mut chat);
