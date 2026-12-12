@@ -11,6 +11,18 @@ use codex_protocol::user_input::MAX_USER_INPUT_TEXT_CHARS;
 #[path = "herdr_questions_tests.rs"]
 mod tests;
 
+impl InputQueueState {
+    pub(in crate::chatwidget) fn next_automatic_follow_up(&self) -> Option<usize> {
+        self.queued_user_messages
+            .iter()
+            .position(|row| row.delivery != MessageDelivery::HeldHerdrMail)
+    }
+
+    pub(in crate::chatwidget) fn has_automatic_follow_up(&self) -> bool {
+        !self.rejected_steers_queue.is_empty() || self.next_automatic_follow_up().is_some()
+    }
+}
+
 impl ChatWidget {
     pub(in crate::chatwidget) fn keep_questions_after_turn(&self) -> bool {
         self.in_herdr
@@ -134,13 +146,15 @@ impl ChatWidget {
             .push_back(UserMessageHistoryRecord::UserMessageText);
     }
 
-    // A draft snapshot can be reopened in a different terminal context.
-    pub(in crate::chatwidget) fn recover_herdr_pastes(&self, queue: &mut InputQueueState) {
-        for text in self
-            .offline_herdr_pastes
+    pub(in crate::chatwidget) fn unsent_herdr_mail(&self) -> impl Iterator<Item = &String> {
+        self.offline_herdr_pastes
             .iter()
             .chain(self.pending_herdr_pastes.iter().flatten())
-        {
+    }
+
+    // A draft snapshot can be reopened in a different terminal context.
+    pub(in crate::chatwidget) fn recover_herdr_pastes(&self, queue: &mut InputQueueState) {
+        for text in self.unsent_herdr_mail() {
             Self::hold_mail(queue, text.clone());
         }
     }

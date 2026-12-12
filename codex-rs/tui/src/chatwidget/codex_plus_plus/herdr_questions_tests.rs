@@ -15,20 +15,24 @@ impl ChatWidget {
     pub(crate) fn enable_herdr_for_test(&mut self) {
         self.in_herdr = true;
     }
+
+    pub(crate) fn ask_herdr_question_for_test(&mut self) {
+        self.enable_herdr_for_test();
+        self.add_async_questions(
+            "first",
+            &[AsyncUserInputQuestion {
+                title: "Which way?".into(),
+                options: None,
+            }],
+        );
+    }
 }
 
 fn ask(chat: &mut ChatWidget) {
     chat.thread_id = Some(ThreadId::new());
-    chat.enable_herdr_for_test();
     chat.show_welcome_banner = false;
     handle_turn_started(chat, "turn");
-    chat.add_async_questions(
-        "first",
-        &[AsyncUserInputQuestion {
-            title: "Which way?".into(),
-            options: None,
-        }],
-    );
+    chat.ask_herdr_question_for_test();
 }
 
 #[tokio::test]
@@ -154,10 +158,13 @@ async fn herdr_mail_during_disconnect_recovers_for_review_without_submitting() {
 async fn herdr_input_drain_holds_mail_and_leaves_enter_for_the_user() {
     let (mut chat, _rx, _ops) = make_chatwidget_manual(/*model_override*/ None).await;
     ask(&mut chat);
-    chat.handle_paste("my draft".into());
+    assert!(!chat.has_unsent_input());
     chat.handle_paste(MAIL.into());
+    assert!(chat.has_unsent_input());
     chat.pause_for_disconnect();
     chat.hold_herdr_mail_before_input_drain();
+    assert!(chat.has_unsent_input());
+    chat.handle_paste("my draft".into());
     let input = chat.capture_reconnecting_input();
     let (mut resumed, _rx, mut ops) = make_chatwidget_manual(/*model_override*/ None).await;
     resumed.in_herdr = true;
@@ -269,6 +276,32 @@ async fn herdr_mail_cannot_accept_a_new_approval() {
 }
 
 #[tokio::test]
+async fn held_herdr_mail_keeps_the_plan_implementation_prompt_available() {
+    let (mut chat, _rx, _ops) = make_chatwidget_manual(Some("gpt-5")).await;
+    chat.enable_herdr_for_test();
+    chat.set_feature_enabled(Feature::CollaborationModes, /*enabled*/ true);
+    chat.set_collaboration_mask(
+        collaboration_modes::mask_for_kind(chat.model_catalog.as_ref(), ModeKind::Plan).unwrap(),
+    );
+    chat.on_task_started();
+    chat.on_plan_delta("- Step 1".into());
+    chat.on_plan_item_completed("- Step 1".into());
+    assert!(chat.intercept_blocked_herdr_input(
+        &TuiEvent::Paste(MAIL.into()),
+        /*app_owns_input*/ true
+    ));
+    assert!(chat.intercept_blocked_herdr_input(
+        &TuiEvent::Key(KeyCode::Enter.into()),
+        /*app_owns_input*/ true
+    ));
+    chat.on_task_complete(
+        /*last_agent_message*/ None, /*completion*/ None, /*from_replay*/ false,
+    );
+    assert!(render_bottom_popup(&chat, /*width*/ 80).contains(PLAN_IMPLEMENTATION_TITLE));
+    assert_eq!(chat.queued_user_message_texts(), [MAIL]);
+}
+
+#[tokio::test]
 async fn held_herdr_mail_does_not_block_earlier_or_later_human_follow_ups() {
     let (mut chat, _rx, mut ops) = make_chatwidget_manual(/*model_override*/ None).await;
     chat.thread_id = Some(ThreadId::new());
@@ -324,6 +357,7 @@ async fn herdr_navigation_keeps_mail_with_its_conversation_and_keys_with_the_ter
     let saved = chat.capture_thread_input_state();
     let (mut other, _rx, mut other_ops) = make_chatwidget_manual(/*model_override*/ None).await;
     other.inherit_herdr_submit_keys(&mut chat);
+    assert!(!other.has_unsent_input());
     assert!(other.intercept_blocked_herdr_input(
         &TuiEvent::Key(KeyEvent::from(KeyCode::Enter)),
         /*app_owns_input*/ false

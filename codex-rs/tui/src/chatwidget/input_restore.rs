@@ -278,10 +278,7 @@ impl ChatWidget {
     ) -> Option<(QueuedUserMessage, UserMessageHistoryRecord)> {
         if self.input_queue.rejected_steers_queue.is_empty() {
             let queue = &mut self.input_queue;
-            let index = queue
-                .queued_user_messages
-                .iter()
-                .position(|row| row.delivery != MessageDelivery::HeldHerdrMail)?;
+            let index = queue.next_automatic_follow_up()?;
             let message = queue.queued_user_messages.remove(index)?;
             let mut next_history = || {
                 queue

@@ -1706,6 +1706,35 @@ async fn sidebar_chooser_resize_survives_startup_thread_assignment() -> Result<(
 }
 
 #[tokio::test]
+async fn focused_sidebar_chooser_does_not_open_on_herdr_submit() -> Result<()> {
+    use crate::app::sidebar::PaneFocus;
+    use crate::app::sidebar::SidebarContent;
+
+    let mut app = make_test_app().await;
+    super::enable_side_retention(&mut app)?;
+    let mut server = start_config_write_test_app_server(&app).await?;
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    tui.set_owned_screen(/*owned*/ true)?;
+    let parent = ThreadId::new();
+    app.configure_test_thread(parent);
+    app.chat_widget.ask_herdr_question_for_test();
+    let mail = "<hc>Ready</hc>";
+    Box::pin(app.handle_tui_event(&mut tui, &mut server, TuiEvent::Paste(mail.into()))).await?;
+    assert!(app.chat_widget.has_unsent_input());
+    assert!(app.chat_widget.queued_user_message_texts().is_empty());
+    let pane = app.sidebar_mut();
+    pane.update_saved_chats(vec![ThreadId::new().into()]);
+    pane.show(SidebarContent::Chooser, PaneFocus::Sidebar);
+    assert!(app.focused_sidebar_chooser(&tui));
+    press(&mut app, &mut tui, &mut server, KeyCode::Enter.into()).await?;
+    assert!(app.focused_sidebar_chooser(&tui));
+    assert_eq!(app.current_displayed_thread_id(), Some(parent));
+    assert_eq!(app.chat_widget.queued_user_message_texts(), [mail]);
+    server.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn focused_sidebar_chooser_keeps_tab_with_shortcut_guide_open() -> Result<()> {
     use crate::app::sidebar::PaneFocus;
     use crate::app::sidebar::SidebarContent;
