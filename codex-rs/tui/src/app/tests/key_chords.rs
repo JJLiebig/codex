@@ -1726,10 +1726,14 @@ async fn focused_sidebar_chooser_does_not_open_on_herdr_submit() -> Result<()> {
     pane.update_saved_chats(vec![ThreadId::new().into()]);
     pane.show(SidebarContent::Chooser, PaneFocus::Sidebar);
     assert!(app.focused_sidebar_chooser(&tui));
-    press(&mut app, &mut tui, &mut server, KeyCode::Enter.into()).await?;
-    assert!(app.focused_sidebar_chooser(&tui));
+    let second = "<hc>Second</hc>";
+    Box::pin(app.handle_tui_event(&mut tui, &mut server, TuiEvent::Paste(second.into()))).await?;
+    for _ in 0..2 {
+        press(&mut app, &mut tui, &mut server, KeyCode::Enter.into()).await?;
+        assert!(app.focused_sidebar_chooser(&tui));
+    }
     assert_eq!(app.current_displayed_thread_id(), Some(parent));
-    assert_eq!(app.chat_widget.queued_user_message_texts(), [mail]);
+    assert_eq!(app.chat_widget.queued_user_message_texts(), [mail, second]);
     server.shutdown().await?;
     Ok(())
 }

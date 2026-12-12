@@ -89,6 +89,18 @@ impl ChatWidget {
             return false;
         }
         let blocked = app_owns_input || self.herdr_input_blocked();
+        // A new input owner holds all in-flight deliveries in arrival order.
+        // Leave their slots in place until the matching keys have arrived.
+        if blocked && self.pending_herdr_pastes.iter().any(Option::is_some) {
+            for text in self
+                .pending_herdr_pastes
+                .iter_mut()
+                .filter_map(Option::take)
+            {
+                Self::hold_mail(&mut self.input_queue, text);
+            }
+            self.refresh_pending_input_preview();
+        }
         match event {
             TuiEvent::Paste(text) if blocked && self.in_herdr => {
                 let text = text.replace("\r\n", "\n").replace('\r', "\n");
@@ -97,22 +109,10 @@ impl ChatWidget {
                 }
                 Self::hold_mail(&mut self.input_queue, text);
                 self.refresh_pending_input_preview();
-                // Only the delivery's terminal key is still due.
                 self.pending_herdr_pastes.push_back(None);
                 true
             }
-            TuiEvent::Key(key)
-                if self
-                    .pending_herdr_pastes
-                    .front()
-                    .is_some_and(|paste| blocked || paste.is_none()) =>
-            {
-                if blocked
-                    && let Some(text) = self.pending_herdr_pastes.front_mut().and_then(Option::take)
-                {
-                    Self::hold_mail(&mut self.input_queue, text);
-                    self.refresh_pending_input_preview();
-                }
+            TuiEvent::Key(key) if matches!(self.pending_herdr_pastes.front(), Some(None)) => {
                 self.handle_herdr_paste_key(*key, /*restriction*/ None)
             }
             _ => false,
