@@ -183,7 +183,7 @@ impl ChatWidget {
             account_identity_freshness: crate::codex_plus_plus::AccountIdentityFreshness::default(),
             usage_reset_wait: None,
             in_herdr: codex_protocol::codex_plus_plus::herdr_mail::in_herdr(),
-            pending_herdr_paste: None,
+            pending_herdr_pastes: Default::default(),
             last_resumed_usage_reset_at: None,
             raw_output_mode: local_settings.tui.raw_output_mode,
             needs_config_rebuild: false,

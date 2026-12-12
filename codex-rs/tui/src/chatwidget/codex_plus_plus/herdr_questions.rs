@@ -61,27 +61,31 @@ impl ChatWidget {
         self.in_herdr
             && !self.bottom_pane.has_active_view()
             && !self.blocks_direct_input
-            && self.bottom_pane.questions.as_ref().is_some_and(|q| {
-                q.expanded || (q.unanswered_count() > 0 && !self.bottom_pane.composer_is_empty())
-            })
+            && self
+                .bottom_pane
+                .questions
+                .as_ref()
+                .is_some_and(|q| q.unanswered_count() > 0)
             && codex_protocol::codex_plus_plus::herdr_mail::parse(text).is_some()
     }
 
     pub(in crate::chatwidget) fn handle_herdr_paste_key(&mut self, key: KeyEvent) -> bool {
-        let Some(text) = self.pending_herdr_paste.take() else {
+        if self.pending_herdr_pastes.is_empty() || key.kind != KeyEventKind::Press {
             return false;
-        };
+        }
         // Windows Herdr can send Right before Enter to end a paste burst.
-        if key.kind != KeyEventKind::Press || key_hint::plain(KeyCode::Right).is_press(key) {
-            self.pending_herdr_paste = Some(text);
+        if key_hint::plain(KeyCode::Right).is_press(key) {
             return true;
         }
+        // Intervening human edits still belong to the focused composer.
         if !key_hint::plain(KeyCode::Enter).is_press(key)
             && !key_hint::plain(KeyCode::Tab).is_press(key)
         {
-            self.bottom_pane.handle_paste(text);
             return false;
         }
+        let Some(text) = self.pending_herdr_pastes.pop_front() else {
+            return false;
+        };
         // This path bypasses the composer's normal length check.
         let actual_chars = text.chars().count();
         if actual_chars > MAX_USER_INPUT_TEXT_CHARS {

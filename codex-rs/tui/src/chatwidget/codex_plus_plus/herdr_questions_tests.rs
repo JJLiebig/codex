@@ -38,6 +38,8 @@ async fn herdr_question_survives_completion_and_in_flight_peer_paste() {
         ProgramStatus::Blocked(ProgramStatusKind::Question)
     );
     chat.handle_paste(MAIL.into());
+    chat.handle_key_event(KeyEvent::from(KeyCode::Char(',')));
+    chat.handle_paste(" please".into());
     chat.handle_key_event(KeyEvent::from(KeyCode::Right));
     assert_no_submit_op(&mut ops);
     chat.handle_key_event(KeyEvent::from(KeyCode::Enter));
@@ -68,9 +70,44 @@ async fn herdr_question_survives_completion_and_in_flight_peer_paste() {
     };
     assert_eq!(
         crate::async_question_reply::display_text(text).as_deref(),
-        Some("> Which way?\n\nleft")
+        Some("> Which way?\n\nleft, please")
     );
     assert_eq!(chat.bottom_pane.question_editor().unanswered_count(), 0);
+}
+
+#[tokio::test]
+async fn herdr_peer_mail_preserves_buffered_human_typing_and_delivery_order() {
+    let (mut chat, _rx, mut ops) = make_chatwidget_manual(/*model_override*/ None).await;
+    ask(&mut chat);
+    chat.bottom_pane.set_disable_paste_burst(/*disabled*/ false);
+    chat.handle_key_event(KeyEvent::from(KeyCode::Char('x')));
+    assert!(chat.bottom_pane.composer_is_empty());
+    let deliveries = [MAIL, "<hc>Second</hc>"];
+    for text in deliveries {
+        chat.handle_paste(text.into());
+    }
+    for expected in deliveries {
+        chat.handle_key_event(KeyEvent::from(KeyCode::Enter));
+        let AppCommand::UserTurn {
+            client_user_message_id,
+            items,
+            ..
+        } = next_submit_op(&mut ops)
+        else {
+            panic!("expected peer mail")
+        };
+        assert!(herdr_mail::is_marked(&client_user_message_id));
+        assert_eq!(
+            items,
+            vec![UserInput::Text {
+                text: expected.to_owned(),
+                text_elements: vec![]
+            }]
+        );
+    }
+    chat.flush_pending_composer_input();
+    assert_eq!(chat.bottom_pane.composer_text(), "x");
+    assert_eq!(chat.bottom_pane.question_editor().unanswered_count(), 1);
 }
 
 #[tokio::test]
