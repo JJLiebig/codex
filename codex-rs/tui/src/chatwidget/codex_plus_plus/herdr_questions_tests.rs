@@ -112,15 +112,19 @@ async fn herdr_peer_mail_preserves_buffered_human_typing_and_delivery_order() {
 
 #[tokio::test]
 async fn herdr_mail_during_disconnect_recovers_for_review_without_submitting() {
-    use crate::bottom_pane::RestrictedInputMode;
-
-    let (mut chat, _rx, mut ops) = make_chatwidget_manual(/*model_override*/ None).await;
+    let (mut chat, mut rx, mut ops) = make_chatwidget_manual(/*model_override*/ None).await;
     ask(&mut chat);
     chat.pause_for_disconnect();
+    chat.bottom_pane
+        .set_composer_text("/quit".into(), Vec::new(), Vec::new());
     chat.handle_paste(MAIL.into());
     for key in [KeyCode::Null, KeyCode::Enter] {
         chat.handle_restricted_key(KeyEvent::from(key), RestrictedInputMode::Disconnected);
     }
+    while let Ok(event) = rx.try_recv() {
+        assert!(!matches!(event, AppEvent::Exit(_)));
+    }
+    assert_eq!(chat.bottom_pane.composer_text(), "/quit");
     assert!(chat.queued_user_message_texts().is_empty());
     assert_eq!(chat.bottom_pane.question_editor().unanswered_count(), 1);
     assert_no_submit_op(&mut ops);
@@ -135,6 +139,46 @@ async fn herdr_mail_during_disconnect_recovers_for_review_without_submitting() {
     assert!(!resumed.maybe_send_next_queued_input());
     assert_eq!(resumed.bottom_pane.question_editor().unanswered_count(), 1);
     assert_no_submit_op(&mut resumed_ops);
+}
+
+#[tokio::test]
+async fn herdr_reconnect_between_paste_and_enter_preserves_a_quoted_answer() {
+    let (mut chat, _rx, mut ops) = make_chatwidget_manual(/*model_override*/ None).await;
+    ask(&mut chat);
+    chat.handle_key_event(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT));
+    chat.handle_paste(format!("> {MAIL}"));
+    chat.handle_paste(MAIL.into());
+    chat.pause_for_disconnect();
+    let input = chat.capture_thread_input_state();
+    assert_no_submit_op(&mut ops);
+
+    let (mut resumed, _rx, mut ops) = make_chatwidget_manual(/*model_override*/ None).await;
+    resumed.in_herdr = true;
+    resumed.thread_id = chat.thread_id;
+    resumed.restore_reconnected_input(input, &[]);
+    assert_no_submit_op(&mut ops);
+    resumed.handle_key_event(KeyEvent::from(KeyCode::Enter));
+    let AppCommand::UserTurn {
+        client_user_message_id,
+        ..
+    } = next_submit_op(&mut ops)
+    else {
+        panic!("expected peer mail")
+    };
+    assert!(herdr_mail::is_marked(&client_user_message_id));
+    assert_eq!(resumed.bottom_pane.question_editor().unanswered_count(), 1);
+    handle_turn_started(&mut resumed, "mail");
+    resumed.handle_key_event(KeyEvent::from(KeyCode::Enter));
+    let AppCommand::UserTurn { items, .. } = next_submit_op(&mut ops) else {
+        panic!("expected answer")
+    };
+    let [UserInput::Text { text, .. }] = items.as_slice() else {
+        panic!("expected one text answer")
+    };
+    assert_eq!(
+        crate::async_question_reply::display_text(text),
+        Some(format!("> Which way?\n\n> {MAIL}"))
+    );
 }
 
 #[tokio::test]

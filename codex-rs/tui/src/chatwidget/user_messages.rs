@@ -200,6 +200,7 @@ impl ThreadComposerState {
 pub(crate) struct ThreadInputState {
     pub(crate) provider_error: Option<codex_app_server_protocol::ModelProviderError>,
     pub(crate) questions: Option<crate::bottom_pane::QuestionState>,
+    pub(super) pending_herdr_pastes: VecDeque<String>,
     pub(crate) pending_thread_settings:
         Option<codex_app_server_protocol::ThreadSettingsUpdatedNotification>,
     pub(super) initial_user_message: Option<UserMessage>,
@@ -991,6 +992,7 @@ impl ThreadInputState {
 
     pub(crate) fn has_unsent_input(&self) -> bool {
         self.composer.is_some()
+            || !self.pending_herdr_pastes.is_empty()
             || !self.queued_user_messages.is_empty()
             || !self.rejected_steers_queue.is_empty()
     }

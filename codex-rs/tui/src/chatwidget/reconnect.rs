@@ -274,7 +274,7 @@ impl ChatWidget {
         key: KeyEvent,
         mode: RestrictedInputMode,
     ) -> KeyEventAction {
-        if self.is_read_only_view() {
+        if self.is_read_only_view() || self.handle_herdr_paste_key(key, Some(mode)) {
             return KeyEventAction::None;
         }
         if mode == RestrictedInputMode::DraftHandoff {

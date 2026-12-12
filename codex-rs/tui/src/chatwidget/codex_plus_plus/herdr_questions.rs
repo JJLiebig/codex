@@ -1,6 +1,7 @@
 //! Keep peer deliveries independent of the human's async question editor.
 
 use super::super::*;
+use crate::bottom_pane::RestrictedInputMode;
 use crate::codex_plus_plus::herdr_mail;
 use crate::terminal_program_status::ProgramStatusKind;
 use codex_protocol::user_input::MAX_USER_INPUT_TEXT_CHARS;
@@ -56,7 +57,8 @@ impl ChatWidget {
     }
 
     // A delivery can already be in flight when the user expands a question.
-    // Keep its bracketed paste and submit key together, outside both drafts.
+    // Terminal pastes have no origin metadata. As in the main composer, a
+    // standalone envelope is mail. A quoted or mixed paste stays literal.
     pub(in crate::chatwidget) fn protect_question_draft_from_mail(&self, text: &str) -> bool {
         self.in_herdr
             && !self.bottom_pane.has_active_view()
@@ -69,10 +71,10 @@ impl ChatWidget {
             && codex_protocol::codex_plus_plus::herdr_mail::parse(text).is_some()
     }
 
-    // A replacement widget cannot attribute a later Enter to an old paste.
-    // Offer these as unsent drafts for review, with automatic delivery paused.
-    pub(in crate::chatwidget) fn recover_pending_herdr_pastes(&self, queue: &mut InputQueueState) {
-        for text in &self.pending_herdr_pastes {
+    // Only completed offline deliveries need manual review. A paste still
+    // awaiting its submit key travels with the editor across a reconnect.
+    pub(in crate::chatwidget) fn recover_offline_herdr_pastes(&self, queue: &mut InputQueueState) {
+        for text in &self.offline_herdr_pastes {
             queue.recovered_queue = true;
             queue
                 .queued_user_messages
@@ -83,7 +85,11 @@ impl ChatWidget {
         }
     }
 
-    pub(in crate::chatwidget) fn handle_herdr_paste_key(&mut self, key: KeyEvent) -> bool {
+    pub(in crate::chatwidget) fn handle_herdr_paste_key(
+        &mut self,
+        key: KeyEvent,
+        restriction: Option<RestrictedInputMode>,
+    ) -> bool {
         if self.pending_herdr_pastes.is_empty() || key.kind != KeyEventKind::Press {
             return false;
         }
@@ -106,6 +112,10 @@ impl ChatWidget {
             self.add_error_message(format!(
                 "Message exceeds the maximum length of {MAX_USER_INPUT_TEXT_CHARS} characters ({actual_chars} provided)."
             ));
+            return true;
+        }
+        if restriction.is_some() {
+            self.offline_herdr_pastes.push(text);
             return true;
         }
         let message = UserMessage::from(text);

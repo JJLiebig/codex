@@ -2948,6 +2948,7 @@ async fn restore_thread_input_state_applies_running_state_policy() {
     let input_state = ThreadInputState {
         provider_error: None,
         questions: None,
+        pending_herdr_pastes: VecDeque::new(),
         pending_thread_settings: None,
         initial_user_message: None,
         startup_submission: None,
