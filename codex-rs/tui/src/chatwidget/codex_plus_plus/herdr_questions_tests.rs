@@ -11,9 +11,15 @@ use pretty_assertions::assert_eq;
 
 const MAIL: &str = r#"<hc from="t2">Ready</hc>"#;
 
+impl ChatWidget {
+    pub(crate) fn enable_herdr_for_test(&mut self) {
+        self.in_herdr = true;
+    }
+}
+
 fn ask(chat: &mut ChatWidget) {
     chat.thread_id = Some(ThreadId::new());
-    chat.in_herdr = true;
+    chat.enable_herdr_for_test();
     chat.show_welcome_banner = false;
     handle_turn_started(chat, "turn");
     chat.add_async_questions(
@@ -135,7 +141,10 @@ async fn herdr_mail_during_disconnect_recovers_for_review_without_submitting() {
     resumed.thread_id = chat.thread_id;
     resumed.restore_reconnected_input(input, &[]);
     assert_eq!(resumed.queued_user_message_texts(), [MAIL]);
-    assert!(resumed.input_queue.recovered_queue);
+    assert_eq!(
+        resumed.input_queue.queued_user_messages[0].delivery,
+        MessageDelivery::HeldHerdrMail
+    );
     assert!(!resumed.maybe_send_next_queued_input());
     assert_eq!(resumed.bottom_pane.question_editor().unanswered_count(), 1);
     assert_no_submit_op(&mut resumed_ops);
@@ -212,36 +221,86 @@ async fn herdr_reconnect_between_paste_and_enter_preserves_a_quoted_answer() {
 
 #[tokio::test]
 async fn herdr_mail_cannot_accept_a_new_approval() {
-    let (mut chat, mut rx, mut ops) = make_chatwidget_manual(/*model_override*/ None).await;
-    ask(&mut chat);
-    chat.handle_exec_approval_now(ExecApprovalRequestEvent {
-        kind: Default::default(),
-        call_id: "call".into(),
-        approval_id: None,
-        turn_id: "turn".into(),
-        environment_id: None,
-        command: vec!["echo".into(), "hello".into()],
-        cwd: AbsolutePathBuf::current_dir().unwrap(),
-        reason: None,
-        network_approval_context: None,
-        proposed_execpolicy_amendment: None,
-        proposed_network_policy_amendments: None,
-        additional_permissions: None,
-        available_decisions: None,
-    });
-    let approval = ProgramStatus::Blocked(ProgramStatusKind::Permission);
-    assert_eq!(chat.desired_program_status(), approval);
-    assert!(chat.intercept_blocked_herdr_input(&TuiEvent::Paste(MAIL.into())));
-    for key in [KeyCode::Right, KeyCode::Enter] {
-        assert!(chat.intercept_blocked_herdr_input(&TuiEvent::Key(KeyEvent::from(key))));
+    for answered in [true, false] {
+        let (mut chat, mut rx, mut ops) = make_chatwidget_manual(/*model_override*/ None).await;
+        ask(&mut chat);
+        if answered {
+            chat.handle_key_event(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT));
+            chat.handle_paste("left".into());
+            chat.handle_key_event(KeyEvent::from(KeyCode::Enter));
+            let _answer = next_submit_op(&mut ops);
+            assert_eq!(chat.bottom_pane.question_editor().unanswered_count(), 0);
+        }
+        chat.handle_exec_approval_now(ExecApprovalRequestEvent {
+            kind: Default::default(),
+            call_id: "call".into(),
+            approval_id: None,
+            turn_id: "turn".into(),
+            environment_id: None,
+            command: vec!["echo".into(), "hello".into()],
+            cwd: AbsolutePathBuf::current_dir().unwrap(),
+            reason: None,
+            network_approval_context: None,
+            proposed_execpolicy_amendment: None,
+            proposed_network_policy_amendments: None,
+            additional_permissions: None,
+            available_decisions: None,
+        });
+        let approval = ProgramStatus::Blocked(ProgramStatusKind::Permission);
+        assert_eq!(chat.desired_program_status(), approval);
+        assert!(chat.intercept_blocked_herdr_input(
+            &TuiEvent::Paste(MAIL.into()),
+            /*app_owns_input*/ false
+        ));
+        for key in [KeyCode::Right, KeyCode::Enter] {
+            assert!(chat.intercept_blocked_herdr_input(
+                &TuiEvent::Key(KeyEvent::from(key)),
+                /*app_owns_input*/ false
+            ));
+        }
+        assert_eq!(chat.desired_program_status(), approval);
+        assert_eq!(chat.queued_user_message_texts(), [MAIL]);
+        assert!(!chat.maybe_send_next_queued_input());
+        assert_no_submit_op(&mut ops);
+        while let Ok(event) = rx.try_recv() {
+            assert!(!matches!(event, AppEvent::SubmitThreadOp { .. }));
+        }
     }
-    assert_eq!(chat.desired_program_status(), approval);
-    assert_eq!(chat.queued_user_message_texts(), [MAIL]);
-    assert!(!chat.maybe_send_next_queued_input());
+}
+
+#[tokio::test]
+async fn held_herdr_mail_does_not_block_earlier_or_later_human_follow_ups() {
+    let (mut chat, _rx, mut ops) = make_chatwidget_manual(/*model_override*/ None).await;
+    chat.thread_id = Some(ThreadId::new());
+    chat.enable_herdr_for_test();
+    handle_turn_started(&mut chat, "turn");
+    chat.queue_user_message(UserMessage::from("first"));
+    assert!(chat.intercept_blocked_herdr_input(
+        &TuiEvent::Paste(MAIL.into()),
+        /*app_owns_input*/ true
+    ));
+    assert!(chat.intercept_blocked_herdr_input(
+        &TuiEvent::Key(KeyEvent::from(KeyCode::Enter)),
+        /*app_owns_input*/ true
+    ));
+    chat.queue_user_message(UserMessage::from("second"));
+    for (turn, expected) in [("turn", "first"), ("first", "second")] {
+        handle_turn_completed(&mut chat, turn, /*duration_ms*/ None);
+        let AppCommand::UserTurn { items, .. } = next_submit_op(&mut ops) else {
+            panic!("expected human follow-up")
+        };
+        assert_eq!(
+            items,
+            vec![UserInput::Text {
+                text: expected.into(),
+                text_elements: vec![]
+            }]
+        );
+        handle_turn_started(&mut chat, expected);
+    }
+    handle_turn_completed(&mut chat, "second", /*duration_ms*/ None);
     assert_no_submit_op(&mut ops);
-    while let Ok(event) = rx.try_recv() {
-        assert!(!matches!(event, AppEvent::SubmitThreadOp { .. }));
-    }
+    assert_eq!(chat.pop_latest_queued_composer_state().unwrap().text, MAIL);
 }
 
 #[tokio::test]
@@ -265,7 +324,10 @@ async fn herdr_navigation_keeps_mail_with_its_conversation_and_keys_with_the_ter
     let saved = chat.capture_thread_input_state();
     let (mut other, _rx, mut other_ops) = make_chatwidget_manual(/*model_override*/ None).await;
     other.inherit_herdr_submit_keys(&mut chat);
-    assert!(other.intercept_blocked_herdr_input(&TuiEvent::Key(KeyEvent::from(KeyCode::Enter))));
+    assert!(other.intercept_blocked_herdr_input(
+        &TuiEvent::Key(KeyEvent::from(KeyCode::Enter)),
+        /*app_owns_input*/ false
+    ));
     assert_no_submit_op(&mut other_ops);
     chat.inherit_herdr_submit_keys(&mut other);
     assert_eq!(chat.queued_user_message_texts(), [MAIL]);

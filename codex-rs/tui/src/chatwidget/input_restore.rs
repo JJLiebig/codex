@@ -278,11 +278,15 @@ impl ChatWidget {
     ) -> Option<(QueuedUserMessage, UserMessageHistoryRecord)> {
         if self.input_queue.rejected_steers_queue.is_empty() {
             let queue = &mut self.input_queue;
-            let message = queue.queued_user_messages.pop_front()?;
+            let index = queue
+                .queued_user_messages
+                .iter()
+                .position(|row| row.delivery != MessageDelivery::HeldHerdrMail)?;
+            let message = queue.queued_user_messages.remove(index)?;
             let mut next_history = || {
                 queue
                     .queued_user_message_history_records
-                    .pop_front()
+                    .remove(index)
                     .unwrap_or(UserMessageHistoryRecord::UserMessageText)
             };
             let history = next_history();
@@ -295,11 +299,11 @@ impl ChatWidget {
                 return Some((message, history));
             };
             // Merge only at dispatch: until now each steer could still receive its own echo.
-            let count = queue.queued_user_messages.iter().take_while(|row| {
+            let count = queue.queued_user_messages.iter().skip(index).take_while(|row| {
                 matches!(&row.delivery, MessageDelivery::RetrySteer { turn_id: id, ready: true, .. } if id == turn_id)
             }).count();
             let mut messages = vec![(message.into_user_message(), history)];
-            for row in queue.queued_user_messages.drain(..count) {
+            for row in queue.queued_user_messages.drain(index..index + count) {
                 messages.push((row.into_user_message(), next_history()));
             }
             let (message, history) = merge_user_messages_with_history_record(messages);
@@ -765,7 +769,7 @@ impl ChatWidget {
             let record = records
                 .pop_front()
                 .unwrap_or(UserMessageHistoryRecord::UserMessageText);
-            if !restore(&message) {
+            if message.delivery == MessageDelivery::HeldHerdrMail || !restore(&message) {
                 self.input_queue.queued_user_messages.push_back(message);
                 self.input_queue
                     .queued_user_message_history_records

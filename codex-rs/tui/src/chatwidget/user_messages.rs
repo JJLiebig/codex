@@ -88,6 +88,8 @@ pub(super) enum MessageDelivery {
     },
     AwaitingAttachment(Box<crate::app_command::AppCommand>),
     Unsent,
+    /// Available for explicit recall, independent of automatic queue delivery.
+    HeldHerdrMail,
     AwaitingDispatch(DispatchReceipt),
     Unconfirmed(Option<String>),
 }
@@ -132,6 +134,7 @@ impl QueuedUserMessage {
             MessageDelivery::HeldSteer { client_id, .. }
             | MessageDelivery::RetrySteer { client_id, .. } => Some(client_id),
             MessageDelivery::Unsent
+            | MessageDelivery::HeldHerdrMail
             | MessageDelivery::RestoreIfInterrupted(_)
             | MessageDelivery::AwaitingAttachment(_) => None,
         }

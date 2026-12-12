@@ -258,6 +258,8 @@ pub(crate) use new_session::has_launch_setting;
 mod archived_thread;
 mod clipboard;
 mod footer_selection;
+#[path = "app/codex_plus_plus/herdr_questions.rs"]
+mod herdr_questions;
 mod native_history;
 mod owned_transcript;
 mod pending_interactive_replay;
@@ -880,7 +882,7 @@ impl App {
         if let TuiEvent::Key(key) = &mut event {
             *key = self.resolve_key_layout(tui, *key);
         }
-        if self.chat_widget.intercept_blocked_herdr_input(&event) {
+        if self.intercept_blocked_herdr_input(&event) {
             return Ok(AppRunControl::Continue);
         }
         if matches!(event, TuiEvent::Draw) && tui::mouse_capture_disabled() {

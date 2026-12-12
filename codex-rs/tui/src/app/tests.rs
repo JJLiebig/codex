@@ -5799,6 +5799,17 @@ async fn side_close_key_cannot_accept_a_replacing_approval() -> Result<()> {
     let enter = KeyEvent::from(KeyCode::Enter);
     side_frame(&mut app, &mut tui, even)?;
     assert!(app.sidebar().unwrap().close.is_some());
+    app.chat_widget.enable_herdr_for_test();
+    let mail = "<hc>Ready</hc>";
+    for event in [
+        TuiEvent::Paste(mail.into()),
+        TuiEvent::Key(KeyCode::Right.into()),
+        TuiEvent::Key(enter),
+    ] {
+        boxed_future!(app.handle_tui_event(&mut tui, &mut app_server, event)).await?;
+    }
+    assert!(app.sidebar().unwrap().close.is_some());
+    assert_eq!(app.chat_widget.queued_user_message_texts(), [mail]);
     let request = exec_approval_request(side_thread_id, "turn", "call", /*approval_id*/ None);
     let Some(ThreadInteractiveRequest::Approval(approval)) = app
         .interactive_request_for_thread_request(side_thread_id, &request)

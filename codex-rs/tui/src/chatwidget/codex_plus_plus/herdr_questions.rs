@@ -59,25 +59,48 @@ impl ChatWidget {
 
     fn herdr_input_blocked(&self) -> bool {
         self.bottom_pane.has_active_view()
+            || self.bottom_pane.modal_blocked_kind().is_some()
             || !self.bottom_pane.composer_input_enabled()
             || self.blocks_direct_input
             || self.is_read_only_view()
             || self.has_provider_error()
     }
 
-    // Pair mail before a newly opened approval can discard its paste and
-    // interpret the delivery's Enter as a decision.
-    pub(crate) fn intercept_blocked_herdr_input(&mut self, event: &TuiEvent) -> bool {
+    // A question can be answered while a delivery is in flight. Once a modal
+    // owns input, pair the entire delivery regardless of the question state.
+    pub(crate) fn intercept_blocked_herdr_input(
+        &mut self,
+        event: &TuiEvent,
+        app_owns_input: bool,
+    ) -> bool {
+        if !self.in_herdr && self.pending_herdr_pastes.is_empty() {
+            return false;
+        }
+        let blocked = app_owns_input || self.herdr_input_blocked();
         match event {
-            TuiEvent::Paste(text) if self.in_herdr && self.herdr_input_blocked() => {
-                self.stage_herdr_paste(&text.replace("\r\n", "\n").replace('\r', "\n"))
+            TuiEvent::Paste(text) if blocked && self.in_herdr => {
+                let text = text.replace("\r\n", "\n").replace('\r', "\n");
+                if codex_protocol::codex_plus_plus::herdr_mail::parse(&text).is_none() {
+                    return false;
+                }
+                Self::hold_mail(&mut self.input_queue, text);
+                self.refresh_pending_input_preview();
+                // Only the delivery's terminal key is still due.
+                self.pending_herdr_pastes.push_back(None);
+                true
             }
             TuiEvent::Key(key)
                 if self
                     .pending_herdr_pastes
                     .front()
-                    .is_some_and(|first| first.is_none() || self.herdr_input_blocked()) =>
+                    .is_some_and(|paste| blocked || paste.is_none()) =>
             {
+                if blocked
+                    && let Some(text) = self.pending_herdr_pastes.front_mut().and_then(Option::take)
+                {
+                    Self::hold_mail(&mut self.input_queue, text);
+                    self.refresh_pending_input_preview();
+                }
                 self.handle_herdr_paste_key(*key, /*restriction*/ None)
             }
             _ => false,
@@ -97,23 +120,15 @@ impl ChatWidget {
         {
             return false;
         }
-        // None means the message is already held, but its terminal key is still due.
-        let pending = if self.herdr_input_blocked() {
-            Self::hold_mail(&mut self.input_queue, text.to_owned());
-            self.refresh_pending_input_preview();
-            None
-        } else {
-            Some(text.to_owned())
-        };
-        self.pending_herdr_pastes.push_back(pending);
+        self.pending_herdr_pastes.push_back(Some(text.to_owned()));
         true
     }
 
     fn hold_mail(queue: &mut InputQueueState, text: String) {
-        queue.recovered_queue = true;
-        queue
-            .queued_user_messages
-            .push_back(UserMessage::from(text).into());
+        queue.queued_user_messages.push_back(QueuedUserMessage {
+            delivery: MessageDelivery::HeldHerdrMail,
+            ..QueuedUserMessage::from(UserMessage::from(text))
+        });
         queue
             .queued_user_message_history_records
             .push_back(UserMessageHistoryRecord::UserMessageText);
