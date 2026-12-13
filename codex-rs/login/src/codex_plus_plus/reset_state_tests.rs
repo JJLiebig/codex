@@ -113,28 +113,43 @@ fn confirmed_redemption_recovers_weekly_activation_and_completion() {
     let request_id = redeeming(&attempt).1.to_string();
     let completed_at = 100;
     let confirmed = lease
-        .confirm_redeemed("wrong-request", completed_at)
+        .confirm_redeemed("wrong-request", completed_at, /*weekly_before*/ None)
         .unwrap();
     assert!(!confirmed);
-    assert!(lease.confirm_redeemed(&request_id, completed_at).unwrap());
+    assert!(
+        lease
+            .confirm_redeemed(&request_id, completed_at, /*weekly_before*/ None)
+            .unwrap()
+    );
     let expected = ResetState {
+        previous: Vec::new(),
         phase: Some(ResetAttemptPhase::ActivatingWeekly),
         completion: Some(ResetCompletion {
             id: request_id,
             completed_at: 100,
             manual: false,
+            activation_pending: true,
+            weekly_before: None,
+            weekly_after: None,
         }),
     };
     assert_eq!(lease.state().unwrap(), expected);
     drop(lease);
     let mut lease = store.acquire_reset_mutation_lease(&account_id).unwrap();
     assert_eq!(lease.state().unwrap(), expected);
+    let next = lease.load_or_begin("credit-b").unwrap();
+    assert!(lease.clear_redeeming(redeeming(&next).1).unwrap());
+    assert_eq!(lease.state().unwrap(), expected);
     assert!(lease.finish_weekly_activation().unwrap());
     assert_eq!(
         lease.state().unwrap(),
         ResetState {
             phase: None,
-            completion: expected.completion,
+            completion: Some(ResetCompletion {
+                activation_pending: false,
+                ..expected.completion.unwrap()
+            }),
+            previous: Vec::new(),
         }
     );
 }
@@ -241,7 +256,10 @@ fn old_manual_attempt_and_completed_receipt_survive_without_repeating_redemption
         Some(ResetCompletion {
             id: "completed".into(),
             completed_at: 100,
-            manual: true
+            manual: true,
+            activation_pending: false,
+            weekly_before: None,
+            weekly_after: None,
         })
     );
     assert_eq!(std::fs::read(path).unwrap(), old);

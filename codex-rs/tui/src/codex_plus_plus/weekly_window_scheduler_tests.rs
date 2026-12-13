@@ -406,6 +406,7 @@ async fn staggered_terminals_share_reset_deadline_and_take_over_for_all_imports(
         .confirm_redeemed(
             &redeem_request_id,
             Utc::now().timestamp_nanos_opt().unwrap(),
+            /*weekly_before*/ None,
         )
         .unwrap();
     prior.finish_weekly_activation().unwrap();
@@ -555,6 +556,7 @@ async fn weekly_follower_imports_status_and_distinct_policies_share_a_deadline()
         .confirm_redeemed(
             &redeem_request_id,
             Utc::now().timestamp_nanos_opt().unwrap(),
+            /*weekly_before*/ None,
         )
         .unwrap();
     lease.finish_weekly_activation().unwrap();

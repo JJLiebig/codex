@@ -42,12 +42,19 @@ pub struct ResetCompletion {
     pub completed_at: i64,
     #[serde(default)]
     pub manual: bool,
+    #[serde(default)]
+    pub activation_pending: bool,
+    #[serde(default)]
+    pub weekly_before: Option<u8>,
+    #[serde(default)]
+    pub weekly_after: Option<u8>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ResetState {
     pub phase: Option<ResetAttemptPhase>,
     pub completion: Option<ResetCompletion>,
+    pub previous: Vec<ResetCompletion>,
 }
 
 pub struct ResetMutationLease {
@@ -55,12 +62,14 @@ pub struct ResetMutationLease {
     _lease: AccountLease,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct PersistedState {
     version: u8,
     phase: Option<ResetAttemptPhase>,
     completion: Option<ResetCompletion>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    previous: Vec<ResetCompletion>,
 }
 
 impl PersistedState {
@@ -69,6 +78,7 @@ impl PersistedState {
             version: STATE_VERSION,
             phase: None,
             completion: None,
+            previous: Vec::new(),
         }
     }
 }
@@ -165,6 +175,7 @@ impl ResetMutationLease {
         read_state(&self.state_path).map(|state| ResetState {
             phase: state.phase,
             completion: state.completion,
+            previous: state.previous,
         })
     }
 
@@ -176,9 +187,23 @@ impl ResetMutationLease {
             ));
         }
         let mut state = read_state(&self.state_path)?;
-        if let Some(phase) = state.phase {
+        // A confirmed spend may still need a weekly ping. Keep that obligation
+        // on the receipt while another exact credit is in flight.
+        if let Some(phase) = state.phase
+            && phase != ResetAttemptPhase::ActivatingWeekly
+        {
             return Ok(phase);
         }
+        let phase = ResetAttemptPhase::Redeeming {
+            credit_id: credit_id.to_string(),
+            redeem_request_id: self.credit_key(credit_id)?,
+        };
+        state.phase = Some(phase.clone());
+        write_state(&self.state_path, &state)?;
+        Ok(phase)
+    }
+
+    fn credit_key(&self, credit_id: &str) -> io::Result<String> {
         // AccountStore::account_home names the directory by stable AccountId.
         let account_id = self
             .state_path
@@ -186,40 +211,56 @@ impl ResetMutationLease {
             .and_then(Path::file_name)
             .and_then(|name| name.to_str())
             .ok_or_else(|| invalid_state("missing reset account id"))?;
-        let phase = ResetAttemptPhase::Redeeming {
-            credit_id: credit_id.to_string(),
-            redeem_request_id: reset_request_id(account_id, credit_id),
-        };
-        state.phase = Some(phase.clone());
-        write_state(&self.state_path, &state)?;
-        Ok(phase)
+        Ok(reset_request_id(account_id, credit_id))
     }
 
     pub fn confirm_redeemed(
         &mut self,
         redeem_request_id: &str,
         completed_at: i64,
+        weekly_before: Option<u8>,
     ) -> io::Result<bool> {
         let mut state = read_state(&self.state_path)?;
-        let Some(id) = state.phase.as_ref().and_then(|phase| match phase {
-            ResetAttemptPhase::Redeeming {
-                redeem_request_id: current,
-                ..
-            } if current == redeem_request_id => Some(current.clone()),
-            ResetAttemptPhase::Redeeming { .. }
-            | ResetAttemptPhase::ManualRedeeming { .. }
-            | ResetAttemptPhase::ActivatingWeekly => None,
-        }) else {
+        let Some(ResetAttemptPhase::Redeeming {
+            credit_id,
+            redeem_request_id: current,
+        }) = &state.phase
+        else {
             return Ok(false);
         };
+        if current != redeem_request_id {
+            return Ok(false);
+        }
+        // Keep the original UUID through replay. Once confirmed, identify the
+        // receipt by credit even if an older client chose a random request UUID.
+        let id = self.credit_key(credit_id)?;
         state.phase = Some(ResetAttemptPhase::ActivatingWeekly);
+        if let Some(previous) = state.completion.take()
+            && !previous.manual
+        {
+            state.previous.push(previous);
+        }
         state.completion = Some(ResetCompletion {
             id,
             completed_at,
             manual: false,
+            activation_pending: true,
+            weekly_before,
+            weekly_after: None,
         });
         write_state(&self.state_path, &state)?;
         Ok(true)
+    }
+
+    pub fn record_weekly_after(&mut self, remaining: u8) -> io::Result<()> {
+        let mut state = read_state(&self.state_path)?;
+        if state.phase == Some(ResetAttemptPhase::ActivatingWeekly)
+            && let Some(completion) = &mut state.completion
+        {
+            completion.weekly_after = Some(remaining);
+            write_state(&self.state_path, &state)?;
+        }
+        Ok(())
     }
 
     pub fn clear_redeeming(&mut self, redeem_request_id: &str) -> io::Result<bool> {
@@ -234,19 +275,36 @@ impl ResetMutationLease {
         if !matches {
             return Ok(false);
         }
-        state.phase = None;
+        state.phase = state
+            .completion
+            .as_ref()
+            .filter(|receipt| receipt.activation_pending)
+            .map(|_| ResetAttemptPhase::ActivatingWeekly);
         write_state(&self.state_path, &state)?;
         Ok(true)
     }
 
     pub fn finish_weekly_activation(&mut self) -> io::Result<bool> {
         let mut state = read_state(&self.state_path)?;
-        if state.phase != Some(ResetAttemptPhase::ActivatingWeekly) {
+        let Some(completion) = state
+            .completion
+            .as_mut()
+            .filter(|item| item.activation_pending)
+        else {
             return Ok(false);
+        };
+        completion.activation_pending = false;
+        if state.phase == Some(ResetAttemptPhase::ActivatingWeekly) {
+            state.phase = None;
         }
-        state.phase = None;
         write_state(&self.state_path, &state)?;
         Ok(true)
+    }
+}
+
+impl AccountId {
+    pub fn reset_request_id(&self, credit_id: &str) -> String {
+        reset_request_id(self.as_str(), credit_id)
     }
 }
 
@@ -283,7 +341,7 @@ fn read_state(path: &Path) -> io::Result<PersistedState> {
     if bytes.len() as u64 > MAX_STATE_BYTES {
         return Err(invalid_state("rate limit reset state is too large"));
     }
-    let state: PersistedState = serde_json::from_slice(&bytes)
+    let mut state: PersistedState = serde_json::from_slice(&bytes)
         .map_err(|err| invalid_state(format!("invalid rate limit reset state: {err}")))?;
     if state.version != STATE_VERSION {
         let version = state.version;
@@ -291,11 +349,23 @@ fn read_state(path: &Path) -> io::Result<PersistedState> {
             "unsupported rate limit reset state version {version}"
         )));
     }
+    // Older receipts tracked activation only in the phase.
+    if state.phase == Some(ResetAttemptPhase::ActivatingWeekly)
+        && let Some(receipt) = &mut state.completion
+    {
+        receipt.activation_pending = true;
+    }
     Ok(state)
 }
 
 fn write_state(path: &Path, state: &PersistedState) -> io::Result<()> {
-    let bytes = serde_json::to_vec(state).map_err(io::Error::other)?;
+    // Evict only older notices. Never crowd out an active request or its receipt.
+    let mut state = state.clone();
+    let mut bytes = serde_json::to_vec(&state).map_err(io::Error::other)?;
+    while bytes.len() as u64 > MAX_STATE_BYTES && !state.previous.is_empty() {
+        state.previous.remove(0);
+        bytes = serde_json::to_vec(&state).map_err(io::Error::other)?;
+    }
     if bytes.len() as u64 > MAX_STATE_BYTES {
         return Err(io::Error::other("rate limit reset state is too large"));
     }

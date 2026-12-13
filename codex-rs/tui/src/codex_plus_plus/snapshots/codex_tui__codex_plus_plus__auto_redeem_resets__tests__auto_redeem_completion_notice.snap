@@ -1,6 +1,8 @@
 ---
 source: tui/src/codex_plus_plus/auto_redeem_resets_tests.rs
-assertion_line: 142
 expression: text
 ---
-• Codex++ auto-redeemed a usage reset for Primary.
+• Codex++ auto usage reset confirmed for Primary (2027-01-15 08:00:00 UTC) · weekly 1% → 99% remaining
+• Codex++ auto usage reset confirmed for Primary (2027-01-15 08:00:00 UTC) · weekly 80% remaining after (before unavailable)
+• Codex++ auto usage reset confirmed for Primary (2027-01-15 08:00:00 UTC) · weekly 45% remaining before (after unavailable)
+• Codex++ auto usage reset confirmed for Primary (2027-01-15 08:00:00 UTC) · weekly remaining unavailable
