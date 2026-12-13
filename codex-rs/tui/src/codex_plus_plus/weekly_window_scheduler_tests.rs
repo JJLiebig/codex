@@ -304,7 +304,7 @@ async fn staggered_terminals_share_reset_deadline_and_take_over_for_all_imports(
             json!({"credit_id":"new-credit"}),
         ))
         .respond_with(
-            ResponseTemplate::new(200).set_body_json(json!({"code":"no_credit","windows_reset":0})),
+            ResponseTemplate::new(200).set_body_json(json!({"code":"reset","windows_reset":2})),
         )
         .expect(1)
         .mount(&server)
@@ -312,10 +312,13 @@ async fn staggered_terminals_share_reset_deadline_and_take_over_for_all_imports(
     Mock::given(path("/api/codex/usage"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "plan_type":"pro",
-            "rate_limit":{"allowed":true,"limit_reached":false,"primary_window":null,"secondary_window":null}
+            "rate_limit":{"allowed":true,"limit_reached":false,"primary_window":null,
+            "secondary_window":{"used_percent":50,"limit_window_seconds":604800,
+                "reset_after_seconds":3600,"reset_at":Utc::now().timestamp()+3600}}
         })))
-        .expect(5)
-        .mount(&server).await;
+        .expect(6)
+        .mount(&server)
+        .await;
 
     let settings = SchedulerSettings {
         verification: ResetVerification::Verified,
@@ -387,10 +390,47 @@ async fn staggered_terminals_share_reset_deadline_and_take_over_for_all_imports(
             weekly_exhausted_min_wait_hours: std::num::NonZeroU64::new(72),
         }),
     };
-    assert_eq!(
-        terminal(301_000, stale, Ok(()), config.clone()).await,
-        (settings, Some(SCAN_INTERVAL))
-    );
+    // Another owner finished a reset while this terminal waited. Its next
+    // redemption replaces the receipt, so both notices must be delivered.
+    let notices = Arc::new(Mutex::new(auto_redeem_resets::CompletionNotices::new()));
+    let mut prior = store
+        .acquire_reset_mutation_lease(other.as_ref().unwrap())
+        .unwrap();
+    let codex_login::ResetAttemptPhase::Redeeming {
+        redeem_request_id, ..
+    } = prior.load_or_begin("prior").unwrap()
+    else {
+        unreachable!()
+    };
+    prior
+        .confirm_redeemed(
+            &redeem_request_id,
+            Utc::now().timestamp_nanos_opt().unwrap(),
+        )
+        .unwrap();
+    prior.finish_weekly_activation().unwrap();
+    drop(prior);
+    let (_state, control) = watch::channel(stale);
+    let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let takeover = scan(
+        ScanContext {
+            config: config.clone(),
+            now_ms: 301_000,
+            preflight: Ok(()),
+            trigger: Trigger::Routine,
+        },
+        stale,
+        control,
+        Arc::default(),
+        notices,
+        AppEventSender::new(tx),
+    )
+    .await;
+    assert_eq!(takeover, (settings, Some(SCAN_INTERVAL)));
+    let notices = std::iter::from_fn(|| events.try_recv().ok())
+        .filter(|event| matches!(event, crate::app_event::AppEvent::InsertHistoryCell(_)))
+        .count();
+    assert_eq!(notices, 2);
     let phase = store
         .acquire_reset_mutation_lease(&other.unwrap())
         .unwrap()

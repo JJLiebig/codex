@@ -318,6 +318,7 @@ async fn scan(
             return (settings, Some(SCAN_INTERVAL));
         }
     };
+    poll_notices(&notices, &store, &app_event_tx);
     let path = config.codex_home.join("weekly-window-scan.json");
     let mut schedule: Schedule = std::fs::read(&path)
         .ok()
@@ -337,13 +338,11 @@ async fn scan(
             .unwrap_or_else(std::sync::PoisonError::into_inner) = statuses.clone();
     }
     if !plan.weekly && !plan.resets {
-        poll_notices(&notices, &store, &app_event_tx);
         return (settings, Some(plan.next));
     }
     let accounts = match store.enabled_file_accounts() {
         Ok(accounts) => accounts,
         Err(err) => {
-            poll_notices(&notices, &store, &app_event_tx);
             tracing::warn!(%err, "weekly-window scheduler could not read imported accounts");
             return (settings, Some(SCAN_INTERVAL));
         }
