@@ -352,15 +352,12 @@ fn rejects_reserved_interrupt_keys_inside_a_main_chord() {
 
 #[cfg(unix)]
 #[test]
-fn rejects_unix_suspend_key_in_any_chord_stroke() {
+fn unix_allows_ctrl_z_in_either_chord_stroke() {
     for chord in ["ctrl-z ctrl-t", "ctrl-x ctrl-z"] {
         let mut config = TuiKeymap::default();
         config.list.jump_top = Some(binding(chord));
 
-        let error = RuntimeKeymap::from_config(&config)
-            .expect_err("the Unix suspend key must not be consumed");
-
-        assert!(error.contains("suspending"), "{error}");
+        RuntimeKeymap::from_config(&config).expect("valid chord");
     }
 }
 

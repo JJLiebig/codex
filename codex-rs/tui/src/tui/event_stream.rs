@@ -469,7 +469,7 @@ impl<S: EventSource + Default + Unpin> TuiEventStream<S> {
         match event {
             Event::Key(key_event) => {
                 #[cfg(unix)]
-                if crate::tui::job_control::SUSPEND_KEY.is_press(key_event) {
+                if crate::tui::job_control::SUSPEND_KEY.is_some_and(|key| key.is_press(key_event)) {
                     let handoff = self.broker.pause_for_handoff();
                     self.broker.suspend_handoff_timed_out.store(
                         handoff

@@ -12,6 +12,7 @@ use std::time::Duration;
 use std::time::Instant;
 
 #[test]
+#[ignore = "requires upstream Ctrl-Z suspend, unbound in Codex++"]
 fn background_continue_leaves_terminal_untouched_until_foregrounded() -> Result<()> {
     background_continue("fg")
 }
@@ -19,11 +20,35 @@ fn background_continue_leaves_terminal_untouched_until_foregrounded() -> Result<
 // On Linux, TIOCNOTTY lets the session leader detach the job while the PTY stays open.
 #[cfg(target_os = "linux")]
 #[test]
+#[ignore = "requires upstream Ctrl-Z suspend, unbound in Codex++"]
 fn background_continue_exits_quietly_when_the_terminal_is_detached() -> Result<()> {
     background_continue("detach")
 }
 
-fn background_continue(handoff: &str) -> Result<()> {
+#[test]
+fn ctrl_z_keeps_the_foreground_session_interactive() -> Result<()> {
+    let mut terminal = foreground_job("exit")?;
+    terminal.write_input(b"\x1a")?;
+    terminal.write_input(b"/status")?;
+    terminal.wait_for_screen("show current session configuration")?;
+    terminal.write_input(b"\x15")?;
+    terminal.wait_for_screen("Ask Codex to do anything")?;
+    terminal.write_input(b"\x1b[122;5u")?;
+    terminal.write_input(b"/quit")?;
+    terminal.wait_for_screen("exit Codex")?;
+    terminal.write_input(b"\r")?;
+    let deadline = Instant::now() + STARTUP_TIMEOUT;
+    loop {
+        terminal.read_output(Duration::from_millis(/*millis*/ 50))?;
+        if let Some(status) = terminal.child.try_wait()? {
+            ensure!(status.success(), "foreground job failed: {status}");
+            return Ok(());
+        }
+        ensure!(Instant::now() < deadline, "foreground job did not exit");
+    }
+}
+
+fn foreground_job(handoff: &str) -> Result<PtyCodex> {
     // Act as the shell to control when the job gets the terminal back.
     let shell = r#"
 import fcntl, os, signal, sys, termios
@@ -44,6 +69,9 @@ if job == 0:
 try:
     signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGUSR1})
     _, status = os.waitpid(job, os.WUNTRACED)
+    if sys.argv[1] == "exit":
+        assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0, status
+        sys.exit(0)
     assert os.WIFSTOPPED(status), status
     os.tcsetpgrp(0, os.getpgrp())
     shell_modes = termios.tcgetattr(0)
@@ -102,6 +130,11 @@ finally:
     // The /status palette can appear during startup. The separator only appears
     // once an attached thread has an ID alongside its run state.
     terminal.wait_for_screen(" · Ready")?;
+    Ok(terminal)
+}
+
+fn background_continue(handoff: &str) -> Result<()> {
+    let mut terminal = foreground_job(handoff)?;
     terminal.write_input(b"/status")?;
     terminal.wait_for_screen("show current session configuration")?;
     let before_suspend = terminal.output.len();

@@ -11,7 +11,6 @@ use std::sync::atomic::Ordering;
 
 use crossterm::cursor::MoveTo;
 use crossterm::cursor::Show;
-use crossterm::event::KeyCode;
 use ratatui::crossterm::execute;
 use ratatui::layout::Rect;
 use ratatui::layout::Size;
@@ -21,7 +20,8 @@ use crate::terminal_program_status::DialogStatus;
 
 use super::Tui;
 
-pub const SUSPEND_KEY: key_hint::KeyBinding = key_hint::ctrl(KeyCode::Char('z'));
+// Codex++ leaves suspend unbound so an accidental stop cannot strand the writer lock.
+pub const SUSPEND_KEY: Option<key_hint::KeyBinding> = None;
 
 /// Coordinates suspend/resume handling so the TUI can restore terminal context after SIGTSTP.
 ///

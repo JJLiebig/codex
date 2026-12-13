@@ -52,13 +52,6 @@ non-character key so ordinary text input is not intercepted. Ctrl-alt characters
 input on Windows."
             ));
         }
-        #[cfg(unix)]
-        if *prefix == key_hint::ctrl(KeyCode::Char('z')) {
-            return Err(format!(
-                "Invalid `tui.keymap.global.leader` = `{label}`: ctrl-z is reserved for suspending \
-the terminal on Unix."
-            ));
-        }
         if let Some((reserved_action, _)) = MAIN_RESERVED_BINDINGS
             .iter()
             .find(|(_, reserved)| prefix.parts() == reserved.parts())

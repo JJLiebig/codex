@@ -119,8 +119,6 @@ fn voice_toggle_default_yields_to_existing_shortcuts_and_chord_prefixes() {
         ("ctrl-k", "kill_line_end"),
         ("ctrl-c", "fixed.interrupt_or_quit"),
         ("ctrl-t", "open_transcript"),
-        #[cfg(unix)]
-        ("ctrl-z", "ctrl-z is reserved for suspend"),
     ] {
         let config =
             toml::from_str::<TuiKeymap>(&format!("[chat]\ntoggle_voice = '{binding}'")).unwrap();

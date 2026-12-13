@@ -253,6 +253,7 @@ fn lost_handoff_reply_recovers_theme_updates_before_editor_retry() -> Result<()>
 }
 
 #[test]
+#[ignore = "requires upstream Ctrl-Z suspend, unbound in Codex++"]
 fn suspend_timeout_preserves_the_draft_and_retries_the_marker_on_exit() -> Result<()> {
     verify_timeout_and_exit(b"\x1b[122;5u", "Press Ctrl+Z to retry")
 }

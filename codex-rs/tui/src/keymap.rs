@@ -2485,46 +2485,6 @@ on another keyboard layout. Choose an ASCII key for consent actions."
         let maximize = &self.app.maximize_pane_width;
         let equalize = &self.app.equalize_pane_widths;
         let resize = &self.app.resize_panes;
-        #[cfg(unix)]
-        for (action, bindings) in [
-            ("global.change_host", &self.app.change_host),
-            (
-                "global.choose_cloud_environment",
-                &self.app.choose_cloud_environment,
-            ),
-            ("global.open_agents", &self.app.open_agents),
-            ("chat.scroll_up", &self.chat.scroll_up),
-            ("chat.scroll_down", &self.chat.scroll_down),
-            ("global.focus_main_composer", &self.app.focus_main_composer),
-            (
-                "global.focus_sidebar_content",
-                &self.app.focus_sidebar_content,
-            ),
-            ("global.focus_sidebar_tabs", &self.app.focus_sidebar_tabs),
-            ("global.focus_pane_left", &self.app.focus_pane_left),
-            ("global.focus_pane_right", &self.app.focus_pane_right),
-            ("global.minimize_pane_width", minimize),
-            ("global.maximize_pane_width", maximize),
-            ("global.equalize_pane_widths", equalize),
-            ("global.resize_panes", resize),
-            ("global.move_divider_left", &self.app.move_divider_left),
-            ("global.move_divider_right", &self.app.move_divider_right),
-            ("global.toggle_pane_zoom", &self.app.toggle_pane_zoom),
-            ("global.hide_pane", &self.app.hide_pane),
-            ("global.close_sidebar_tab", &self.app.close_sidebar_tab),
-            ("global.sidebar_up", &self.app.sidebar_up),
-            ("global.sidebar_down", &self.app.sidebar_down),
-            ("chat.open_presets", &self.chat.open_presets),
-            ("chat.toggle_voice", &self.chat.toggle_voice),
-            ("composer.undo", &self.composer.undo),
-            ("composer.redo", &self.composer.redo),
-        ] {
-            if bindings.contains(&key_hint::ctrl(KeyCode::Char('z'))) {
-                return Err(format!(
-                    "tui.keymap.{action}: ctrl-z is reserved for suspend"
-                ));
-            }
-        }
         if self.app.open_agents.iter().any(|binding| {
             matches!(binding.parts(), (KeyCode::Char(_), modifiers)
                 if crate::key_hint::is_altgr(modifiers))
@@ -3033,12 +2993,6 @@ on another keyboard layout. Choose an ASCII key for consent actions."
             )],
         )?;
         for (action, bindings) in context_bindings(KeymapContext::Agents) {
-            #[cfg(unix)]
-            if bindings.contains(&key_hint::ctrl(KeyCode::Char('z'))) {
-                return Err(format!(
-                    "tui.keymap.agents.{action}: ctrl-z is reserved for suspend"
-                ));
-            }
             if bindings.iter().any(|binding| {
                 let (code, modifiers) = binding.normalized_parts();
                 (action != "delete"
@@ -4418,24 +4372,6 @@ mod tests {
         keymap.agents.stop = Some(one("ctrl-c"));
         expect_conflict(&keymap, "stop", "fixed.interrupt_or_quit");
 
-        #[cfg(unix)]
-        {
-            keymap.agents.stop = Some(one("ctrl-z"));
-            assert!(
-                RuntimeKeymap::from_config(&keymap)
-                    .unwrap_err()
-                    .contains("suspend")
-            );
-            keymap.agents.stop = Some(one("f10"));
-            keymap.global.open_agents = Some(one("ctrl-z"));
-            assert!(
-                RuntimeKeymap::from_config(&keymap)
-                    .unwrap_err()
-                    .contains("suspend")
-            );
-            keymap.global.open_agents = Some(one("f12"));
-        }
-
         keymap.agents.stop = Some(one("f10"));
         keymap.agents.search = Some(one("right"));
         let runtime =
@@ -4524,23 +4460,6 @@ mod tests {
             assert!(
                 error.contains(&format!("global.{pane}")) && error.contains(action),
                 "{error}"
-            );
-        }
-        #[cfg(unix)]
-        for action in [
-            "hide_pane",
-            "focus_main_composer",
-            "focus_sidebar_content",
-            "focus_pane_left",
-            "focus_pane_right",
-            "toggle_pane_zoom",
-        ] {
-            let config: TuiKeymap =
-                toml::from_str(&format!("[global]\n{action} = 'ctrl-z'")).unwrap();
-            assert!(
-                RuntimeKeymap::for_session(&config, /*workspace*/ true)
-                    .unwrap_err()
-                    .contains("suspend")
             );
         }
         let mut keymap = TuiKeymap::default();
