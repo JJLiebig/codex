@@ -280,13 +280,17 @@ impl ResetMutationLease {
 
     pub fn finish_weekly_activation(&mut self) -> io::Result<bool> {
         let mut state = read_state(&self.state_path)?;
-        if state.phase != Some(ResetAttemptPhase::ActivatingWeekly) {
+        let Some(completion) = state
+            .completion
+            .as_mut()
+            .filter(|item| item.activation_pending)
+        else {
             return Ok(false);
+        };
+        completion.activation_pending = false;
+        if state.phase == Some(ResetAttemptPhase::ActivatingWeekly) {
+            state.phase = None;
         }
-        if let Some(completion) = &mut state.completion {
-            completion.activation_pending = false;
-        }
-        state.phase = None;
         write_state(&self.state_path, &state)?;
         Ok(true)
     }

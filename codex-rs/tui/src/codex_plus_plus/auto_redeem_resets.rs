@@ -146,6 +146,16 @@ pub(super) async fn process_account(
     }
     let account = load_reset_account(config, store, account_id).await?;
     let mut usage = account.usage().await?;
+    // A later ambiguous consume must not strand an earlier confirmed reset,
+    // even if the pinned credit is no longer eligible for replay.
+    if matches!(phase, Some(ResetAttemptPhase::Redeeming { .. }))
+        && state
+            .completion
+            .as_ref()
+            .is_some_and(|item| item.activation_pending)
+    {
+        account.recover_usage(&mut lease, &usage).await?;
+    }
     let activating = phase == Some(ResetAttemptPhase::ActivatingWeekly);
     if activating && !fresh_redemption.allowed() {
         return account.recover_usage(&mut lease, &usage).await;
