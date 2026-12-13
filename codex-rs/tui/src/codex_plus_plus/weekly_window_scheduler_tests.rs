@@ -229,7 +229,10 @@ async fn staggered_terminals_share_reset_deadline_and_take_over_for_all_imports(
         let payload = URL_SAFE_NO_PAD.encode(claims.to_string());
         let token = format!("e30.{payload}.test");
         let auth = json!({
-            "tokens": {"id_token":token,"access_token":token,"refresh_token":"test","account_id":id},
+            "tokens": {
+                "id_token":token,"access_token":token,"refresh_token":id,"account_id":id,
+                "oauth_provenance":{"issuer":server.uri(),"client_id":"test"}
+            },
             "last_refresh": Utc::now(),
         });
         std::fs::write(home.path().join("auth.json"), auth.to_string()).unwrap();
@@ -245,6 +248,16 @@ async fn staggered_terminals_share_reset_deadline_and_take_over_for_all_imports(
                 .set_automation_enabled(&profile.id, /*automation_enabled*/ false)
                 .unwrap()
         );
+        Mock::given(path("/oauth/token"))
+            .and(wiremock::matchers::body_partial_json(
+                json!({"refresh_token":id}),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id_token":token, "access_token":token, "refresh_token":id
+            })))
+            .expect(2)
+            .mount(&server)
+            .await;
         let reads = AtomicUsize::new(0);
         Mock::given(path("/api/codex/rate-limit-reset-credits"))
             .and(header("chatgpt-account-id", id))
@@ -323,7 +336,7 @@ async fn staggered_terminals_share_reset_deadline_and_take_over_for_all_imports(
         supported(120_000).await,
         (settings, Some(Duration::from_secs(180)))
     );
-    assert_eq!(server.received_requests().await.unwrap().len(), 4);
+    assert_eq!(server.received_requests().await.unwrap().len(), 6);
     let owner = store.try_acquire_weekly_window_scan().unwrap().unwrap();
     assert_eq!(supported(300_000).await, (settings, None));
     drop(owner);
