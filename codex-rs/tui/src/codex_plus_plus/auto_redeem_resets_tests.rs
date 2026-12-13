@@ -265,6 +265,54 @@ fn automatic_selection_flag_does_not_gate_reset_automation() {
     );
 }
 
+async fn import_account(
+    home: &std::path::Path,
+    config: &mut Config,
+    server: &MockServer,
+) -> (AccountStore, AccountId) {
+    config.chatgpt_base_url = server.uri();
+    let auth = CodexAuth::from_external_chatgpt_tokens(
+        TEST_ID_TOKEN,
+        "account-123",
+        /*chatgpt_plan_type*/ None,
+    )
+    .unwrap();
+    let mut tokens = auth.get_token_data().unwrap();
+    tokens.refresh_token = "test-refresh-token".to_string();
+    tokens.oauth_provenance = Some(codex_login::token_data::AccountOAuthProvenance {
+        issuer: server.uri(),
+        client_id: "test-client".to_string(),
+    });
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id_token": TEST_ID_TOKEN,
+            "access_token": TEST_ID_TOKEN,
+            "refresh_token": "refreshed-test-token",
+        })))
+        .expect(1)
+        .mount(server)
+        .await;
+    std::fs::write(
+        home.join("auth.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "tokens": tokens,
+            "last_refresh": Utc::now(),
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let store = AccountStore::new(home.into());
+    let profile = store
+        .import_current(
+            /*label*/ None,
+            AuthCredentialsStoreMode::File,
+            config.auth_keyring_backend_kind(),
+        )
+        .unwrap();
+    (store, profile.id)
+}
+
 #[tokio::test]
 async fn live_settings_are_checked_once_before_spending_and_cached() {
     let fresh_cases = [
@@ -409,48 +457,9 @@ async fn live_settings_are_checked_once_before_spending_and_cached() {
             .await
             .unwrap();
         let server = MockServer::start().await;
-        config.chatgpt_base_url = server.uri();
-        let auth = CodexAuth::from_external_chatgpt_tokens(
-            TEST_ID_TOKEN,
-            "account-123",
-            /*chatgpt_plan_type*/ None,
-        )
-        .unwrap();
-        let mut tokens = auth.get_token_data().unwrap();
-        tokens.refresh_token = "test-refresh-token".to_string();
-        tokens.oauth_provenance = Some(codex_login::token_data::AccountOAuthProvenance {
-            issuer: server.uri(),
-            client_id: "test-client".to_string(),
-        });
-        Mock::given(method("POST"))
-            .and(path("/oauth/token"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "id_token": TEST_ID_TOKEN,
-                "access_token": TEST_ID_TOKEN,
-                "refresh_token": "refreshed-test-token",
-            })))
-            .expect(1)
-            .mount(&server)
-            .await;
-        std::fs::write(
-            home.path().join("auth.json"),
-            serde_json::to_vec(&serde_json::json!({
-                "tokens": tokens,
-                "last_refresh": Utc::now(),
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        let store = AccountStore::new(home.path().into());
-        let profile = store
-            .import_current(
-                /*label*/ None,
-                AuthCredentialsStoreMode::File,
-                config.auth_keyring_backend_kind(),
-            )
-            .unwrap();
+        let (store, id) = import_account(home.path(), &mut config, &server).await;
         let pending_state = if pending {
-            let mut lease = store.acquire_reset_mutation_lease(&profile.id).unwrap();
+            let mut lease = store.acquire_reset_mutation_lease(&id).unwrap();
             lease.load_or_begin("credit-1").unwrap();
             lease.state().unwrap()
         } else {
@@ -531,7 +540,7 @@ async fn live_settings_are_checked_once_before_spending_and_cached() {
         let result = process_account(
             &config,
             &store,
-            &profile.id,
+            &id,
             &mut cached,
             &FreshRedemption::Allowed,
             verification,
@@ -552,7 +561,7 @@ async fn live_settings_are_checked_once_before_spending_and_cached() {
         }
         server.verify().await;
         let state = store
-            .acquire_reset_mutation_lease(&profile.id)
+            .acquire_reset_mutation_lease(&id)
             .unwrap()
             .state()
             .unwrap();
@@ -578,11 +587,14 @@ async fn live_settings_are_checked_once_before_spending_and_cached() {
             assert_eq!(
                 state,
                 codex_login::ResetState {
+                    previous: Vec::new(),
                     phase: exhausted.then_some(ResetAttemptPhase::ActivatingWeekly),
                     completion: Some(codex_login::ResetCompletion {
                         id: request["redeem_request_id"].as_str().unwrap().to_string(),
                         completed_at: state.completion.as_ref().unwrap().completed_at,
                         manual: false,
+                        weekly_before: (!pending).then_some(100 - used),
+                        weekly_after: Some(100 - used),
                     }),
                 },
                 "{name}"
@@ -593,12 +605,32 @@ async fn live_settings_are_checked_once_before_spending_and_cached() {
 
 #[test]
 fn completion_notice_snapshot() {
-    let text = notice_cell("Primary")
+    let text = [
+        (Some(1), Some(99)),
+        (None, Some(80)),
+        (Some(45), None),
+        (None, None),
+    ]
+    .into_iter()
+    .map(|(weekly_before, weekly_after)| {
+        notice_cell(
+            "Primary",
+            &ResetCompletion {
+                id: "test".into(),
+                manual: false,
+                completed_at: NOW * 1_000_000_000,
+                weekly_before,
+                weekly_after,
+            },
+        )
         .display_lines(80)
         .into_iter()
         .flat_map(|line| line.spans)
         .map(|span| span.content.into_owned())
-        .collect::<String>();
+        .collect::<String>()
+    })
+    .collect::<Vec<_>>()
+    .join("\n");
     insta::with_settings!({ snapshot_path => "snapshots" }, {
         insta::assert_snapshot!("auto_redeem_completion_notice", text);
     });
@@ -624,6 +656,7 @@ fn completion_notice_precedes_ready_signals_until_recovery_finishes() {
         .confirm_redeemed(
             &redeem_request_id,
             Utc::now().timestamp_nanos_opt().unwrap(),
+            /*weekly_before*/ None,
         )
         .unwrap();
     drop(lease);
@@ -650,4 +683,125 @@ fn completion_notice_precedes_ready_signals_until_recovery_finishes() {
             "redemption notice must remain deduplicated"
         );
     }
+}
+
+#[tokio::test]
+async fn independent_homes_redeem_each_expiry_once_and_notify_both_terminals() {
+    use serde_json::json;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+
+    let mut batches = Vec::new();
+    for code in ["reset", "already_redeemed"] {
+        let home = tempfile::tempdir().unwrap();
+        let mut config = crate::legacy_core::config::ConfigBuilder::default()
+            .codex_home(home.path().into())
+            .loader_overrides(codex_config::LoaderOverrides::without_managed_config_for_tests())
+            .build()
+            .await
+            .unwrap();
+        let server = MockServer::start().await;
+        let (store, id) = import_account(home.path(), &mut config, &server).await;
+        let now = Utc::now();
+        let credit = |id: &str, minutes| {
+            json!({
+                "id":id,"reset_type":"codex_rate_limits","status":"available",
+                "granted_at":"2026-01-01T00:00:00Z",
+                "expires_at":(now + chrono::Duration::minutes(minutes)).to_rfc3339()
+            })
+        };
+        let mut credits = vec![
+            credit("b", 20),
+            credit("far", 90),
+            credit("a", 20),
+            credit("first", 10),
+        ];
+        if code == "already_redeemed" {
+            credits.reverse();
+        }
+        Mock::given(path("/api/codex/rate-limit-reset-credits"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"available_count":4,"credits":credits})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let read = AtomicUsize::new(0);
+        Mock::given(path("/api/codex/usage"))
+            .respond_with(move |_: &wiremock::Request| {
+                let used = [4, 3, 2, 1][read.fetch_add(1, Ordering::Relaxed)];
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "plan_type":"pro",
+                    "rate_limit":{"allowed":true,"limit_reached":false,"primary_window":null,
+                        "secondary_window":{"used_percent":used,"limit_window_seconds":604800,
+                            "reset_after_seconds":3600,"reset_at":now.timestamp()+3600}}
+                }))
+            })
+            .expect(4)
+            .mount(&server)
+            .await;
+        Mock::given(path("/api/codex/rate-limit-reset-credits/consume"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"code":code,"windows_reset":2})),
+            )
+            .expect(3)
+            .mount(&server)
+            .await;
+        let mut terminals = [CompletionNotices::new(), CompletionNotices::new()];
+        let mut cached = Some(settings());
+        process_account(
+            &config,
+            &store,
+            &id,
+            &mut cached,
+            &FreshRedemption::Allowed,
+            ResetVerification::Verified,
+        )
+        .await
+        .unwrap();
+        server.verify().await;
+        let requests: Vec<serde_json::Value> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|request| request.url.path().ends_with("/consume"))
+            .map(|request| serde_json::from_slice(&request.body).unwrap())
+            .collect();
+        assert_eq!(
+            requests
+                .iter()
+                .map(|r| r["credit_id"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["first", "a", "b"]
+        );
+        batches.push(requests);
+        let state = store
+            .acquire_reset_mutation_lease(&id)
+            .unwrap()
+            .state()
+            .unwrap();
+        let readings = state
+            .previous
+            .iter()
+            .chain(&state.completion)
+            .map(|receipt| (receipt.weekly_before, receipt.weekly_after))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            readings,
+            [96, 97, 98].map(|before| ((code == "reset").then_some(before), Some(before + 1)))
+        );
+        for terminal in &mut terminals {
+            let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+            let tx = AppEventSender::new(tx);
+            terminal.poll(&store, &tx);
+            terminal.poll(&store, &tx);
+            let notices = std::iter::from_fn(|| events.try_recv().ok())
+                .filter(|event| matches!(event, AppEvent::InsertHistoryCell(_)))
+                .count();
+            assert_eq!(notices, 3);
+        }
+    }
+    assert_eq!(batches[0], batches[1]);
 }

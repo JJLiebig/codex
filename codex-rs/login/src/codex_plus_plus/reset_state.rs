@@ -42,12 +42,17 @@ pub struct ResetCompletion {
     pub completed_at: i64,
     #[serde(default)]
     pub manual: bool,
+    #[serde(default)]
+    pub weekly_before: Option<u8>,
+    #[serde(default)]
+    pub weekly_after: Option<u8>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ResetState {
     pub phase: Option<ResetAttemptPhase>,
     pub completion: Option<ResetCompletion>,
+    pub previous: Vec<ResetCompletion>,
 }
 
 pub struct ResetMutationLease {
@@ -55,12 +60,14 @@ pub struct ResetMutationLease {
     _lease: AccountLease,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct PersistedState {
     version: u8,
     phase: Option<ResetAttemptPhase>,
     completion: Option<ResetCompletion>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    previous: Vec<ResetCompletion>,
 }
 
 impl PersistedState {
@@ -69,6 +76,7 @@ impl PersistedState {
             version: STATE_VERSION,
             phase: None,
             completion: None,
+            previous: Vec::new(),
         }
     }
 }
@@ -165,6 +173,7 @@ impl ResetMutationLease {
         read_state(&self.state_path).map(|state| ResetState {
             phase: state.phase,
             completion: state.completion,
+            previous: state.previous,
         })
     }
 
@@ -199,6 +208,7 @@ impl ResetMutationLease {
         &mut self,
         redeem_request_id: &str,
         completed_at: i64,
+        weekly_before: Option<u8>,
     ) -> io::Result<bool> {
         let mut state = read_state(&self.state_path)?;
         let Some(id) = state.phase.as_ref().and_then(|phase| match phase {
@@ -213,13 +223,31 @@ impl ResetMutationLease {
             return Ok(false);
         };
         state.phase = Some(ResetAttemptPhase::ActivatingWeekly);
+        if let Some(previous) = state.completion.take()
+            && !previous.manual
+        {
+            state.previous.push(previous);
+        }
         state.completion = Some(ResetCompletion {
             id,
             completed_at,
             manual: false,
+            weekly_before,
+            weekly_after: None,
         });
         write_state(&self.state_path, &state)?;
         Ok(true)
+    }
+
+    pub fn record_weekly_after(&mut self, remaining: u8) -> io::Result<()> {
+        let mut state = read_state(&self.state_path)?;
+        if state.phase == Some(ResetAttemptPhase::ActivatingWeekly)
+            && let Some(completion) = &mut state.completion
+        {
+            completion.weekly_after = Some(remaining);
+            write_state(&self.state_path, &state)?;
+        }
+        Ok(())
     }
 
     pub fn clear_redeeming(&mut self, redeem_request_id: &str) -> io::Result<bool> {
@@ -247,6 +275,12 @@ impl ResetMutationLease {
         state.phase = None;
         write_state(&self.state_path, &state)?;
         Ok(true)
+    }
+}
+
+impl AccountId {
+    pub fn reset_request_id(&self, credit_id: &str) -> String {
+        reset_request_id(self.as_str(), credit_id)
     }
 }
 
@@ -295,7 +329,13 @@ fn read_state(path: &Path) -> io::Result<PersistedState> {
 }
 
 fn write_state(path: &Path, state: &PersistedState) -> io::Result<()> {
-    let bytes = serde_json::to_vec(state).map_err(io::Error::other)?;
+    // Evict only older notices. Never crowd out an active request or its receipt.
+    let mut state = state.clone();
+    let mut bytes = serde_json::to_vec(&state).map_err(io::Error::other)?;
+    while bytes.len() as u64 > MAX_STATE_BYTES && !state.previous.is_empty() {
+        state.previous.remove(0);
+        bytes = serde_json::to_vec(&state).map_err(io::Error::other)?;
+    }
     if bytes.len() as u64 > MAX_STATE_BYTES {
         return Err(io::Error::other("rate limit reset state is too large"));
     }

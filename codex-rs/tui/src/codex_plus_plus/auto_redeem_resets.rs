@@ -16,6 +16,7 @@ use codex_login::AccountStore;
 use codex_login::AuthCredentialsStoreMode;
 use codex_login::CodexAuth;
 use codex_login::ResetAttemptPhase;
+use codex_login::ResetCompletion;
 use codex_login::ResetMutationLease;
 use codex_login::refresh_auth_from_storage;
 use codex_login::token_data::TokenData;
@@ -135,7 +136,8 @@ pub(super) async fn process_account(
     let Some(mut lease) = store.try_acquire_reset_mutation_lease(account_id)? else {
         return Ok(());
     };
-    let phase = lease.state()?.phase;
+    let state = lease.state()?;
+    let phase = state.phase;
     if matches!(phase, Some(ResetAttemptPhase::ManualRedeeming { .. }))
         || (phase.is_none() && !fresh_redemption.allowed())
     {
@@ -144,7 +146,10 @@ pub(super) async fn process_account(
     let account = load_reset_account(config, store, account_id).await?;
     match phase {
         Some(ResetAttemptPhase::ManualRedeeming { .. }) => Ok(()),
-        Some(ResetAttemptPhase::ActivatingWeekly) => account.recover(&mut lease).await,
+        Some(ResetAttemptPhase::ActivatingWeekly) => {
+            let usage = account.client.get_rate_limits_with_reset_credits().await?;
+            account.recover_usage(&mut lease, &usage).await
+        }
         Some(ResetAttemptPhase::Redeeming {
             credit_id: id,
             redeem_request_id: request_id,
@@ -170,36 +175,64 @@ pub(super) async fn process_account(
             if may_spend && select_credit(&credits, &usage, current, now).is_none() {
                 return Ok(());
             }
-            account.redeem(&mut lease, &id, &request_id).await
+            account
+                .redeem(&mut lease, &id, &request_id, /*weekly_before*/ None)
+                .await?;
+            Ok(())
         }
         None => {
-            let usage = account.client.get_rate_limits_with_reset_credits().await?;
-            let credits = account.client.list_rate_limit_reset_credits().await?;
-            let now = Utc::now().timestamp();
+            let mut usage = account.client.get_rate_limits_with_reset_credits().await?;
+            let mut credits = account.client.list_rate_limit_reset_credits().await?;
+            let completed = state.previous.iter().chain(state.completion.as_ref());
+            credits.credits.retain(|credit| {
+                let request = account_id.reset_request_id(&credit.id);
+                !completed.clone().any(|receipt| receipt.id == request)
+            });
             let Some(cached) = *settings else {
                 return Ok(());
             };
-            if select_credit(&credits, &usage, cached, now).is_none() {
+            if select_credit(&credits, &usage, cached, Utc::now().timestamp()).is_none() {
                 return Ok(());
             }
-            // Reconcile once at the spending boundary, after the network reads.
-            *settings = verification.read(&config.config_layer_stack)?;
-            let Some(current) = *settings else {
-                return Ok(());
-            };
-            let Some(credit_id) = select_credit(&credits, &usage, current, now) else {
-                return Ok(());
-            };
-            let ResetAttemptPhase::Redeeming {
-                credit_id,
-                redeem_request_id,
-            } = lease.load_or_begin(&credit_id)?
-            else {
-                anyhow::bail!("fresh reset attempt unexpectedly entered weekly activation");
-            };
-            account
-                .redeem(&mut lease, &credit_id, &redeem_request_id)
-                .await
+            // Walk one listing, consuming each exact ID at most once. Exhaustion
+            // justifies one request. Only expiry can justify another in this scan.
+            let mut first = true;
+            while !credits.credits.is_empty() {
+                *settings = verification.read(&config.config_layer_stack)?;
+                let Some(mut current) = *settings else { break };
+                if !first {
+                    current.weekly_exhausted_min_wait_hours = None;
+                }
+                let Some(id) = select_credit(&credits, &usage, current, Utc::now().timestamp())
+                else {
+                    break;
+                };
+                current_account_home(store, account_id)?;
+                let ResetAttemptPhase::Redeeming {
+                    credit_id,
+                    redeem_request_id,
+                } = lease.load_or_begin(&id)?
+                else {
+                    anyhow::bail!("fresh reset attempt unexpectedly entered weekly activation");
+                };
+                credits.credits.retain(|credit| credit.id != id);
+                first = false;
+                if let Some(after) = account
+                    .redeem(
+                        &mut lease,
+                        &credit_id,
+                        &redeem_request_id,
+                        weekly_remaining(&usage),
+                    )
+                    .await?
+                {
+                    usage = after;
+                }
+                if lease.state()?.phase.is_some() {
+                    break;
+                }
+            }
+            Ok(())
         }
     }
 }
@@ -318,7 +351,8 @@ impl ResetAccount<'_> {
         lease: &mut ResetMutationLease,
         credit_id: &str,
         request_id: &str,
-    ) -> Result<()> {
+        weekly_before: Option<u8>,
+    ) -> Result<Option<RateLimitsWithResetCredits>> {
         let response = self
             .client
             .consume_rate_limit_reset_credit_by_id(request_id, credit_id)
@@ -330,10 +364,20 @@ impl ResetAccount<'_> {
                     lease.confirm_redeemed(
                         request_id,
                         Utc::now().timestamp_nanos_opt().unwrap_or(i64::MAX),
+                        if response.code == ConsumeRateLimitResetCreditCode::Reset {
+                            weekly_before
+                        } else {
+                            None
+                        },
                     )?,
                     "reset attempt changed while its mutation lease was held"
                 );
-                self.recover(lease).await
+                let usage = self.client.get_rate_limits_with_reset_credits().await?;
+                if let Some(remaining) = weekly_remaining(&usage) {
+                    lease.record_weekly_after(remaining)?;
+                }
+                self.recover_usage(lease, &usage).await?;
+                Ok(Some(usage))
             }
             ConsumeRateLimitResetCreditCode::NothingToReset
             | ConsumeRateLimitResetCreditCode::NoCredit => {
@@ -341,14 +385,17 @@ impl ResetAccount<'_> {
                     lease.clear_redeeming(request_id)?,
                     "reset attempt changed while its mutation lease was held"
                 );
-                Ok(())
+                Ok(None)
             }
         }
     }
 
-    async fn recover(&self, lease: &mut ResetMutationLease) -> Result<()> {
-        let usage = self.client.get_rate_limits_with_reset_credits().await?;
-        match exact_weekly(&usage).map(|(_, window)| window) {
+    async fn recover_usage(
+        &self,
+        lease: &mut ResetMutationLease,
+        usage: &RateLimitsWithResetCredits,
+    ) -> Result<()> {
+        match exact_weekly(usage).map(|(_, window)| window) {
             Some(window) if window.used_percent == 0.0 => {
                 self.store
                     .record_usage_limit_resets_at(self.id, Utc::now().timestamp())?;
@@ -462,6 +509,11 @@ fn exact_weekly(
     }
     (window.used_percent.is_finite() && window.used_percent >= 0.0).then_some((snapshot, window))
 }
+fn weekly_remaining(usage: &RateLimitsWithResetCredits) -> Option<u8> {
+    let (_, window) = exact_weekly(usage)?;
+    (window.used_percent <= 100.0).then(|| 100 - window.used_percent as u8)
+}
+
 pub(super) struct CompletionNotices {
     started_at: i64,
     seen: HashMap<AccountId, String>,
@@ -501,22 +553,37 @@ impl CompletionNotices {
                     completed_at: completion.completed_at,
                 });
             }
-            if self.seen.get(&profile.id) == Some(&completion.id) {
-                continue;
-            }
-            self.seen.insert(profile.id.clone(), completion.id);
-            if completion.completed_at >= self.started_at {
-                tx.send(AppEvent::InsertHistoryCell(Box::new(notice_cell(
-                    &profile.label,
-                ))));
+            let mut receipts = state.previous;
+            receipts.push(completion);
+            let start = self
+                .seen
+                .get(&profile.id)
+                .and_then(|id| receipts.iter().rposition(|item| &item.id == id))
+                .map_or(0, |index| index + 1);
+            for receipt in &receipts[start..] {
+                if receipt.completed_at >= self.started_at && !receipt.manual {
+                    tx.send(AppEvent::InsertHistoryCell(Box::new(notice_cell(
+                        &profile.label,
+                        receipt,
+                    ))));
+                    self.seen.insert(profile.id.clone(), receipt.id.clone());
+                }
             }
         }
     }
 }
 
-fn notice_cell(label: &str) -> impl history_cell::HistoryCell + use<> {
+fn notice_cell(label: &str, receipt: &ResetCompletion) -> impl history_cell::HistoryCell + use<> {
+    let at = DateTime::from_timestamp_nanos(receipt.completed_at);
+    let time = at.format("%Y-%m-%d %H:%M:%S UTC");
+    let allowance = match (receipt.weekly_before, receipt.weekly_after) {
+        (Some(before), Some(after)) => format!("{before}% → {after}% remaining"),
+        (None, Some(after)) => format!("{after}% remaining after (before unavailable)"),
+        (Some(before), None) => format!("{before}% remaining before (after unavailable)"),
+        (None, None) => "remaining unavailable".to_string(),
+    };
     history_cell::new_info_event(
-        format!("Codex++ auto-redeemed a usage reset for {label}."),
+        format!("Codex++ auto usage reset confirmed for {label} ({time}) · weekly {allowance}"),
         /*hint*/ None,
     )
 }
