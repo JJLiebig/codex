@@ -254,7 +254,7 @@ fn lost_handoff_reply_recovers_theme_updates_before_editor_retry() -> Result<()>
 
 #[test]
 fn suspend_timeout_preserves_the_draft_and_retries_the_marker_on_exit() -> Result<()> {
-    verify_timeout_and_exit(b"\x1b[122;5u", "Press Ctrl+Z to retry")
+    verify_timeout_and_exit(b"\x1b[122;5u\x1b[122;5u", "Press Ctrl+Z twice to retry")
 }
 
 #[test]
@@ -274,13 +274,13 @@ fn verify_timeout_and_exit(shortcut: &[u8], message: &str) -> Result<()> {
     terminal.write_input(b"!")?;
     terminal.wait_for_screen(message)?;
     terminal.wait_for_screen("λ edited!")?;
-    if shortcut == b"\x1b[122;5u" {
+    if shortcut == b"\x1b[122;5u\x1b[122;5u" {
         let screen = terminal.screen_contents();
         let line = screen
             .lines()
             .find(|line| line.contains(message))
             .context("missing suspend feedback")?;
-        insta::assert_snapshot!(line.trim(), @"■ Press Ctrl+Z to retry. Timed out waiting for terminal color reports.");
+        insta::assert_snapshot!(line.trim(), @"■ Press Ctrl+Z twice to retry. Timed out waiting for terminal color reports.");
     }
 
     // Clear the draft with Ctrl+U so Ctrl+D quits even while MCP servers are starting.

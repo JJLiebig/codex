@@ -1847,6 +1847,10 @@ impl Tui {
             terminal.draw_with_size(screen_size, &mut self.retained_images, |frame| {
                 draw_fn(frame);
                 self.shortcut_hud_area = self.shortcut_hud.as_ref().map(|hud| hud.paint(frame));
+                #[cfg(unix)]
+                self.suspend_context
+                    .confirmation
+                    .paint(frame, &self.frame_requester);
             })
         })??;
         Ok(())
@@ -1989,6 +1993,10 @@ impl Tui {
             terminal.draw_with_size(screen_size, &mut self.retained_images, |frame| {
                 draw_fn(frame);
                 self.shortcut_hud_area = hud.as_ref().map(|hud| hud.paint(frame));
+                #[cfg(unix)]
+                self.suspend_context
+                    .confirmation
+                    .paint(frame, &self.frame_requester);
             })
         })??;
         Ok(())

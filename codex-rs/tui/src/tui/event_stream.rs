@@ -37,6 +37,8 @@ use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
 
 use super::TuiEvent;
 #[cfg(unix)]
+use super::codex_plus_plus::suspend::Action as SuspendAction;
+#[cfg(unix)]
 use super::palette_source::PaletteSource;
 use super::size_monitor::SizeMonitor;
 
@@ -232,7 +234,7 @@ impl EventBroker {
 #[cfg(unix)]
 impl EventBroker {
     pub(crate) const SUSPEND_TIMEOUT_MESSAGE: &'static str =
-        "Press Ctrl+Z to retry. Timed out waiting for terminal color reports.";
+        "Press Ctrl+Z twice to retry. Timed out waiting for terminal color reports.";
 
     pub(crate) fn take_suspend_timeout_message(&self) -> Option<&'static str> {
         self.suspend_handoff_timed_out
@@ -466,33 +468,40 @@ impl<S: EventSource + Default + Unpin> TuiEventStream<S> {
 
     /// Map a crossterm event to a [`TuiEvent`], preserving mouse coordinates and modifiers.
     fn map_crossterm_event(&mut self, event: Event) -> Option<TuiEvent> {
-        match event {
-            Event::Key(key_event) => {
-                #[cfg(unix)]
-                if crate::tui::job_control::SUSPEND_KEY.is_press(key_event) {
-                    let handoff = self.broker.pause_for_handoff();
-                    self.broker.suspend_handoff_timed_out.store(
-                        handoff
-                            .as_ref()
-                            .is_err_and(|err| err.kind() == std::io::ErrorKind::TimedOut),
-                        Ordering::Relaxed,
+        #[cfg(unix)]
+        match self
+            .suspend_context
+            .confirmation
+            .observe(&event, std::time::Instant::now())
+        {
+            SuspendAction::Forward => {}
+            SuspendAction::Ignore => return None,
+            SuspendAction::Hint => return Some(TuiEvent::Draw),
+            SuspendAction::Suspend => {
+                let handoff = self.broker.pause_for_handoff();
+                self.broker.suspend_handoff_timed_out.store(
+                    handoff
+                        .as_ref()
+                        .is_err_and(|err| err.kind() == std::io::ErrorKind::TimedOut),
+                    Ordering::Relaxed,
+                );
+                let suspend_result = handoff.and_then(|()| {
+                    self.suspend_context
+                        .suspend(&self.alt_screen_active, &mut self.dialog_status)
+                });
+                self.broker.resume_events();
+                if let Err(err) = suspend_result {
+                    tracing::warn!(
+                        event = "tui_suspend_failed",
+                        error = %err,
+                        "failed to suspend TUI process"
                     );
-                    let suspend_result = handoff.and_then(|()| {
-                        self.suspend_context
-                            .suspend(&self.alt_screen_active, &mut self.dialog_status)
-                    });
-                    self.broker.resume_events();
-                    if let Err(err) = suspend_result {
-                        tracing::warn!(
-                            event = "tui_suspend_failed",
-                            error = %err,
-                            "failed to suspend TUI process"
-                        );
-                    }
-                    return Some(TuiEvent::Resume);
                 }
-                Some(TuiEvent::Key(key_event))
+                return Some(TuiEvent::Resume);
             }
+        }
+        match event {
+            Event::Key(key_event) => Some(TuiEvent::Key(key_event)),
             Event::Resize(width, height) => {
                 let size = ratatui::layout::Size { width, height };
                 if let Some(monitor) = &self.broker.size_monitor {
