@@ -146,99 +146,100 @@ pub(super) async fn process_account(
     }
     let account = load_reset_account(config, store, account_id).await?;
     let mut usage = account.usage().await?;
-    match phase {
-        Some(ResetAttemptPhase::ManualRedeeming { .. }) => return Ok(()),
-        Some(ResetAttemptPhase::Redeeming {
-            credit_id: id,
-            redeem_request_id: request_id,
-        }) => {
-            let mut credits = account.client.list_rate_limit_reset_credits().await?;
-            credits.credits.retain(|credit| credit.id == id);
-            let now = Utc::now().timestamp();
-            *settings = verification.read(&config.config_layer_stack)?;
-            let Some(current) = *settings else {
-                return Ok(());
-            };
-            // An ambiguous UUID can still spend an available credit. Terminal credits
-            // keep their existing replay path so the receipt can be reconciled.
-            let may_spend = credits.credits.iter().any(|credit| {
-                credit.status == "available"
-                    && credit
-                        .expires_at
-                        .as_deref()
-                        .and_then(|expiry| DateTime::parse_from_rfc3339(expiry).ok())
-                        .is_none_or(|expiry| expiry.timestamp() > now)
-            });
-            if may_spend && select_credit(&credits, &usage, current, now).is_none() {
-                return Ok(());
+    let activating = phase == Some(ResetAttemptPhase::ActivatingWeekly);
+    if activating && !fresh_redemption.allowed() {
+        return account.recover_usage(&mut lease, &usage).await;
+    }
+    let mut exhaustion_allowed = phase.is_none();
+    let mut credits = match account.client.list_rate_limit_reset_credits().await {
+        Ok(credits) => credits,
+        Err(err) => {
+            if activating {
+                account.recover_usage(&mut lease, &usage).await?;
             }
+            return Err(err);
+        }
+    };
+    if let Some(ResetAttemptPhase::Redeeming {
+        credit_id: id,
+        redeem_request_id: request_id,
+    }) = phase
+    {
+        // Reconcile the exact pending request first. Only a definitive outcome
+        // permits a distinct expiring credit to start its own request below.
+        let mut pinned = credits.clone();
+        pinned.credits.retain(|credit| credit.id == id);
+        credits.credits.retain(|credit| credit.id != id);
+        let now = Utc::now().timestamp();
+        *settings = verification.read(&config.config_layer_stack)?;
+        let Some(current) = *settings else {
+            return Ok(());
+        };
+        // An ambiguous UUID can still spend an available credit. Terminal credits
+        // keep their existing replay path so the receipt can be reconciled.
+        let may_spend = pinned.credits.iter().any(|credit| {
+            credit.status == "available"
+                && credit
+                    .expires_at
+                    .as_deref()
+                    .and_then(|expiry| DateTime::parse_from_rfc3339(expiry).ok())
+                    .is_none_or(|expiry| expiry.timestamp() > now)
+        });
+        if may_spend && select_credit(&pinned, &usage, current, now).is_none() {
+            return Ok(());
+        }
+        account
+            .redeem(
+                &mut lease,
+                &id,
+                &request_id,
+                /*weekly_before*/ None,
+                &mut usage,
+            )
+            .await?;
+    }
+    if fresh_redemption.allowed() {
+        let completed = state.previous.iter().chain(state.completion.as_ref());
+        credits.credits.retain(|credit| {
+            let request = account_id.reset_request_id(&credit.id);
+            !completed.clone().any(|receipt| receipt.id == request)
+        });
+        // Walk one listing, consuming each exact ID at most once. Exhaustion
+        // justifies one request. Only expiry can justify another in this scan.
+        while let Some(mut cached) = *settings {
+            if !exhaustion_allowed {
+                cached.weekly_exhausted_min_wait_hours = None;
+            }
+            if select_credit(&credits, &usage, cached, Utc::now().timestamp()).is_none() {
+                break;
+            }
+            *settings = verification.read(&config.config_layer_stack)?;
+            let Some(mut current) = *settings else { break };
+            if !exhaustion_allowed {
+                current.weekly_exhausted_min_wait_hours = None;
+            }
+            let Some(id) = select_credit(&credits, &usage, current, Utc::now().timestamp()) else {
+                break;
+            };
+            current_account_home(store, account_id)?;
+            let ResetAttemptPhase::Redeeming {
+                credit_id,
+                redeem_request_id,
+            } = lease.load_or_begin(&id)?
+            else {
+                anyhow::bail!("fresh reset attempt unexpectedly entered weekly activation");
+            };
+            credits.credits.retain(|credit| credit.id != id);
+            exhaustion_allowed = false;
             account
                 .redeem(
                     &mut lease,
-                    &id,
-                    &request_id,
-                    /*weekly_before*/ None,
+                    &credit_id,
+                    &redeem_request_id,
+                    weekly_remaining(&usage),
                     &mut usage,
                 )
                 .await?;
-        }
-        Some(ResetAttemptPhase::ActivatingWeekly) | None => {
-            if !fresh_redemption.allowed() {
-                return account.recover_usage(&mut lease, &usage).await;
-            }
-            let mut exhaustion_allowed = phase.is_none();
-            let mut credits = match account.client.list_rate_limit_reset_credits().await {
-                Ok(credits) => credits,
-                Err(err) => {
-                    if phase.is_some() {
-                        account.recover_usage(&mut lease, &usage).await?;
-                    }
-                    return Err(err);
-                }
-            };
-            let completed = state.previous.iter().chain(state.completion.as_ref());
-            credits.credits.retain(|credit| {
-                let request = account_id.reset_request_id(&credit.id);
-                !completed.clone().any(|receipt| receipt.id == request)
-            });
-            // Walk one listing, consuming each exact ID at most once. Exhaustion
-            // justifies one request. Only expiry can justify another in this scan.
-            while let Some(mut cached) = *settings {
-                if !exhaustion_allowed {
-                    cached.weekly_exhausted_min_wait_hours = None;
-                }
-                if select_credit(&credits, &usage, cached, Utc::now().timestamp()).is_none() {
-                    break;
-                }
-                *settings = verification.read(&config.config_layer_stack)?;
-                let Some(mut current) = *settings else { break };
-                if !exhaustion_allowed {
-                    current.weekly_exhausted_min_wait_hours = None;
-                }
-                let Some(id) = select_credit(&credits, &usage, current, Utc::now().timestamp())
-                else {
-                    break;
-                };
-                current_account_home(store, account_id)?;
-                let ResetAttemptPhase::Redeeming {
-                    credit_id,
-                    redeem_request_id,
-                } = lease.load_or_begin(&id)?
-                else {
-                    anyhow::bail!("fresh reset attempt unexpectedly entered weekly activation");
-                };
-                credits.credits.retain(|credit| credit.id != id);
-                exhaustion_allowed = false;
-                account
-                    .redeem(
-                        &mut lease,
-                        &credit_id,
-                        &redeem_request_id,
-                        weekly_remaining(&usage),
-                        &mut usage,
-                    )
-                    .await?;
-            }
         }
     }
     // One activation suffices for the final unused window. Deferring the ping

@@ -528,6 +528,15 @@ async fn live_settings_are_checked_once_before_spending_and_cached() {
             .expect(consumes)
             .mount(&server)
             .await;
+        if code == "already_redeemed" || code == "no_credit" {
+            Mock::given(path("/api/codex/rate-limit-reset-credits/consume"))
+                .and(body_partial_json(serde_json::json!({
+                    "credit_id": "other-credit", "redeem_request_id": id.reset_request_id("other-credit"),
+                })))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"code":"no_credit"})))
+                .expect(1)
+                .mount(&server).await;
+        }
         let mut cached = super::settings(&config.config_layer_stack);
         let verification = if name == "failed verification retained exhaustion only" {
             ResetVerification::Retained(Some(AutoRedeemResets {
