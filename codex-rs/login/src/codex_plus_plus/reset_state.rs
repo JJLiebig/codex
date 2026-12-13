@@ -3,9 +3,10 @@ use super::AccountStore;
 use super::replace_file;
 use crate::CodexAuth;
 use crate::account_lease::AccountLease;
-use rand::RngCore as _;
 use serde::Deserialize;
 use serde::Serialize;
+use sha2::Digest;
+use sha2::Sha256;
 use std::fs::File;
 use std::io;
 use std::io::Read;
@@ -178,9 +179,16 @@ impl ResetMutationLease {
         if let Some(phase) = state.phase {
             return Ok(phase);
         }
+        // AccountStore::account_home names the directory by stable AccountId.
+        let account_id = self
+            .state_path
+            .parent()
+            .and_then(Path::file_name)
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| invalid_state("missing reset account id"))?;
         let phase = ResetAttemptPhase::Redeeming {
             credit_id: credit_id.to_string(),
-            redeem_request_id: fresh_request_id(),
+            redeem_request_id: reset_request_id(account_id, credit_id),
         };
         state.phase = Some(phase.clone());
         write_state(&self.state_path, &state)?;
@@ -242,14 +250,19 @@ impl ResetMutationLease {
     }
 }
 
-fn fresh_request_id() -> String {
+fn reset_request_id(account_id: &str, credit_id: &str) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut bytes = [0_u8; 16];
-    rand::rng().fill_bytes(&mut bytes);
-    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    // UUIDv8. Keep this encoding stable across clients and upgrades.
+    let mut bytes = Sha256::new()
+        .chain_update(b"codex++/reset/v1\0")
+        .chain_update(account_id)
+        .chain_update(b"\0")
+        .chain_update(credit_id)
+        .finalize();
+    bytes[6] = (bytes[6] & 0x0f) | 0x80;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
     let mut id = String::with_capacity(36);
-    for (index, byte) in bytes.into_iter().enumerate() {
+    for (index, byte) in bytes.into_iter().take(16).enumerate() {
         if matches!(index, 4 | 6 | 8 | 10) {
             id.push('-');
         }

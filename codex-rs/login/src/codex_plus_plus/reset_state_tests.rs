@@ -51,7 +51,47 @@ fn reset_mutation_lease_excludes_and_releases() {
 }
 
 #[test]
-fn ambiguous_attempt_replays_and_definite_noop_gets_a_fresh_uuid() {
+fn independent_homes_agree_only_for_the_same_account_and_credit() {
+    let (_home, store, account_id) = test_store();
+    let (_other_home, other, _) = test_store();
+    let mut lease = store.acquire_reset_mutation_lease(&account_id).unwrap();
+    let first = lease.load_or_begin("credit-a").unwrap();
+    let request = redeeming(&first).1;
+    assert_eq!(request, "f83781eb-164e-8a87-90ab-e496db967b94");
+    let mut independent = other
+        .try_acquire_reset_mutation_lease(&account_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(independent.load_or_begin("credit-a").unwrap(), first);
+    assert!(lease.clear_redeeming(request).unwrap());
+    assert_ne!(
+        redeeming(&lease.load_or_begin("credit-A").unwrap()).1,
+        request
+    );
+    let mut different = other
+        .acquire_reset_mutation_lease(&AccountId("acct_other".into()))
+        .unwrap();
+    assert_ne!(
+        redeeming(&different.load_or_begin("credit-a").unwrap()).1,
+        request
+    );
+}
+
+#[test]
+fn pending_legacy_uuid_and_credit_survive_upgrade() {
+    let (_home, store, account_id) = test_store();
+    let mut lease = store.acquire_reset_mutation_lease(&account_id).unwrap();
+    let legacy = br#"{"version":1,"phase":{"type":"redeeming","credit_id":"credit-a","redeem_request_id":"78662595-8ace-4290-80f2-beb58abf0a37"},"completion":null}"#;
+    std::fs::write(&lease.state_path, legacy).unwrap();
+    assert_eq!(
+        redeeming(&lease.load_or_begin("credit-b").unwrap()),
+        ("credit-a", "78662595-8ace-4290-80f2-beb58abf0a37")
+    );
+    assert_eq!(std::fs::read(&lease.state_path).unwrap(), legacy);
+}
+
+#[test]
+fn ambiguous_attempt_replays_and_definite_noop_reuses_the_same_uuid() {
     let (_home, store, account_id) = test_store();
     let mut lease = store.acquire_reset_mutation_lease(&account_id).unwrap();
     let first = lease.load_or_begin("credit-a").unwrap();
@@ -62,8 +102,7 @@ fn ambiguous_attempt_replays_and_definite_noop_gets_a_fresh_uuid() {
     assert_eq!(lease.load_or_begin("credit-b").unwrap(), first);
     assert!(!lease.clear_redeeming("wrong-request").unwrap());
     assert!(lease.clear_redeeming(first_request).unwrap());
-    let fresh = lease.load_or_begin("credit-a").unwrap();
-    assert_ne!(redeeming(&fresh).1, first_request);
+    assert_eq!(lease.load_or_begin("credit-a").unwrap(), first);
 }
 
 #[test]
