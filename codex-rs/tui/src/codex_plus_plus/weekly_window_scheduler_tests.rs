@@ -72,7 +72,7 @@ async fn schedule_scans_on_time_and_observes_disable_until_dropped() {
                         release.notified().await;
                         drained.store(true, Ordering::Relaxed);
                     }
-                    (settings, SCAN_INTERVAL)
+                    (settings, Some(SCAN_INTERVAL))
                 }
             },
             receiver,
@@ -117,7 +117,7 @@ async fn reconciled_settings_survive_ticks_and_an_explicit_save_can_enable_again
         _task: tokio::spawn(run_schedule(
             move |settings, _, _| {
                 task_observed.lock().unwrap().push(settings.auto_redeem);
-                async { (SchedulerSettings::default(), SCAN_INTERVAL) }
+                async { (SchedulerSettings::default(), Some(SCAN_INTERVAL)) }
             },
             receiver,
         )),
@@ -245,15 +245,37 @@ async fn staggered_terminals_share_reset_deadline_and_take_over_for_all_imports(
                 .set_automation_enabled(&profile.id, /*automation_enabled*/ false)
                 .unwrap()
         );
+        let reads = AtomicUsize::new(0);
         Mock::given(path("/api/codex/rate-limit-reset-credits"))
             .and(header("chatgpt-account-id", id))
-            .respond_with(
-                ResponseTemplate::new(200).set_body_json(json!({"available_count":0,"credits":[]})),
-            )
+            .respond_with(move |_: &wiremock::Request| {
+                let credits = if id == "other" && reads.fetch_add(1, Ordering::Relaxed) == 1 {
+                    vec![json!({
+                        "id":"new-credit", "reset_type":"codex_rate_limits", "status":"available",
+                        "granted_at":"2026-01-01T00:00:00Z",
+                        "expires_at": (Utc::now() + chrono::Duration::minutes(20)).to_rfc3339(),
+                    })]
+                } else {
+                    Vec::new()
+                };
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"available_count":credits.len(),"credits":credits}))
+            })
             .expect(2)
             .mount(&server)
             .await;
     }
+    Mock::given(path("/api/codex/rate-limit-reset-credits/consume"))
+        .and(header("chatgpt-account-id", "other"))
+        .and(wiremock::matchers::body_partial_json(
+            json!({"credit_id":"new-credit"}),
+        ))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"code":"no_credit","windows_reset":0})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
     Mock::given(path("/api/codex/usage"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "plan_type":"pro",
@@ -290,18 +312,113 @@ async fn staggered_terminals_share_reset_deadline_and_take_over_for_all_imports(
     let unsupported = Err(WeeklyWindowPingOutcome::UnsupportedRouting);
     assert_eq!(
         terminal(0, settings, unsupported).await,
-        (settings, SCAN_INTERVAL)
+        (settings, Some(SCAN_INTERVAL))
     );
     let supported = |now_ms| terminal(now_ms, settings, Ok(()));
-    assert_eq!(supported(0).await, (settings, SCAN_INTERVAL));
+    assert_eq!(supported(0).await, (settings, Some(SCAN_INTERVAL)));
     assert_eq!(
         supported(120_000).await,
-        (settings, Duration::from_secs(180))
+        (settings, Some(Duration::from_secs(180)))
     );
     assert_eq!(server.received_requests().await.unwrap().len(), 4);
     let owner = store.try_acquire_weekly_window_scan().unwrap().unwrap();
-    assert!(supported(300_000).await.1 < SCAN_INTERVAL);
+    assert_eq!(supported(300_000).await, (settings, None));
     drop(owner);
-    assert_eq!(supported(301_000).await, (settings, SCAN_INTERVAL));
+    let stale = SchedulerSettings {
+        weekly: false,
+        auto_redeem: Some(AutoRedeemResets {
+            before_expiry_minutes: None,
+            weekly_exhausted_min_wait_hours: std::num::NonZeroU64::new(72),
+        }),
+    };
+    assert_eq!(
+        terminal(301_000, stale, Ok(())).await,
+        (settings, Some(SCAN_INTERVAL))
+    );
     server.verify().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn explicit_save_survives_a_busy_lease() {
+    let (state, control) = watch::channel(SchedulerSettings::default());
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(run_schedule(
+        move |settings, _, trigger| {
+            tx.send(trigger).unwrap();
+            async move {
+                (
+                    settings,
+                    settings.auto_redeem.is_none().then_some(SCAN_INTERVAL),
+                )
+            }
+        },
+        control,
+    ));
+    assert_eq!(rx.recv().await, Some(Trigger::Routine));
+    state.send_replace(SchedulerSettings {
+        weekly: false,
+        auto_redeem: Some(AutoRedeemResets::default()),
+    });
+    assert_eq!(rx.recv().await, Some(Trigger::SettingsChanged));
+    assert_eq!(rx.recv().await, Some(Trigger::SettingsChanged));
+}
+
+#[tokio::test]
+async fn weekly_follower_imports_status_and_distinct_policies_share_a_deadline() {
+    let home = tempfile::tempdir().unwrap();
+    let config = crate::legacy_core::config::ConfigBuilder::default()
+        .codex_home(home.path().into())
+        .build()
+        .await
+        .unwrap();
+    let id = serde_json::from_str("\"acct_example\"").unwrap();
+    let statuses = HashMap::from([(id, WeeklyWindowStatus::Waiting(Some(80)))]);
+    let mut schedule = Schedule {
+        weekly: Some(0),
+        statuses: statuses.clone(),
+        ..Schedule::default()
+    };
+    schedule.save(&home.path().join("weekly-window-scan.json"));
+    let settings = SchedulerSettings {
+        weekly: true,
+        auto_redeem: None,
+    };
+    let (_state, control) = watch::channel(settings);
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let sink = Arc::default();
+    let context = |now_ms| ScanContext {
+        config: config.clone(),
+        now_ms,
+        preflight: Ok(()),
+        trigger: Trigger::Routine,
+    };
+    scan(
+        context(10),
+        settings,
+        control,
+        Arc::clone(&sink),
+        Arc::new(Mutex::new(auto_redeem_resets::CompletionNotices::new())),
+        AppEventSender::new(tx),
+    )
+    .await;
+    assert_eq!(*sink.lock().unwrap(), statuses);
+    let base = SchedulerSettings {
+        weekly: true,
+        auto_redeem: Some(AutoRedeemResets::default()),
+    };
+    let profile = SchedulerSettings {
+        weekly: true,
+        auto_redeem: Some(AutoRedeemResets {
+            before_expiry_minutes: None,
+            weekly_exhausted_min_wait_hours: std::num::NonZeroU64::new(72),
+        }),
+    };
+    let plan = schedule.plan(base, &context(0));
+    assert!(plan.resets && !plan.weekly);
+    let plan = schedule.plan(profile, &context(120_000));
+    assert!(plan.resets);
+    assert_eq!(plan.next, Duration::from_secs(180));
+    for selection in [base, profile] {
+        assert!(!schedule.plan(selection, &context(121_000)).resets);
+    }
 }

@@ -73,7 +73,7 @@ fn user_settings(value: Option<toml::Value>) -> Option<AutoRedeemResets> {
         .then_some(settings)
 }
 
-fn read_settings(config: &ConfigLayerStack) -> Result<Option<AutoRedeemResets>> {
+pub(super) fn read_settings(config: &ConfigLayerStack) -> Result<Option<AutoRedeemResets>> {
     let mut selection = None;
     for layer in config.layers_low_to_high() {
         let ConfigLayerSource::User { file, .. } = &layer.name else {
