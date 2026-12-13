@@ -509,6 +509,7 @@ async fn explicit_save_survives_a_busy_lease() {
 #[tokio::test]
 async fn weekly_follower_imports_status_and_distinct_policies_share_a_deadline() {
     let home = tempfile::tempdir().unwrap();
+    std::fs::write(home.path().join("config.toml"), "[auto_redeem_resets]\n").unwrap();
     let config = crate::legacy_core::config::ConfigBuilder::default()
         .codex_home(home.path().into())
         .build()
@@ -576,7 +577,10 @@ async fn weekly_follower_imports_status_and_distinct_policies_share_a_deadline()
         tokio::time::advance(Duration::from_secs(1)).await;
     }
     drop(owner);
-    follower(2000).await;
+    assert_eq!(
+        follower(2000).await,
+        (settings, Some(Duration::from_secs(298)))
+    );
     assert!(matches!(
         events.try_recv(),
         Ok(crate::app_event::AppEvent::UsageResetCompleted { .. })
