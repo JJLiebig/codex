@@ -40,6 +40,7 @@ pub const SUSPEND_KEY: key_hint::KeyBinding = key_hint::ctrl(KeyCode::Char('z'))
 /// and moved into the boxed `'static` event stream without borrowing `self`.
 #[derive(Clone)]
 pub struct SuspendContext {
+    pub(super) confirmation: super::codex_plus_plus::suspend::Confirmation,
     /// Resume intent captured at suspend time; cleared once applied after resume.
     resume_pending: Arc<Mutex<Option<ResumeAction>>>,
     /// Inline viewport cursor row used to place the cursor before yielding during suspend.
@@ -49,6 +50,7 @@ pub struct SuspendContext {
 impl SuspendContext {
     pub(crate) fn new() -> Self {
         Self {
+            confirmation: Default::default(),
             resume_pending: Arc::new(Mutex::new(None)),
             suspend_cursor_y: Arc::new(AtomicU16::new(0)),
         }
@@ -254,6 +256,10 @@ fn suspend_process() -> Result<()> {
     } else if unblock_result != 0 {
         Err(std::io::Error::from_raw_os_error(unblock_result))
     } else if unsafe {
+        let _ = execute!(
+            stdout(),
+            crossterm::style::Print(super::codex_plus_plus::suspend::NOTICE)
+        );
         JOB_RESUMED.store(false, Ordering::Relaxed);
         libc::kill(/*pid*/ 0, libc::SIGTSTP)
     } == 0

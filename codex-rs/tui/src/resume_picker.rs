@@ -5362,7 +5362,7 @@ mod tests {
             let line = search_line(&state, frame.area().width);
             frame.render_widget_ref(&line, frame.area());
             terminal.flush().expect("flush");
-            assert_snapshot!(terminal.backend().to_string(), @"Press Ctrl+Z to retry. Timed out waiting for terminal color reports.");
+            assert_snapshot!(terminal.backend().to_string(), @"Press Ctrl+Z twice to retry. Timed out waiting for terminal color reports.");
         }
     }
 

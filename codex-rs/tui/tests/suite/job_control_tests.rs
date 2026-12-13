@@ -65,7 +65,7 @@ try:
     # Like zsh, hand the terminal to the running job without another SIGCONT.
     os.write(1, b"<fg>")
     os.tcsetpgrp(0, job)
-    # The terminal notifies us when the resumed TUI requests the cursor position.
+    # The terminal notifies us when the resumed TUI redraws the draft.
     signal.sigwait({signal.SIGUSR1})
     modes = termios.tcgetattr(0)
     assert not modes[3] & (termios.ICANON | termios.ECHO | termios.ISIG), modes
@@ -102,18 +102,43 @@ finally:
     // The /status palette can appear during startup. The separator only appears
     // once an attached thread has an ID alongside its run state.
     terminal.wait_for_screen(" · Ready")?;
-    terminal.write_input(b"/status")?;
+    terminal.write_input(b"/statu")?;
+    terminal.wait_for_screen("/statu")?;
+    terminal.write_input(b"\x1a")?;
+    terminal.wait_for_screen("Press Ctrl+Z again to suspend.")?;
+    ensure!(terminal.screen_contains("/statu"), "first press lost draft");
+    terminal.write_input(b"s")?;
+    terminal.wait_for_screen("/status")?;
     terminal.wait_for_screen("show current session configuration")?;
     let before_suspend = terminal.output.len();
-    // Use the Ctrl-Z encoding of the keyboard protocol negotiated by this PTY.
-    terminal.write_input(b"\x1b[122;5u")?;
+    let shortcut: &[u8] = if handoff == "fg" {
+        b"\x1b[122;5u"
+    } else {
+        b"\x1a"
+    };
+    terminal.write_input(shortcut)?;
+    terminal.wait_for_screen("Press Ctrl+Z again to suspend.")?;
+    let screen = terminal.screen_contents();
+    let hint = screen
+        .lines()
+        .find(|line| line.contains("again to suspend"))
+        .context("missing hint")?;
+    insta::assert_snapshot!(hint.trim(), @"Press Ctrl+Z again to suspend.");
+    terminal.write_input(shortcut)?;
     terminal.wait_for_screen("<bg>")?;
+    let screen = terminal.screen_contents();
+    let notice = screen
+        .lines()
+        .find(|line| line.contains("Codex suspended"))
+        .context("missing resume instructions")?;
+    insta::assert_snapshot!(notice.trim(), @"Codex suspended. Run fg to resume.");
     // Observe the background interval before allowing the shell to hand off the terminal.
     terminal.read_output(Duration::from_millis(/*millis*/ 200))?;
     let shell_pid = terminal.child.id().try_into()?;
     // SAFETY: the shell is our own unreaped child.
     ensure!(unsafe { libc::kill(shell_pid, libc::SIGUSR1) } == 0);
     let deadline = Instant::now() + STARTUP_TIMEOUT;
+    let mut answered_cursor = false;
     let mut notified = false;
     loop {
         terminal.read_output(Duration::from_millis(/*millis*/ 50))?;
@@ -126,10 +151,19 @@ finally:
             break;
         }
         let output = String::from_utf8_lossy(&terminal.output[before_suspend..]);
-        if !notified
-            && let Some((_, foreground)) = output.split_once("<fg>")
-            && foreground.contains("\x1b[6n")
-        {
+        if !notified && let Some((_, foreground)) = output.split_once("<fg>") {
+            if !answered_cursor && foreground.contains("\x1b[6n") {
+                terminal.write_input(b"\x1b[20;1R")?;
+                answered_cursor = true;
+                continue;
+            }
+            if !foreground.contains("/status") {
+                ensure!(
+                    Instant::now() < deadline,
+                    "missing resumed draft: {foreground:?}"
+                );
+                continue;
+            }
             // SAFETY: the shell is our own unreaped child.
             ensure!(unsafe { libc::kill(shell_pid, libc::SIGUSR1) } == 0);
             notified = true;
