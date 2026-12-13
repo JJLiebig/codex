@@ -15,13 +15,15 @@ use codex_login::WeeklyWindowError;
 use codex_login::WeeklyWindowRetryableError;
 use codex_login::WeeklyWindowUsage;
 use codex_model_provider::WeeklyWindowPingOutcome;
+use codex_protocol::config_types::ForcedLoginMethod;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
-use tokio::time::MissedTickBehavior;
+use tokio::time::Instant;
 
 use crate::account_usage;
 use crate::app_event_sender::AppEventSender;
 use crate::codex_plus_plus::auto_redeem_resets;
+use crate::codex_plus_plus::auto_redeem_resets::ResetVerification;
 use crate::codex_plus_plus::preflight_native_account_maintenance;
 use crate::legacy_core::config::Config;
 
@@ -31,6 +33,7 @@ const MAX_STATUS_ACCOUNTS: usize = 64;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct SchedulerSettings {
+    verification: ResetVerification,
     weekly: bool,
     auto_redeem: Option<AutoRedeemResets>,
 }
@@ -41,7 +44,7 @@ impl SchedulerSettings {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum WeeklyWindowStatus {
     Waiting(Option<u8>),
     Started(Option<u8>),
@@ -59,6 +62,7 @@ pub(crate) struct WeeklyWindowScheduler {
 impl WeeklyWindowScheduler {
     pub(crate) fn spawn(config: Config, app_event_tx: AppEventSender) -> Self {
         let initial = SchedulerSettings {
+            verification: ResetVerification::Verified,
             weekly: config.weekly_usage_window_auto_start == WeeklyUsageWindowAutoStart::Enabled,
             auto_redeem: auto_redeem_resets::settings(&config.config_layer_stack),
         };
@@ -67,9 +71,14 @@ impl WeeklyWindowScheduler {
         let task_statuses = Arc::clone(&statuses);
         let notices = Arc::new(Mutex::new(auto_redeem_resets::CompletionNotices::new()));
         let task = tokio::spawn(run_schedule(
-            move |settings, scan_control| {
+            move |settings, scan_control, trigger| {
                 scan(
-                    config.clone(),
+                    ScanContext {
+                        config: config.clone(),
+                        preflight: preflight_native_account_maintenance(&config),
+                        now_ms: Utc::now().timestamp_millis(),
+                        trigger,
+                    },
                     settings,
                     scan_control,
                     Arc::clone(&task_statuses),
@@ -86,7 +95,12 @@ impl WeeklyWindowScheduler {
         }
     }
 
-    pub(crate) fn set_settings(&self, weekly: bool, auto_redeem: Option<AutoRedeemResets>) {
+    pub(super) fn set_settings(
+        &self,
+        weekly: bool,
+        auto_redeem: Option<AutoRedeemResets>,
+        verification: ResetVerification,
+    ) {
         if !weekly {
             self.statuses
                 .lock()
@@ -94,6 +108,7 @@ impl WeeklyWindowScheduler {
                 .clear();
         }
         let next = SchedulerSettings {
+            verification,
             weekly,
             auto_redeem,
         };
@@ -109,72 +124,236 @@ impl WeeklyWindowScheduler {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Trigger {
+    Routine,
+    SettingsChanged,
+}
+
 async fn run_schedule<F, Fut>(mut scan: F, mut control: watch::Receiver<SchedulerSettings>)
 where
-    F: FnMut(SchedulerSettings, watch::Receiver<SchedulerSettings>) -> Fut,
-    Fut: Future<Output = SchedulerSettings>,
+    F: FnMut(SchedulerSettings, watch::Receiver<SchedulerSettings>, Trigger) -> Fut,
+    Fut: Future<Output = (SchedulerSettings, Option<Duration>)>,
 {
-    let mut interval = tokio::time::interval_at(tokio::time::Instant::now(), SCAN_INTERVAL);
-    interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut next = Instant::now();
+    let mut trigger = Trigger::Routine;
     let mut settings = *control.borrow_and_update();
     loop {
         tokio::select! {
-            _ = interval.tick() => settings = scan(settings, control.clone()).await,
+            _ = tokio::time::sleep_until(next) => {},
             changed = control.changed() => {
                 if changed.is_err() {
                     return;
                 }
                 settings = *control.borrow_and_update();
-                if settings.enabled() {
-                    settings = scan(settings, control.clone()).await;
-                    interval.reset();
+                if !settings.enabled() {
+                    continue;
                 }
+                trigger = Trigger::SettingsChanged;
             }
+        };
+        let start = Instant::now();
+        let (updated, delay) = scan(settings, control.clone(), trigger).await;
+        settings = updated;
+        if let Some(delay) = delay {
+            trigger = Trigger::Routine;
+            next = start + delay;
+        } else {
+            // The lease was busy. Preserve an explicit save across retries.
+            next = start + Duration::from_secs(/*secs*/ 1);
+        }
+    }
+}
+
+struct ScanContext {
+    config: Config,
+    preflight: Result<(), WeeklyWindowPingOutcome>,
+    now_ms: i64,
+    trigger: Trigger,
+}
+
+type Workspaces = Option<Vec<String>>;
+type Statuses = HashMap<AccountId, WeeklyWindowStatus>;
+
+// The scan lease protects both the schedule and the work. Only completed passes
+// advance their own start time, so a dropped scanner leaves the work due.
+#[derive(Default, serde::Deserialize, serde::Serialize)]
+struct Schedule {
+    weekly: Option<i64>,
+    statuses: Vec<(Workspaces, Statuses)>,
+    resets: Option<i64>,
+    policies: Vec<(AutoRedeemResets, Workspaces)>,
+    recovery: Vec<(AutoRedeemResets, Workspaces)>,
+}
+
+struct ScanPlan {
+    weekly: bool,
+    workspaces: Workspaces,
+    resets: bool,
+    next: Duration,
+}
+
+impl Schedule {
+    fn plan(&mut self, settings: SchedulerSettings, context: &ScanContext) -> ScanPlan {
+        let delay = |last: Option<i64>| {
+            if context.trigger == Trigger::SettingsChanged {
+                return Duration::ZERO;
+            }
+            let Some(start) = last.filter(|start| *start <= context.now_ms) else {
+                return Duration::ZERO;
+            };
+            SCAN_INTERVAL.saturating_sub(Duration::from_millis(context.now_ms.abs_diff(start)))
+        };
+        let mut workspaces = context.config.auth_config().effective_chatgpt_workspaces();
+        if let Some(ids) = &mut workspaces {
+            ids.sort_unstable();
+            ids.dedup();
+        }
+        let mut next = SCAN_INTERVAL;
+        let mut weekly = false;
+        if settings.weekly {
+            let remaining = delay(self.weekly);
+            if remaining.is_zero() {
+                self.statuses.clear();
+                self.weekly = Some(context.now_ms);
+            } else {
+                next = remaining;
+            }
+            weekly = !self.statuses.iter().any(|(ids, _)| ids == &workspaces);
+        }
+        let Some(policy) = settings.auto_redeem else {
+            return ScanPlan {
+                weekly,
+                workspaces,
+                resets: false,
+                next,
+            };
+        };
+        let remaining = delay(self.resets);
+        if remaining.is_zero() {
+            self.policies.clear();
+            self.recovery.clear();
+            self.resets = Some(context.now_ms);
+        } else {
+            next = next.min(remaining);
+        }
+        // A profile can replace the base trigger table. Cover each distinct
+        // selection within one window. Fresh scans also handle pending requests.
+        let policy = (policy, workspaces.clone());
+        let recovery_due = !self.recovery.contains(&policy);
+        if recovery_due {
+            self.recovery.push(policy.clone());
+        }
+        let resets = if context.preflight.is_err() {
+            recovery_due
+        } else if self.policies.contains(&policy) {
+            false
+        } else {
+            self.policies.push(policy);
+            true
+        };
+        ScanPlan {
+            weekly,
+            workspaces,
+            resets,
+            next,
+        }
+    }
+
+    fn save(&self, path: &std::path::Path) {
+        if let Err(err) = std::fs::write(
+            path,
+            serde_json::to_vec(self).expect("account scan schedule"),
+        ) {
+            tracing::warn!(%err, "could not save account scan schedule");
         }
     }
 }
 
 async fn scan(
-    config: Config,
+    context: ScanContext,
     mut settings: SchedulerSettings,
     mut control: watch::Receiver<SchedulerSettings>,
     status_sink: Arc<Mutex<HashMap<AccountId, WeeklyWindowStatus>>>,
     notices: Arc<Mutex<auto_redeem_resets::CompletionNotices>>,
     app_event_tx: AppEventSender,
-) -> SchedulerSettings {
+) -> (SchedulerSettings, Option<Duration>) {
+    let config = &context.config;
     let store = AccountStore::new(config.codex_home.to_path_buf());
-    poll_notices(&notices, &store, &app_event_tx);
-    if !settings.enabled() {
-        return settings;
+    if !config
+        .auth_config()
+        .is_login_method_allowed(ForcedLoginMethod::Chatgpt)
+    {
+        poll_notices(&notices, &store, &app_event_tx);
+        return (settings, Some(SCAN_INTERVAL));
     }
     let mut fresh_redemption = auto_redeem_resets::FreshRedemption::Allowed;
-    if let Err(outcome) = preflight_native_account_maintenance(&config) {
+    if let Err(outcome) = &context.preflight {
         tracing::warn!(?outcome, "weekly-window scheduler unsupported");
         settings.weekly = false;
         fresh_redemption = auto_redeem_resets::FreshRedemption::RecoveryOnly;
     }
+    // Other terminals write the same user layers but cannot wake this watch.
+    // Recheck even a cached opt-out, without sending backend requests while off.
+    let read_settings = || {
+        settings
+            .verification
+            .read(&config.config_layer_stack)
+            .unwrap_or_else(|err| {
+                tracing::warn!(%err, "could not read reset settings");
+                None
+            })
+    };
+    if !settings.enabled() && read_settings().is_none() {
+        poll_notices(&notices, &store, &app_event_tx);
+        return (settings, Some(SCAN_INTERVAL));
+    }
+    // A busy lease retries every second. Only normal polls may request quota refreshes.
     let _scan_lease = match store.try_acquire_weekly_window_scan() {
         Ok(Some(lease)) => lease,
-        Ok(None) => return settings,
+        Ok(None) => return (settings, None),
         Err(err) => {
+            poll_notices(&notices, &store, &app_event_tx);
             tracing::warn!(%err, "weekly-window scheduler could not acquire scan lease");
-            return settings;
+            return (settings, Some(SCAN_INTERVAL));
         }
     };
+    poll_notices(&notices, &store, &app_event_tx);
+    let path = config.codex_home.join("weekly-window-scan.json");
+    let mut schedule: Schedule = std::fs::read(&path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default();
+    settings.auto_redeem = read_settings();
+    let plan = schedule.plan(settings, &context);
+    if settings.weekly
+        && !control.has_changed().unwrap_or(true)
+        && let Some((_, statuses)) = schedule
+            .statuses
+            .iter()
+            .find(|(ids, _)| ids == &plan.workspaces)
+    {
+        *status_sink
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = statuses.clone();
+    }
+    if !plan.weekly && !plan.resets {
+        return (settings, Some(plan.next));
+    }
     let accounts = match store.enabled_file_accounts() {
         Ok(accounts) => accounts,
         Err(err) => {
             tracing::warn!(%err, "weekly-window scheduler could not read imported accounts");
-            return settings;
+            return (settings, Some(SCAN_INTERVAL));
         }
     };
     if control.has_changed().unwrap_or(true) {
-        return settings;
+        return (settings, Some(SCAN_INTERVAL));
     }
-    if settings.auto_redeem.is_some() {
+    if plan.resets {
         for (account_id, _) in &accounts {
             if control.has_changed().unwrap_or(true) {
-                return settings;
+                return (settings, Some(SCAN_INTERVAL));
             }
             if settings.auto_redeem.is_none() {
                 break;
@@ -183,15 +362,16 @@ async fn scan(
                 result = tokio::time::timeout(
                     RESET_REDEMPTION_TIMEOUT,
                     auto_redeem_resets::process_account(
-                        &config,
+                        config,
                         &store,
                         account_id,
                         &mut settings.auto_redeem,
                         &fresh_redemption,
+                        settings.verification,
                     ),
                 ) => result,
                 // Explicit opt-out pauses persisted recovery; re-enabling resumes replay.
-                _ = control.changed() => return settings,
+                _ = control.changed() => return (settings, Some(SCAN_INTERVAL)),
             } {
                 Ok(Ok(())) => {}
                 Ok(Err(err)) => {
@@ -203,9 +383,10 @@ async fn scan(
             }
         }
     }
-    if !settings.weekly {
+    if !plan.weekly {
+        schedule.save(&path);
         poll_notices(&notices, &store, &app_event_tx);
-        return settings;
+        return (settings, Some(plan.next));
     }
     let loaded = account_usage::load(&config.auth_config(), &accounts, &store).await;
     let mut statuses = HashMap::new();
@@ -222,7 +403,7 @@ async fn scan(
 
     for (account_id, account_home) in accounts {
         if control.has_changed().unwrap_or(true) {
-            return settings;
+            return (settings, Some(SCAN_INTERVAL));
         }
         if loaded.login_required.contains_key(&account_id) {
             continue;
@@ -282,7 +463,7 @@ async fn scan(
             continue;
         };
         let outcome =
-            auto_redeem_resets::activate_weekly(&config, &store, &account_id, &reset_lease).await;
+            auto_redeem_resets::activate_weekly(config, &store, &account_id, &reset_lease).await;
         let (refreshed_usage, refreshed_remaining) =
             if outcome == WeeklyWindowPingOutcome::Completed {
                 let refreshed = account_usage::load(
@@ -320,12 +501,14 @@ async fn scan(
         }
     }
     if !control.has_changed().unwrap_or(true) {
+        schedule.statuses.push((plan.workspaces, statuses.clone()));
+        schedule.save(&path);
         *status_sink
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = statuses;
     }
     poll_notices(&notices, &store, &app_event_tx);
-    settings
+    (settings, Some(plan.next))
 }
 
 fn poll_notices(
