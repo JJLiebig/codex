@@ -54,6 +54,7 @@ struct ResetAccount<'a> {
     id: &'a AccountId,
     home: PathBuf,
     client: BackendClient,
+    workspace: Option<String>,
 }
 pub(crate) fn settings(config: &ConfigLayerStack) -> Option<AutoRedeemResets> {
     // The popup saves a complete trigger selection. A profile table replaces the
@@ -144,17 +145,13 @@ pub(super) async fn process_account(
         return Ok(());
     }
     let account = load_reset_account(config, store, account_id).await?;
+    let mut usage = account.usage().await?;
     match phase {
-        Some(ResetAttemptPhase::ManualRedeeming { .. }) => Ok(()),
-        Some(ResetAttemptPhase::ActivatingWeekly) => {
-            let usage = account.client.get_rate_limits_with_reset_credits().await?;
-            account.recover_usage(&mut lease, &usage).await
-        }
+        Some(ResetAttemptPhase::ManualRedeeming { .. }) => return Ok(()),
         Some(ResetAttemptPhase::Redeeming {
             credit_id: id,
             redeem_request_id: request_id,
         }) => {
-            let usage = account.client.get_rate_limits_with_reset_credits().await?;
             let mut credits = account.client.list_rate_limit_reset_credits().await?;
             credits.credits.retain(|credit| credit.id == id);
             let now = Utc::now().timestamp();
@@ -176,31 +173,46 @@ pub(super) async fn process_account(
                 return Ok(());
             }
             account
-                .redeem(&mut lease, &id, &request_id, /*weekly_before*/ None)
+                .redeem(
+                    &mut lease,
+                    &id,
+                    &request_id,
+                    /*weekly_before*/ None,
+                    &mut usage,
+                )
                 .await?;
-            Ok(())
         }
-        None => {
-            let mut usage = account.client.get_rate_limits_with_reset_credits().await?;
-            let mut credits = account.client.list_rate_limit_reset_credits().await?;
+        Some(ResetAttemptPhase::ActivatingWeekly) | None => {
+            if !fresh_redemption.allowed() {
+                return account.recover_usage(&mut lease, &usage).await;
+            }
+            let mut exhaustion_allowed = phase.is_none();
+            let mut credits = match account.client.list_rate_limit_reset_credits().await {
+                Ok(credits) => credits,
+                Err(err) => {
+                    if phase.is_some() {
+                        account.recover_usage(&mut lease, &usage).await?;
+                    }
+                    return Err(err);
+                }
+            };
             let completed = state.previous.iter().chain(state.completion.as_ref());
             credits.credits.retain(|credit| {
                 let request = account_id.reset_request_id(&credit.id);
                 !completed.clone().any(|receipt| receipt.id == request)
             });
-            let Some(cached) = *settings else {
-                return Ok(());
-            };
-            if select_credit(&credits, &usage, cached, Utc::now().timestamp()).is_none() {
-                return Ok(());
-            }
             // Walk one listing, consuming each exact ID at most once. Exhaustion
             // justifies one request. Only expiry can justify another in this scan.
-            let mut first = true;
-            while !credits.credits.is_empty() {
+            while let Some(mut cached) = *settings {
+                if !exhaustion_allowed {
+                    cached.weekly_exhausted_min_wait_hours = None;
+                }
+                if select_credit(&credits, &usage, cached, Utc::now().timestamp()).is_none() {
+                    break;
+                }
                 *settings = verification.read(&config.config_layer_stack)?;
                 let Some(mut current) = *settings else { break };
-                if !first {
+                if !exhaustion_allowed {
                     current.weekly_exhausted_min_wait_hours = None;
                 }
                 let Some(id) = select_credit(&credits, &usage, current, Utc::now().timestamp())
@@ -216,25 +228,25 @@ pub(super) async fn process_account(
                     anyhow::bail!("fresh reset attempt unexpectedly entered weekly activation");
                 };
                 credits.credits.retain(|credit| credit.id != id);
-                first = false;
-                if let Some(after) = account
+                exhaustion_allowed = false;
+                account
                     .redeem(
                         &mut lease,
                         &credit_id,
                         &redeem_request_id,
                         weekly_remaining(&usage),
+                        &mut usage,
                     )
-                    .await?
-                {
-                    usage = after;
-                }
-                if lease.state()?.phase.is_some() {
-                    break;
-                }
+                    .await?;
             }
-            Ok(())
         }
     }
+    // One activation suffices for the final unused window. Deferring the ping
+    // keeps an unavailable model from delaying other expiring credits.
+    if lease.state()?.phase == Some(ResetAttemptPhase::ActivatingWeekly) {
+        account.recover_usage(&mut lease, &usage).await?;
+    }
+    Ok(())
 }
 
 pub(super) async fn activate_weekly(
@@ -298,6 +310,7 @@ async fn load_reset_account<'a>(
         store,
         id: account_id,
         home: account_home,
+        workspace: auth.get_account_id(),
         client: BackendClient::from_auth(
             &config.chatgpt_base_url,
             &auth,
@@ -346,13 +359,22 @@ fn profile_id(tokens: &TokenData) -> Option<String> {
 }
 
 impl ResetAccount<'_> {
+    async fn usage(&self) -> Result<RateLimitsWithResetCredits> {
+        let mut usage = self.client.get_rate_limits_with_reset_credits().await?;
+        if usage.account_id.is_some() && usage.account_id != self.workspace {
+            usage.rate_limits.clear();
+        }
+        Ok(usage)
+    }
+
     async fn redeem(
         &self,
         lease: &mut ResetMutationLease,
         credit_id: &str,
         request_id: &str,
         weekly_before: Option<u8>,
-    ) -> Result<Option<RateLimitsWithResetCredits>> {
+        usage: &mut RateLimitsWithResetCredits,
+    ) -> Result<()> {
         let response = self
             .client
             .consume_rate_limit_reset_credit_by_id(request_id, credit_id)
@@ -372,12 +394,19 @@ impl ResetAccount<'_> {
                     )?,
                     "reset attempt changed while its mutation lease was held"
                 );
-                let usage = self.client.get_rate_limits_with_reset_credits().await?;
-                if let Some(remaining) = weekly_remaining(&usage) {
+                // A failed observation does not make the confirmed spend ambiguous.
+                let Ok(after) = self.usage().await else {
+                    usage.rate_limits.clear();
+                    return Ok(());
+                };
+                *usage = after;
+                if let Some(remaining) = weekly_remaining(usage) {
                     lease.record_weekly_after(remaining)?;
+                    if (1..100).contains(&remaining) {
+                        self.recover_usage(lease, usage).await?;
+                    }
                 }
-                self.recover_usage(lease, &usage).await?;
-                Ok(Some(usage))
+                Ok(())
             }
             ConsumeRateLimitResetCreditCode::NothingToReset
             | ConsumeRateLimitResetCreditCode::NoCredit => {
@@ -385,7 +414,7 @@ impl ResetAccount<'_> {
                     lease.clear_redeeming(request_id)?,
                     "reset attempt changed while its mutation lease was held"
                 );
-                Ok(None)
+                Ok(())
             }
         }
     }
@@ -547,14 +576,19 @@ impl CompletionNotices {
             }
             // Reconcile readiness on existing scheduler scans, even after a notice was shown.
             // Redemption can succeed while quota recovery is still pending.
-            if state.phase.is_none() && completion.completed_at >= self.started_at {
-                tx.send(AppEvent::UsageResetCompleted {
-                    account_id: profile.id.clone(),
-                    completed_at: completion.completed_at,
-                });
-            }
             let mut receipts = state.previous;
             receipts.push(completion);
+            if let Some(ready) = receipts
+                .iter()
+                .rev()
+                .find(|item| !item.activation_pending && !item.manual)
+                && ready.completed_at >= self.started_at
+            {
+                tx.send(AppEvent::UsageResetCompleted {
+                    account_id: profile.id.clone(),
+                    completed_at: ready.completed_at,
+                });
+            }
             let start = self
                 .seen
                 .get(&profile.id)

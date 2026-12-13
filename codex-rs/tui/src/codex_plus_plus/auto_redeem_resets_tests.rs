@@ -593,6 +593,7 @@ async fn live_settings_are_checked_once_before_spending_and_cached() {
                         id: request["redeem_request_id"].as_str().unwrap().to_string(),
                         completed_at: state.completion.as_ref().unwrap().completed_at,
                         manual: false,
+                        activation_pending: exhausted,
                         weekly_before: (!pending).then_some(100 - used),
                         weekly_after: Some(100 - used),
                     }),
@@ -618,6 +619,7 @@ fn completion_notice_snapshot() {
             &ResetCompletion {
                 id: "test".into(),
                 manual: false,
+                activation_pending: false,
                 completed_at: NOW * 1_000_000_000,
                 weekly_before,
                 weekly_after,
@@ -672,6 +674,12 @@ fn completion_notice_precedes_ready_signals_until_recovery_finishes() {
         .acquire_reset_mutation_lease(&id)
         .unwrap()
         .finish_weekly_activation()
+        .unwrap();
+    // A subsequent request timed out after dispatch, before the next poll.
+    store
+        .acquire_reset_mutation_lease(&id)
+        .unwrap()
+        .load_or_begin("pending")
         .unwrap();
     for _ in 0..2 {
         notices.poll(&store, &tx);
@@ -730,12 +738,19 @@ async fn independent_homes_redeem_each_expiry_once_and_notify_both_terminals() {
         let read = AtomicUsize::new(0);
         Mock::given(path("/api/codex/usage"))
             .respond_with(move |_: &wiremock::Request| {
-                let used = [4, 3, 2, 1][read.fetch_add(1, Ordering::Relaxed)];
+                let index = read.fetch_add(1, Ordering::Relaxed);
+                let replay = code == "already_redeemed";
+                let used = if replay { 0 } else { [4, 3, 2, 1][index] };
+                let weekly = (!replay || index != 2).then(|| {
+                    json!({"used_percent":used,
+                    "limit_window_seconds":604800, "reset_after_seconds":3600,
+                    "reset_at":now.timestamp()+3600})
+                });
                 ResponseTemplate::new(200).set_body_json(json!({
                     "plan_type":"pro",
+                    "account_id": if replay && index == 3 { "other" } else { "account-123" },
                     "rate_limit":{"allowed":true,"limit_reached":false,"primary_window":null,
-                        "secondary_window":{"used_percent":used,"limit_window_seconds":604800,
-                            "reset_after_seconds":3600,"reset_at":now.timestamp()+3600}}
+                        "secondary_window":weekly}
                 }))
             })
             .expect(4)
@@ -788,10 +803,16 @@ async fn independent_homes_redeem_each_expiry_once_and_notify_both_terminals() {
             .chain(&state.completion)
             .map(|receipt| (receipt.weekly_before, receipt.weekly_after))
             .collect::<Vec<_>>();
-        assert_eq!(
-            readings,
-            [96, 97, 98].map(|before| ((code == "reset").then_some(before), Some(before + 1)))
-        );
+        if code == "reset" {
+            assert_eq!(
+                readings,
+                [96, 97, 98].map(|before| (Some(before), Some(before + 1)))
+            );
+            assert_eq!(state.phase, None);
+        } else {
+            assert_eq!(readings, [(None, Some(100)), (None, None), (None, None)]);
+            assert_eq!(state.phase, Some(ResetAttemptPhase::ActivatingWeekly));
+        }
         for terminal in &mut terminals {
             let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
             let tx = AppEventSender::new(tx);

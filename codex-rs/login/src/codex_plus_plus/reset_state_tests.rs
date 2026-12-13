@@ -128,6 +128,7 @@ fn confirmed_redemption_recovers_weekly_activation_and_completion() {
             id: request_id,
             completed_at: 100,
             manual: false,
+            activation_pending: true,
             weekly_before: None,
             weekly_after: None,
         }),
@@ -136,12 +137,18 @@ fn confirmed_redemption_recovers_weekly_activation_and_completion() {
     drop(lease);
     let mut lease = store.acquire_reset_mutation_lease(&account_id).unwrap();
     assert_eq!(lease.state().unwrap(), expected);
+    let next = lease.load_or_begin("credit-b").unwrap();
+    assert!(lease.clear_redeeming(redeeming(&next).1).unwrap());
+    assert_eq!(lease.state().unwrap(), expected);
     assert!(lease.finish_weekly_activation().unwrap());
     assert_eq!(
         lease.state().unwrap(),
         ResetState {
             phase: None,
-            completion: expected.completion,
+            completion: Some(ResetCompletion {
+                activation_pending: false,
+                ..expected.completion.unwrap()
+            }),
             previous: Vec::new(),
         }
     );
@@ -250,6 +257,7 @@ fn old_manual_attempt_and_completed_receipt_survive_without_repeating_redemption
             id: "completed".into(),
             completed_at: 100,
             manual: true,
+            activation_pending: false,
             weekly_before: None,
             weekly_after: None,
         })

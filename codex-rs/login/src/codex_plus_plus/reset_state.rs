@@ -43,6 +43,8 @@ pub struct ResetCompletion {
     #[serde(default)]
     pub manual: bool,
     #[serde(default)]
+    pub activation_pending: bool,
+    #[serde(default)]
     pub weekly_before: Option<u8>,
     #[serde(default)]
     pub weekly_after: Option<u8>,
@@ -185,7 +187,11 @@ impl ResetMutationLease {
             ));
         }
         let mut state = read_state(&self.state_path)?;
-        if let Some(phase) = state.phase {
+        // A confirmed spend may still need a weekly ping. Keep that obligation
+        // on the receipt while another exact credit is in flight.
+        if let Some(phase) = state.phase
+            && phase != ResetAttemptPhase::ActivatingWeekly
+        {
             return Ok(phase);
         }
         // AccountStore::account_home names the directory by stable AccountId.
@@ -232,6 +238,7 @@ impl ResetMutationLease {
             id,
             completed_at,
             manual: false,
+            activation_pending: true,
             weekly_before,
             weekly_after: None,
         });
@@ -262,7 +269,11 @@ impl ResetMutationLease {
         if !matches {
             return Ok(false);
         }
-        state.phase = None;
+        state.phase = state
+            .completion
+            .as_ref()
+            .filter(|receipt| receipt.activation_pending)
+            .map(|_| ResetAttemptPhase::ActivatingWeekly);
         write_state(&self.state_path, &state)?;
         Ok(true)
     }
@@ -271,6 +282,9 @@ impl ResetMutationLease {
         let mut state = read_state(&self.state_path)?;
         if state.phase != Some(ResetAttemptPhase::ActivatingWeekly) {
             return Ok(false);
+        }
+        if let Some(completion) = &mut state.completion {
+            completion.activation_pending = false;
         }
         state.phase = None;
         write_state(&self.state_path, &state)?;
@@ -317,13 +331,19 @@ fn read_state(path: &Path) -> io::Result<PersistedState> {
     if bytes.len() as u64 > MAX_STATE_BYTES {
         return Err(invalid_state("rate limit reset state is too large"));
     }
-    let state: PersistedState = serde_json::from_slice(&bytes)
+    let mut state: PersistedState = serde_json::from_slice(&bytes)
         .map_err(|err| invalid_state(format!("invalid rate limit reset state: {err}")))?;
     if state.version != STATE_VERSION {
         let version = state.version;
         return Err(invalid_state(format!(
             "unsupported rate limit reset state version {version}"
         )));
+    }
+    // Older receipts tracked activation only in the phase.
+    if state.phase == Some(ResetAttemptPhase::ActivatingWeekly)
+        && let Some(receipt) = &mut state.completion
+    {
+        receipt.activation_pending = true;
     }
     Ok(state)
 }
