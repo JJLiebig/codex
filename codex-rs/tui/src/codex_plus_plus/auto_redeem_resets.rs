@@ -104,7 +104,9 @@ pub(super) async fn process_account(
         return Ok(());
     };
     let phase = lease.state()?.phase;
-    if matches!(phase, Some(ResetAttemptPhase::ManualRedeeming { .. })) {
+    if matches!(phase, Some(ResetAttemptPhase::ManualRedeeming { .. }))
+        || (phase.is_none() && !fresh_redemption.allowed())
+    {
         return Ok(());
     }
     let account = load_reset_account(config, store, account_id).await?;
@@ -138,7 +140,6 @@ pub(super) async fn process_account(
             }
             account.redeem(&mut lease, &id, &request_id).await
         }
-        None if !fresh_redemption.allowed() => Ok(()),
         None => {
             let usage = account.client.get_rate_limits_with_reset_credits().await?;
             let credits = account.client.list_rate_limit_reset_credits().await?;
