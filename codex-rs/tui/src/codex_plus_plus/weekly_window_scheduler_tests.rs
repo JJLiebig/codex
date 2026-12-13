@@ -488,7 +488,7 @@ async fn weekly_follower_imports_status_and_distinct_policies_share_a_deadline()
         auto_redeem: None,
     };
     let (_state, control) = watch::channel(settings);
-    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
     let sink = Arc::default();
     let context = |now_ms| ScanContext {
         config: config.clone(),
@@ -496,15 +496,56 @@ async fn weekly_follower_imports_status_and_distinct_policies_share_a_deadline()
         preflight: Ok(()),
         trigger: Trigger::Routine,
     };
-    scan(
-        context(10),
-        settings,
-        control,
-        Arc::clone(&sink),
-        Arc::new(Mutex::new(auto_redeem_resets::CompletionNotices::new())),
-        AppEventSender::new(tx),
-    )
-    .await;
+    let notices = Arc::new(Mutex::new(auto_redeem_resets::CompletionNotices::new()));
+    let store = AccountStore::new(home.path().into());
+    std::fs::create_dir_all(home.path().join("accounts")).unwrap();
+    std::fs::write(home.path().join("accounts/index.json"),
+        r#"{"accounts":[{"id":"acct_example","label":"Primary","auth":{"scope":"file","path":"accounts/acct_example/auth.json"}}]}"#).unwrap();
+    let mut lease = store
+        .acquire_reset_mutation_lease(statuses.keys().next().unwrap())
+        .unwrap();
+    let codex_login::ResetAttemptPhase::Redeeming {
+        redeem_request_id, ..
+    } = lease.load_or_begin("credit").unwrap()
+    else {
+        unreachable!()
+    };
+    lease
+        .confirm_redeemed(
+            &redeem_request_id,
+            Utc::now().timestamp_nanos_opt().unwrap(),
+        )
+        .unwrap();
+    lease.finish_weekly_activation().unwrap();
+    drop(lease);
+    let follower = |now_ms| {
+        scan(
+            context(now_ms),
+            settings,
+            control.clone(),
+            Arc::clone(&sink),
+            Arc::clone(&notices),
+            AppEventSender::new(tx.clone()),
+        )
+    };
+    let owner = store.try_acquire_weekly_window_scan().unwrap().unwrap();
+    tokio::time::pause();
+    for now_ms in [0, 1000] {
+        assert_eq!(follower(now_ms).await, (settings, None));
+        assert!(events.try_recv().is_err());
+        tokio::time::advance(Duration::from_secs(1)).await;
+    }
+    drop(owner);
+    follower(2000).await;
+    assert!(matches!(
+        events.try_recv(),
+        Ok(crate::app_event::AppEvent::UsageResetCompleted { .. })
+    ));
+    assert!(matches!(
+        events.try_recv(),
+        Ok(crate::app_event::AppEvent::InsertHistoryCell(_))
+    ));
+    assert!(events.try_recv().is_err());
     assert_eq!(*sink.lock().unwrap(), statuses);
     let base = SchedulerSettings {
         verification: ResetVerification::Verified,

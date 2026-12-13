@@ -280,11 +280,11 @@ async fn scan(
 ) -> (SchedulerSettings, Option<Duration>) {
     let config = &context.config;
     let store = AccountStore::new(config.codex_home.to_path_buf());
-    poll_notices(&notices, &store, &app_event_tx);
     if !config
         .auth_config()
         .is_login_method_allowed(ForcedLoginMethod::Chatgpt)
     {
+        poll_notices(&notices, &store, &app_event_tx);
         return (settings, Some(SCAN_INTERVAL));
     }
     let mut fresh_redemption = auto_redeem_resets::FreshRedemption::Allowed;
@@ -293,10 +293,27 @@ async fn scan(
         settings.weekly = false;
         fresh_redemption = auto_redeem_resets::FreshRedemption::RecoveryOnly;
     }
+    // Other terminals write the same user layers but cannot wake this watch.
+    // Recheck even a cached opt-out, without sending backend requests while off.
+    let read_settings = || {
+        settings
+            .verification
+            .read(&config.config_layer_stack)
+            .unwrap_or_else(|err| {
+                tracing::warn!(%err, "could not read reset settings");
+                None
+            })
+    };
+    if !settings.enabled() && read_settings().is_none() {
+        poll_notices(&notices, &store, &app_event_tx);
+        return (settings, Some(SCAN_INTERVAL));
+    }
+    // A busy lease retries every second. Only normal polls may request quota refreshes.
     let _scan_lease = match store.try_acquire_weekly_window_scan() {
         Ok(Some(lease)) => lease,
         Ok(None) => return (settings, None),
         Err(err) => {
+            poll_notices(&notices, &store, &app_event_tx);
             tracing::warn!(%err, "weekly-window scheduler could not acquire scan lease");
             return (settings, Some(SCAN_INTERVAL));
         }
@@ -306,15 +323,7 @@ async fn scan(
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_default();
-    // Other terminals write the same user layers but cannot wake this watch.
-    // Recheck even a cached opt-out, without sending backend requests while off.
-    settings.auto_redeem = settings
-        .verification
-        .read(&config.config_layer_stack)
-        .unwrap_or_else(|err| {
-            tracing::warn!(%err, "could not read reset settings");
-            None
-        });
+    settings.auto_redeem = read_settings();
     let plan = schedule.plan(settings, &context);
     if settings.weekly
         && !control.has_changed().unwrap_or(true)
@@ -328,11 +337,13 @@ async fn scan(
             .unwrap_or_else(std::sync::PoisonError::into_inner) = statuses.clone();
     }
     if !plan.weekly && !plan.resets {
+        poll_notices(&notices, &store, &app_event_tx);
         return (settings, Some(plan.next));
     }
     let accounts = match store.enabled_file_accounts() {
         Ok(accounts) => accounts,
         Err(err) => {
+            poll_notices(&notices, &store, &app_event_tx);
             tracing::warn!(%err, "weekly-window scheduler could not read imported accounts");
             return (settings, Some(SCAN_INTERVAL));
         }
