@@ -194,6 +194,16 @@ impl ResetMutationLease {
         {
             return Ok(phase);
         }
+        let phase = ResetAttemptPhase::Redeeming {
+            credit_id: credit_id.to_string(),
+            redeem_request_id: self.credit_key(credit_id)?,
+        };
+        state.phase = Some(phase.clone());
+        write_state(&self.state_path, &state)?;
+        Ok(phase)
+    }
+
+    fn credit_key(&self, credit_id: &str) -> io::Result<String> {
         // AccountStore::account_home names the directory by stable AccountId.
         let account_id = self
             .state_path
@@ -201,13 +211,7 @@ impl ResetMutationLease {
             .and_then(Path::file_name)
             .and_then(|name| name.to_str())
             .ok_or_else(|| invalid_state("missing reset account id"))?;
-        let phase = ResetAttemptPhase::Redeeming {
-            credit_id: credit_id.to_string(),
-            redeem_request_id: reset_request_id(account_id, credit_id),
-        };
-        state.phase = Some(phase.clone());
-        write_state(&self.state_path, &state)?;
-        Ok(phase)
+        Ok(reset_request_id(account_id, credit_id))
     }
 
     pub fn confirm_redeemed(
@@ -217,17 +221,19 @@ impl ResetMutationLease {
         weekly_before: Option<u8>,
     ) -> io::Result<bool> {
         let mut state = read_state(&self.state_path)?;
-        let Some(id) = state.phase.as_ref().and_then(|phase| match phase {
-            ResetAttemptPhase::Redeeming {
-                redeem_request_id: current,
-                ..
-            } if current == redeem_request_id => Some(current.clone()),
-            ResetAttemptPhase::Redeeming { .. }
-            | ResetAttemptPhase::ManualRedeeming { .. }
-            | ResetAttemptPhase::ActivatingWeekly => None,
-        }) else {
+        let Some(ResetAttemptPhase::Redeeming {
+            credit_id,
+            redeem_request_id: current,
+        }) = &state.phase
+        else {
             return Ok(false);
         };
+        if current != redeem_request_id {
+            return Ok(false);
+        }
+        // Keep the original UUID through replay. Once confirmed, identify the
+        // receipt by credit even if an older client chose a random request UUID.
+        let id = self.credit_key(credit_id)?;
         state.phase = Some(ResetAttemptPhase::ActivatingWeekly);
         if let Some(previous) = state.completion.take()
             && !previous.manual

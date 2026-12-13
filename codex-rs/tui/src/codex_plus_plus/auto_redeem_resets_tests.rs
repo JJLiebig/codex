@@ -710,7 +710,13 @@ async fn independent_homes_redeem_each_expiry_once_and_notify_both_terminals() {
     use std::sync::atomic::Ordering;
 
     let mut batches = Vec::new();
-    for code in ["reset", "already_redeemed"] {
+    let legacy_id = "78662595-8ace-4290-80f2-beb58abf0a37";
+    for (code, legacy) in [
+        ("reset", false),
+        ("already_redeemed", false),
+        ("reset", true),
+    ] {
+        let scans = if legacy { 2 } else { 1 };
         let home = tempfile::tempdir().unwrap();
         let mut config = crate::legacy_core::config::ConfigBuilder::default()
             .codex_home(home.path().into())
@@ -719,7 +725,16 @@ async fn independent_homes_redeem_each_expiry_once_and_notify_both_terminals() {
             .await
             .unwrap();
         let server = MockServer::start().await;
-        let (store, id) = import_account(home.path(), &mut config, &server, /*refreshes*/ 1).await;
+        let (store, id) = import_account(home.path(), &mut config, &server, scans).await;
+        if legacy {
+            let file = current_account_home(&store, &id)
+                .unwrap()
+                .join("rate-limit-reset-state.json");
+            let state = json!({"version":1, "completion":null,
+                "phase":{"type":"redeeming","credit_id":"first","redeem_request_id":legacy_id}
+            });
+            std::fs::write(file, state.to_string()).unwrap();
+        }
         let now = Utc::now();
         let credit = |id: &str, minutes| {
             json!({
@@ -742,7 +757,7 @@ async fn independent_homes_redeem_each_expiry_once_and_notify_both_terminals() {
                 ResponseTemplate::new(200)
                     .set_body_json(json!({"available_count":4,"credits":credits})),
             )
-            .expect(1)
+            .expect(scans)
             .mount(&server)
             .await;
         let read = AtomicUsize::new(0);
@@ -750,7 +765,7 @@ async fn independent_homes_redeem_each_expiry_once_and_notify_both_terminals() {
             .respond_with(move |_: &wiremock::Request| {
                 let index = read.fetch_add(1, Ordering::Relaxed);
                 let replay = code == "already_redeemed";
-                let used = if replay { 0 } else { [4, 3, 2, 1][index] };
+                let used = if replay { 0 } else { [4, 3, 2, 1, 1][index] };
                 let weekly = (!replay || index != 2).then(|| {
                     json!({"used_percent":used,
                     "limit_window_seconds":604800, "reset_after_seconds":3600,
@@ -763,7 +778,7 @@ async fn independent_homes_redeem_each_expiry_once_and_notify_both_terminals() {
                         "secondary_window":weekly}
                 }))
             })
-            .expect(4)
+            .expect(3 + scans)
             .mount(&server)
             .await;
         Mock::given(path("/api/codex/rate-limit-reset-credits/consume"))
@@ -775,16 +790,18 @@ async fn independent_homes_redeem_each_expiry_once_and_notify_both_terminals() {
             .await;
         let mut terminals = [CompletionNotices::new(), CompletionNotices::new()];
         let mut cached = Some(settings());
-        process_account(
-            &config,
-            &store,
-            &id,
-            &mut cached,
-            &FreshRedemption::Allowed,
-            ResetVerification::Verified,
-        )
-        .await
-        .unwrap();
+        for _ in 0..scans {
+            process_account(
+                &config,
+                &store,
+                &id,
+                &mut cached,
+                &FreshRedemption::Allowed,
+                ResetVerification::Verified,
+            )
+            .await
+            .unwrap();
+        }
         server.verify().await;
         let requests: Vec<serde_json::Value> = server
             .received_requests()
@@ -801,7 +818,11 @@ async fn independent_homes_redeem_each_expiry_once_and_notify_both_terminals() {
                 .collect::<Vec<_>>(),
             ["first", "a", "b"]
         );
-        batches.push(requests);
+        if legacy {
+            assert_eq!(requests[0]["redeem_request_id"], legacy_id);
+        } else {
+            batches.push(requests);
+        }
         let state = store
             .acquire_reset_mutation_lease(&id)
             .unwrap()
@@ -814,10 +835,11 @@ async fn independent_homes_redeem_each_expiry_once_and_notify_both_terminals() {
             .map(|receipt| (receipt.weekly_before, receipt.weekly_after))
             .collect::<Vec<_>>();
         if code == "reset" {
-            assert_eq!(
-                readings,
-                [96, 97, 98].map(|before| (Some(before), Some(before + 1)))
-            );
+            let mut expected = [96, 97, 98].map(|before| (Some(before), Some(before + 1)));
+            if legacy {
+                expected[0].0 = None;
+            }
+            assert_eq!(readings, expected);
             assert_eq!(state.phase, None);
         } else {
             assert_eq!(readings, [(None, Some(100)), (None, None), (None, None)]);
