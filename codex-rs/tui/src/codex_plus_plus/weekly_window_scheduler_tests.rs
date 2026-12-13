@@ -9,6 +9,7 @@ use codex_model_provider_info::OPENAI_PROVIDER_ID;
 
 use super::*;
 use crate::codex_plus_plus::native_account_maintenance;
+use pretty_assertions::assert_eq;
 
 #[tokio::test]
 async fn custom_conversation_provider_keeps_native_maintenance_eligible() {
@@ -62,7 +63,7 @@ async fn schedule_scans_on_time_and_observes_disable_until_dropped() {
         state,
         statuses: Arc::new(Mutex::new(HashMap::new())),
         _task: tokio::spawn(run_schedule(
-            move |settings, _control| {
+            move |settings, _control, _| {
                 let scan = task_scans.fetch_add(1, Ordering::Relaxed);
                 let release = Arc::clone(&task_release);
                 let drained = Arc::clone(&task_drained);
@@ -71,7 +72,7 @@ async fn schedule_scans_on_time_and_observes_disable_until_dropped() {
                         release.notified().await;
                         drained.store(true, Ordering::Relaxed);
                     }
-                    settings
+                    (settings, SCAN_INTERVAL)
                 }
             },
             receiver,
@@ -114,9 +115,9 @@ async fn reconciled_settings_survive_ticks_and_an_explicit_save_can_enable_again
         state,
         statuses: Arc::new(Mutex::new(HashMap::new())),
         _task: tokio::spawn(run_schedule(
-            move |settings, _| {
+            move |settings, _, _| {
                 task_observed.lock().unwrap().push(settings.auto_redeem);
-                async { SchedulerSettings::default() }
+                async { (SchedulerSettings::default(), SCAN_INTERVAL) }
             },
             receiver,
         )),
@@ -196,4 +197,111 @@ fn ping_outcomes_preserve_safe_failure_evidence() {
             error: WeeklyWindowError::UnsupportedRouting
         }
     );
+}
+
+#[tokio::test]
+async fn staggered_terminals_share_reset_deadline_and_take_over_for_all_imports() {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use codex_login::AuthCredentialsStoreMode;
+    use serde_json::json;
+    use wiremock::Mock;
+    use wiremock::MockServer;
+    use wiremock::ResponseTemplate;
+    use wiremock::matchers::header;
+    use wiremock::matchers::path;
+
+    let home = tempfile::tempdir().unwrap();
+    let mut config = crate::legacy_core::config::ConfigBuilder::default()
+        .codex_home(home.path().into())
+        .build()
+        .await
+        .unwrap();
+    let server = MockServer::start().await;
+    config.chatgpt_base_url = server.uri();
+    let store = AccountStore::new(home.path().into());
+    for id in ["other", "active"] {
+        let claims = json!({
+            "email": format!("{id}@example.com"),
+            "exp": Utc::now().timestamp() + 86400,
+            "https://api.openai.com/auth": {"chatgpt_account_id": id, "chatgpt_plan_type": "pro"}
+        });
+        let payload = URL_SAFE_NO_PAD.encode(claims.to_string());
+        let token = format!("e30.{payload}.test");
+        let auth = json!({
+            "tokens": {"id_token":token,"access_token":token,"refresh_token":"test","account_id":id},
+            "last_refresh": Utc::now(),
+        });
+        std::fs::write(home.path().join("auth.json"), auth.to_string()).unwrap();
+        let profile = store
+            .import_current(
+                /*label*/ None,
+                AuthCredentialsStoreMode::File,
+                config.auth_keyring_backend_kind(),
+            )
+            .unwrap();
+        assert!(
+            store
+                .set_automation_enabled(&profile.id, /*automation_enabled*/ false)
+                .unwrap()
+        );
+        Mock::given(path("/api/codex/rate-limit-reset-credits"))
+            .and(header("chatgpt-account-id", id))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"available_count":0,"credits":[]})),
+            )
+            .expect(2)
+            .mount(&server)
+            .await;
+    }
+    Mock::given(path("/api/codex/usage"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "plan_type":"pro",
+            "rate_limit":{"allowed":true,"limit_reached":false,"primary_window":null,"secondary_window":null}
+        })))
+        .expect(4)
+        .mount(&server).await;
+
+    let settings = SchedulerSettings {
+        weekly: false,
+        auto_redeem: Some(AutoRedeemResets::default()),
+    };
+    let terminal = |now_ms, settings, preflight| {
+        let config = config.clone();
+        async move {
+            let (_state, control) = watch::channel(settings);
+            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            scan(
+                ScanContext {
+                    config,
+                    now_ms,
+                    preflight,
+                    trigger: Trigger::Routine,
+                },
+                settings,
+                control,
+                Arc::default(),
+                Arc::new(Mutex::new(auto_redeem_resets::CompletionNotices::new())),
+                AppEventSender::new(tx),
+            )
+            .await
+        }
+    };
+    let unsupported = Err(WeeklyWindowPingOutcome::UnsupportedRouting);
+    assert_eq!(
+        terminal(0, settings, unsupported).await,
+        (settings, SCAN_INTERVAL)
+    );
+    let supported = |now_ms| terminal(now_ms, settings, Ok(()));
+    assert_eq!(supported(0).await, (settings, SCAN_INTERVAL));
+    assert_eq!(
+        supported(120_000).await,
+        (settings, Duration::from_secs(180))
+    );
+    assert_eq!(server.received_requests().await.unwrap().len(), 4);
+    let owner = store.try_acquire_weekly_window_scan().unwrap().unwrap();
+    assert!(supported(300_000).await.1 < SCAN_INTERVAL);
+    drop(owner);
+    assert_eq!(supported(301_000).await, (settings, SCAN_INTERVAL));
+    server.verify().await;
 }
