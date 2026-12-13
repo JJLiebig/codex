@@ -337,6 +337,15 @@ async fn staggered_terminals_share_reset_deadline_and_take_over_for_all_imports(
         (settings, Some(Duration::from_secs(180)))
     );
     assert_eq!(server.received_requests().await.unwrap().len(), 6);
+    let file = home.path().join("config.toml");
+    std::fs::write(&file, "[auto_redeem_resets]\n").unwrap();
+    let (off, _) = supported(250_000).await;
+    assert_eq!(off, SchedulerSettings::default());
+    std::fs::write(&file, "[auto_redeem_resets]\nbefore_expiry_minutes=60\n").unwrap();
+    assert_eq!(
+        terminal(260_000, off, Ok(()), config.clone()).await,
+        (settings, Some(Duration::from_secs(40)))
+    );
     let owner = store.try_acquire_weekly_window_scan().unwrap().unwrap();
     assert_eq!(supported(300_000).await, (settings, None));
     drop(owner);
@@ -391,7 +400,7 @@ async fn weekly_follower_imports_status_and_distinct_policies_share_a_deadline()
     let statuses = HashMap::from([(id, WeeklyWindowStatus::Waiting(Some(80)))]);
     let mut schedule = Schedule {
         weekly: Some(0),
-        statuses: statuses.clone(),
+        statuses: vec![(None, statuses.clone())],
         ..Schedule::default()
     };
     schedule.save(&home.path().join("weekly-window-scan.json"));
@@ -436,7 +445,11 @@ async fn weekly_follower_imports_status_and_distinct_policies_share_a_deadline()
     assert_eq!(plan.next, Duration::from_secs(180));
     let mut restricted = context(121_000);
     restricted.config.forced_chatgpt_workspace_id = Some(vec!["work".to_string()]);
-    assert!(schedule.plan(base, &restricted).resets);
+    let plan = schedule.plan(base, &restricted);
+    assert!(plan.resets && plan.weekly);
+    schedule.statuses.push((plan.workspaces, HashMap::new()));
+    assert!(!schedule.plan(base, &restricted).weekly);
+    assert!(!schedule.plan(base, &context(121_000)).weekly);
     for selection in [base, profile] {
         assert!(!schedule.plan(selection, &context(121_000)).resets);
     }

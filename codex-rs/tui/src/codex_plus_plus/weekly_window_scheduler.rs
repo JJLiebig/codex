@@ -163,19 +163,23 @@ struct ScanContext {
     trigger: Trigger,
 }
 
+type Workspaces = Option<Vec<String>>;
+type Statuses = HashMap<AccountId, WeeklyWindowStatus>;
+
 // The scan lease protects both the schedule and the work. Only completed passes
 // advance their own start time, so a dropped scanner leaves the work due.
 #[derive(Default, serde::Deserialize, serde::Serialize)]
 struct Schedule {
     weekly: Option<i64>,
-    statuses: HashMap<AccountId, WeeklyWindowStatus>,
+    statuses: Vec<(Workspaces, Statuses)>,
     resets: Option<i64>,
-    policies: Vec<(AutoRedeemResets, Option<Vec<String>>)>,
+    policies: Vec<(AutoRedeemResets, Workspaces)>,
     recovery: Option<i64>,
 }
 
 struct ScanPlan {
     weekly: bool,
+    workspaces: Workspaces,
     resets: bool,
     next: Duration,
 }
@@ -191,19 +195,27 @@ impl Schedule {
             };
             SCAN_INTERVAL.saturating_sub(Duration::from_millis(context.now_ms.abs_diff(start)))
         };
-        let weekly = if settings.weekly {
-            delay(self.weekly)
-        } else {
-            SCAN_INTERVAL
-        };
-        let mut next = if weekly.is_zero() {
-            SCAN_INTERVAL
-        } else {
-            weekly
-        };
+        let mut workspaces = context.config.auth_config().effective_chatgpt_workspaces();
+        if let Some(ids) = &mut workspaces {
+            ids.sort_unstable();
+            ids.dedup();
+        }
+        let mut next = SCAN_INTERVAL;
+        let mut weekly = false;
+        if settings.weekly {
+            let remaining = delay(self.weekly);
+            if remaining.is_zero() {
+                self.statuses.clear();
+                self.weekly = Some(context.now_ms);
+            } else {
+                next = remaining;
+            }
+            weekly = !self.statuses.iter().any(|(ids, _)| ids == &workspaces);
+        }
         let Some(policy) = settings.auto_redeem else {
             return ScanPlan {
-                weekly: weekly.is_zero(),
+                weekly,
+                workspaces,
                 resets: false,
                 next,
             };
@@ -220,11 +232,7 @@ impl Schedule {
             }
             // A profile can replace the base trigger table. Cover each distinct
             // enabled selection once in the same window, without moving its end.
-            let mut workspaces = context.config.auth_config().effective_chatgpt_workspaces();
-            if let Some(ids) = &mut workspaces {
-                ids.sort_unstable();
-            }
-            let policy = (policy, workspaces);
+            let policy = (policy, workspaces.clone());
             if self.policies.contains(&policy) {
                 remaining
             } else {
@@ -238,7 +246,8 @@ impl Schedule {
             next = next.min(resets);
         }
         ScanPlan {
-            weekly: weekly.is_zero(),
+            weekly,
+            workspaces,
             resets: resets.is_zero(),
             next,
         }
@@ -265,10 +274,9 @@ async fn scan(
     let config = &context.config;
     let store = AccountStore::new(config.codex_home.to_path_buf());
     poll_notices(&notices, &store, &app_event_tx);
-    if !settings.enabled()
-        || !config
-            .auth_config()
-            .is_login_method_allowed(ForcedLoginMethod::Chatgpt)
+    if !config
+        .auth_config()
+        .is_login_method_allowed(ForcedLoginMethod::Chatgpt)
     {
         return (settings, Some(SCAN_INTERVAL));
     }
@@ -291,24 +299,24 @@ async fn scan(
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_default();
-    let mut effective = settings;
-    if settings.auto_redeem.is_some() {
-        match auto_redeem_resets::read_settings(&config.config_layer_stack) {
-            Ok(current) => {
-                settings.auto_redeem = current;
-                effective.auto_redeem = current;
-            }
-            Err(err) => {
-                tracing::warn!(%err, "could not read reset settings");
-                effective.auto_redeem = None;
-            }
-        }
-    }
-    let plan = schedule.plan(effective, &context);
-    if settings.weekly && !plan.weekly && !control.has_changed().unwrap_or(true) {
+    // Other terminals write the same user layers but cannot wake this watch.
+    // Recheck even a cached opt-out, without sending backend requests while off.
+    settings.auto_redeem = auto_redeem_resets::read_settings(&config.config_layer_stack)
+        .unwrap_or_else(|err| {
+            tracing::warn!(%err, "could not read reset settings");
+            None
+        });
+    let plan = schedule.plan(settings, &context);
+    if settings.weekly
+        && !control.has_changed().unwrap_or(true)
+        && let Some((_, statuses)) = schedule
+            .statuses
+            .iter()
+            .find(|(ids, _)| ids == &plan.workspaces)
+    {
         *status_sink
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = schedule.statuses.clone();
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = statuses.clone();
     }
     if !plan.weekly && !plan.resets {
         return (settings, Some(plan.next));
@@ -473,12 +481,11 @@ async fn scan(
         }
     }
     if !control.has_changed().unwrap_or(true) {
-        schedule.weekly = Some(context.now_ms);
-        schedule.statuses = statuses;
+        schedule.statuses.push((plan.workspaces, statuses.clone()));
         schedule.save(&path);
         *status_sink
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = schedule.statuses;
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = statuses;
     }
     poll_notices(&notices, &store, &app_event_tx);
     (settings, Some(plan.next))
