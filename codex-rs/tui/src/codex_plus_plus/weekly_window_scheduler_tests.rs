@@ -288,33 +288,36 @@ async fn staggered_terminals_share_reset_deadline_and_take_over_for_all_imports(
         weekly: false,
         auto_redeem: Some(AutoRedeemResets::default()),
     };
-    let terminal = |now_ms, settings, preflight| {
-        let config = config.clone();
-        async move {
-            let (_state, control) = watch::channel(settings);
-            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-            scan(
-                ScanContext {
-                    config,
-                    now_ms,
-                    preflight,
-                    trigger: Trigger::Routine,
-                },
-                settings,
-                control,
-                Arc::default(),
-                Arc::new(Mutex::new(auto_redeem_resets::CompletionNotices::new())),
-                AppEventSender::new(tx),
-            )
-            .await
-        }
+    let terminal = |now_ms, settings, preflight, config: Config| async move {
+        let (_state, control) = watch::channel(settings);
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        scan(
+            ScanContext {
+                config,
+                now_ms,
+                preflight,
+                trigger: Trigger::Routine,
+            },
+            settings,
+            control,
+            Arc::default(),
+            Arc::new(Mutex::new(auto_redeem_resets::CompletionNotices::new())),
+            AppEventSender::new(tx),
+        )
+        .await
     };
-    let unsupported = Err(WeeklyWindowPingOutcome::UnsupportedRouting);
+    let mut api_only = config.clone();
+    api_only.forced_login_method = Some(ForcedLoginMethod::Api);
     assert_eq!(
-        terminal(0, settings, unsupported).await,
+        terminal(0, settings, Ok(()), api_only).await,
         (settings, Some(SCAN_INTERVAL))
     );
-    let supported = |now_ms| terminal(now_ms, settings, Ok(()));
+    let unsupported = Err(WeeklyWindowPingOutcome::UnsupportedRouting);
+    assert_eq!(
+        terminal(0, settings, unsupported, config.clone()).await,
+        (settings, Some(SCAN_INTERVAL))
+    );
+    let supported = |now_ms| terminal(now_ms, settings, Ok(()), config.clone());
     assert_eq!(supported(0).await, (settings, Some(SCAN_INTERVAL)));
     assert_eq!(
         supported(120_000).await,
@@ -332,7 +335,7 @@ async fn staggered_terminals_share_reset_deadline_and_take_over_for_all_imports(
         }),
     };
     assert_eq!(
-        terminal(301_000, stale, Ok(())).await,
+        terminal(301_000, stale, Ok(()), config.clone()).await,
         (settings, Some(SCAN_INTERVAL))
     );
     server.verify().await;
@@ -418,6 +421,9 @@ async fn weekly_follower_imports_status_and_distinct_policies_share_a_deadline()
     let plan = schedule.plan(profile, &context(120_000));
     assert!(plan.resets);
     assert_eq!(plan.next, Duration::from_secs(180));
+    let mut restricted = context(121_000);
+    restricted.config.forced_chatgpt_workspace_id = Some(vec!["work".to_string()]);
+    assert!(schedule.plan(base, &restricted).resets);
     for selection in [base, profile] {
         assert!(!schedule.plan(selection, &context(121_000)).resets);
     }

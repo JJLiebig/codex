@@ -15,6 +15,7 @@ use codex_login::WeeklyWindowError;
 use codex_login::WeeklyWindowRetryableError;
 use codex_login::WeeklyWindowUsage;
 use codex_model_provider::WeeklyWindowPingOutcome;
+use codex_protocol::config_types::ForcedLoginMethod;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
@@ -169,7 +170,7 @@ struct Schedule {
     weekly: Option<i64>,
     statuses: HashMap<AccountId, WeeklyWindowStatus>,
     resets: Option<i64>,
-    policies: Vec<AutoRedeemResets>,
+    policies: Vec<(AutoRedeemResets, Option<Vec<String>>)>,
     recovery: Option<i64>,
 }
 
@@ -219,6 +220,11 @@ impl Schedule {
             }
             // A profile can replace the base trigger table. Cover each distinct
             // enabled selection once in the same window, without moving its end.
+            let mut workspaces = context.config.auth_config().effective_chatgpt_workspaces();
+            if let Some(ids) = &mut workspaces {
+                ids.sort_unstable();
+            }
+            let policy = (policy, workspaces);
             if self.policies.contains(&policy) {
                 remaining
             } else {
@@ -259,7 +265,11 @@ async fn scan(
     let config = &context.config;
     let store = AccountStore::new(config.codex_home.to_path_buf());
     poll_notices(&notices, &store, &app_event_tx);
-    if !settings.enabled() {
+    if !settings.enabled()
+        || !config
+            .auth_config()
+            .is_login_method_allowed(ForcedLoginMethod::Chatgpt)
+    {
         return (settings, Some(SCAN_INTERVAL));
     }
     let mut fresh_redemption = auto_redeem_resets::FreshRedemption::Allowed;
