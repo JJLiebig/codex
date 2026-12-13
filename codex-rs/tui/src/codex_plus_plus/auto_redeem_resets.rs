@@ -73,7 +73,38 @@ fn user_settings(value: Option<toml::Value>) -> Option<AutoRedeemResets> {
         .then_some(settings)
 }
 
-pub(super) fn read_settings(config: &ConfigLayerStack) -> Result<Option<AutoRedeemResets>> {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum ResetVerification {
+    #[default]
+    Verified,
+    Retained(Option<AutoRedeemResets>),
+}
+
+impl ResetVerification {
+    // A failed save can remove permissions locally but must never grant them.
+    // Apply the same restriction at both scan and spend, even on receipt replay.
+    pub(super) fn read(self, config: &ConfigLayerStack) -> Result<Option<AutoRedeemResets>> {
+        let current = read_settings(config)?;
+        let Self::Retained(limit) = self else {
+            return Ok(current);
+        };
+        let (Some(mut current), Some(limit)) = (current, limit) else {
+            return Ok(None);
+        };
+        current.before_expiry_minutes = current
+            .before_expiry_minutes
+            .min(limit.before_expiry_minutes);
+        current.weekly_exhausted_min_wait_hours = current
+            .weekly_exhausted_min_wait_hours
+            .zip(limit.weekly_exhausted_min_wait_hours)
+            .map(|(a, b)| a.max(b));
+        Ok((current.before_expiry_minutes.is_some()
+            || current.weekly_exhausted_min_wait_hours.is_some())
+        .then_some(current))
+    }
+}
+
+fn read_settings(config: &ConfigLayerStack) -> Result<Option<AutoRedeemResets>> {
     let mut selection = None;
     for layer in config.layers_low_to_high() {
         let ConfigLayerSource::User { file, .. } = &layer.name else {
@@ -99,6 +130,7 @@ pub(super) async fn process_account(
     account_id: &AccountId,
     settings: &mut Option<AutoRedeemResets>,
     fresh_redemption: &FreshRedemption,
+    verification: ResetVerification,
 ) -> Result<()> {
     let Some(mut lease) = store.try_acquire_reset_mutation_lease(account_id)? else {
         return Ok(());
@@ -121,7 +153,7 @@ pub(super) async fn process_account(
             let mut credits = account.client.list_rate_limit_reset_credits().await?;
             credits.credits.retain(|credit| credit.id == id);
             let now = Utc::now().timestamp();
-            *settings = read_settings(&config.config_layer_stack)?;
+            *settings = verification.read(&config.config_layer_stack)?;
             let Some(current) = *settings else {
                 return Ok(());
             };
@@ -151,7 +183,7 @@ pub(super) async fn process_account(
                 return Ok(());
             }
             // Reconcile once at the spending boundary, after the network reads.
-            *settings = read_settings(&config.config_layer_stack)?;
+            *settings = verification.read(&config.config_layer_stack)?;
             let Some(current) = *settings else {
                 return Ok(());
             };

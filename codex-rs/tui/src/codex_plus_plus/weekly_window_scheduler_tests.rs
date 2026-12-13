@@ -56,6 +56,7 @@ async fn schedule_scans_on_time_and_observes_disable_until_dropped() {
     let release = Arc::new(tokio::sync::Notify::new());
     let task_release = Arc::clone(&release);
     let (state, receiver) = watch::channel(SchedulerSettings {
+        verification: ResetVerification::Verified,
         weekly: true,
         auto_redeem: None,
     });
@@ -86,8 +87,16 @@ async fn schedule_scans_on_time_and_observes_disable_until_dropped() {
     assert_eq!(scans.load(Ordering::Relaxed), 2);
 
     let active_scan = scheduler.state.subscribe();
-    scheduler.set_settings(/*weekly*/ false, /*auto_redeem*/ None);
-    scheduler.set_settings(/*weekly*/ false, Some(AutoRedeemResets::default()));
+    scheduler.set_settings(
+        /*weekly*/ false,
+        /*auto_redeem*/ None,
+        ResetVerification::Verified,
+    );
+    scheduler.set_settings(
+        /*weekly*/ false,
+        Some(AutoRedeemResets::default()),
+        ResetVerification::Verified,
+    );
     assert!(active_scan.has_changed().unwrap());
     tokio::task::yield_now().await;
     tokio::task::yield_now().await;
@@ -107,6 +116,7 @@ async fn reconciled_settings_survive_ticks_and_an_explicit_save_can_enable_again
     let observed = Arc::new(Mutex::new(Vec::new()));
     let task_observed = Arc::clone(&observed);
     let initial = SchedulerSettings {
+        verification: ResetVerification::Verified,
         weekly: false,
         auto_redeem: Some(AutoRedeemResets::default()),
     };
@@ -125,7 +135,11 @@ async fn reconciled_settings_survive_ticks_and_an_explicit_save_can_enable_again
     tokio::task::yield_now().await;
     tokio::time::advance(SCAN_INTERVAL).await;
     tokio::task::yield_now().await;
-    scheduler.set_settings(/*weekly*/ false, initial.auto_redeem);
+    scheduler.set_settings(
+        /*weekly*/ false,
+        initial.auto_redeem,
+        ResetVerification::Verified,
+    );
     tokio::task::yield_now().await;
     assert_eq!(
         *observed.lock().unwrap(),
@@ -138,6 +152,7 @@ fn scheduler_automation_is_enabled_by_either_setting() {
     assert!(!SchedulerSettings::default().enabled());
     assert!(
         SchedulerSettings {
+            verification: ResetVerification::Verified,
             weekly: true,
             auto_redeem: None,
         }
@@ -145,6 +160,7 @@ fn scheduler_automation_is_enabled_by_either_setting() {
     );
     assert!(
         SchedulerSettings {
+            verification: ResetVerification::Verified,
             weekly: false,
             auto_redeem: Some(AutoRedeemResets::default()),
         }
@@ -220,6 +236,7 @@ async fn staggered_terminals_share_reset_deadline_and_take_over_for_all_imports(
     let server = MockServer::start().await;
     config.chatgpt_base_url = server.uri();
     let store = AccountStore::new(home.path().into());
+    let mut other = None;
     for id in ["other", "active"] {
         let claims = json!({
             "email": format!("{id}@example.com"),
@@ -248,6 +265,9 @@ async fn staggered_terminals_share_reset_deadline_and_take_over_for_all_imports(
                 .set_automation_enabled(&profile.id, /*automation_enabled*/ false)
                 .unwrap()
         );
+        if id == "other" {
+            other = Some(profile.id);
+        }
         Mock::given(path("/oauth/token"))
             .and(wiremock::matchers::body_partial_json(
                 json!({"refresh_token":id}),
@@ -255,7 +275,7 @@ async fn staggered_terminals_share_reset_deadline_and_take_over_for_all_imports(
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "id_token":token, "access_token":token, "refresh_token":id
             })))
-            .expect(2)
+            .expect(if id == "other" { 3 } else { 2 })
             .mount(&server)
             .await;
         let reads = AtomicUsize::new(0);
@@ -274,7 +294,7 @@ async fn staggered_terminals_share_reset_deadline_and_take_over_for_all_imports(
                 ResponseTemplate::new(200)
                     .set_body_json(json!({"available_count":credits.len(),"credits":credits}))
             })
-            .expect(2)
+            .expect(if id == "other" { 3 } else { 2 })
             .mount(&server)
             .await;
     }
@@ -294,10 +314,11 @@ async fn staggered_terminals_share_reset_deadline_and_take_over_for_all_imports(
             "plan_type":"pro",
             "rate_limit":{"allowed":true,"limit_reached":false,"primary_window":null,"secondary_window":null}
         })))
-        .expect(4)
+        .expect(5)
         .mount(&server).await;
 
     let settings = SchedulerSettings {
+        verification: ResetVerification::Verified,
         weekly: false,
         auto_redeem: Some(AutoRedeemResets::default()),
     };
@@ -319,6 +340,15 @@ async fn staggered_terminals_share_reset_deadline_and_take_over_for_all_imports(
         )
         .await
     };
+    let failed = SchedulerSettings {
+        verification: ResetVerification::Retained(None),
+        auto_redeem: None,
+        ..settings
+    };
+    assert_eq!(
+        terminal(0, failed, Ok(()), config.clone()).await,
+        (failed, Some(SCAN_INTERVAL))
+    );
     let mut api_only = config.clone();
     api_only.forced_login_method = Some(ForcedLoginMethod::Api);
     assert_eq!(
@@ -350,6 +380,7 @@ async fn staggered_terminals_share_reset_deadline_and_take_over_for_all_imports(
     assert_eq!(supported(300_000).await, (settings, None));
     drop(owner);
     let stale = SchedulerSettings {
+        verification: ResetVerification::Verified,
         weekly: false,
         auto_redeem: Some(AutoRedeemResets {
             before_expiry_minutes: None,
@@ -360,6 +391,52 @@ async fn staggered_terminals_share_reset_deadline_and_take_over_for_all_imports(
         terminal(301_000, stale, Ok(()), config.clone()).await,
         (settings, Some(SCAN_INTERVAL))
     );
+    let phase = store
+        .acquire_reset_mutation_lease(&other.unwrap())
+        .unwrap()
+        .load_or_begin("pending")
+        .unwrap();
+    let codex_login::ResetAttemptPhase::Redeeming {
+        redeem_request_id, ..
+    } = phase
+    else {
+        panic!("expected pending redemption");
+    };
+    Mock::given(path("/api/codex/rate-limit-reset-credits/consume"))
+        .and(wiremock::matchers::body_partial_json(json!({
+            "credit_id":"pending","redeem_request_id": redeem_request_id
+        })))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"code":"no_credit","windows_reset":0})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    // A completed restricted pass covered only the active workspace.
+    let mut restricted = config.clone();
+    restricted.forced_chatgpt_workspace_id = Some(vec!["active".to_string()]);
+    let mut schedule = Schedule::default();
+    assert!(
+        schedule
+            .plan(
+                settings,
+                &ScanContext {
+                    config: restricted,
+                    now_ms: 601_000,
+                    preflight: Ok(()),
+                    trigger: Trigger::Routine
+                }
+            )
+            .resets
+    );
+    schedule.save(&home.path().join("weekly-window-scan.json"));
+    terminal(
+        602_000,
+        settings,
+        Err(WeeklyWindowPingOutcome::UnsupportedRouting),
+        config.clone(),
+    )
+    .await;
     server.verify().await;
 }
 
@@ -381,6 +458,7 @@ async fn explicit_save_survives_a_busy_lease() {
     ));
     assert_eq!(rx.recv().await, Some(Trigger::Routine));
     state.send_replace(SchedulerSettings {
+        verification: ResetVerification::Verified,
         weekly: false,
         auto_redeem: Some(AutoRedeemResets::default()),
     });
@@ -405,6 +483,7 @@ async fn weekly_follower_imports_status_and_distinct_policies_share_a_deadline()
     };
     schedule.save(&home.path().join("weekly-window-scan.json"));
     let settings = SchedulerSettings {
+        verification: ResetVerification::Verified,
         weekly: true,
         auto_redeem: None,
     };
@@ -428,10 +507,12 @@ async fn weekly_follower_imports_status_and_distinct_policies_share_a_deadline()
     .await;
     assert_eq!(*sink.lock().unwrap(), statuses);
     let base = SchedulerSettings {
+        verification: ResetVerification::Verified,
         weekly: true,
         auto_redeem: Some(AutoRedeemResets::default()),
     };
     let profile = SchedulerSettings {
+        verification: ResetVerification::Verified,
         weekly: true,
         auto_redeem: Some(AutoRedeemResets {
             before_expiry_minutes: None,

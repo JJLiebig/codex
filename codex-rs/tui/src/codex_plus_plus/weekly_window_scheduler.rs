@@ -23,6 +23,7 @@ use tokio::time::Instant;
 use crate::account_usage;
 use crate::app_event_sender::AppEventSender;
 use crate::codex_plus_plus::auto_redeem_resets;
+use crate::codex_plus_plus::auto_redeem_resets::ResetVerification;
 use crate::codex_plus_plus::preflight_native_account_maintenance;
 use crate::legacy_core::config::Config;
 
@@ -32,6 +33,7 @@ const MAX_STATUS_ACCOUNTS: usize = 64;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct SchedulerSettings {
+    verification: ResetVerification,
     weekly: bool,
     auto_redeem: Option<AutoRedeemResets>,
 }
@@ -60,6 +62,7 @@ pub(crate) struct WeeklyWindowScheduler {
 impl WeeklyWindowScheduler {
     pub(crate) fn spawn(config: Config, app_event_tx: AppEventSender) -> Self {
         let initial = SchedulerSettings {
+            verification: ResetVerification::Verified,
             weekly: config.weekly_usage_window_auto_start == WeeklyUsageWindowAutoStart::Enabled,
             auto_redeem: auto_redeem_resets::settings(&config.config_layer_stack),
         };
@@ -92,7 +95,12 @@ impl WeeklyWindowScheduler {
         }
     }
 
-    pub(crate) fn set_settings(&self, weekly: bool, auto_redeem: Option<AutoRedeemResets>) {
+    pub(super) fn set_settings(
+        &self,
+        weekly: bool,
+        auto_redeem: Option<AutoRedeemResets>,
+        verification: ResetVerification,
+    ) {
         if !weekly {
             self.statuses
                 .lock()
@@ -100,6 +108,7 @@ impl WeeklyWindowScheduler {
                 .clear();
         }
         let next = SchedulerSettings {
+            verification,
             weekly,
             auto_redeem,
         };
@@ -174,7 +183,7 @@ struct Schedule {
     statuses: Vec<(Workspaces, Statuses)>,
     resets: Option<i64>,
     policies: Vec<(AutoRedeemResets, Workspaces)>,
-    recovery: Option<i64>,
+    recovery: Vec<(AutoRedeemResets, Workspaces)>,
 }
 
 struct ScanPlan {
@@ -220,35 +229,33 @@ impl Schedule {
                 next,
             };
         };
-        let resets = if context.preflight.is_err() {
-            delay(self.recovery)
+        let remaining = delay(self.resets);
+        if remaining.is_zero() {
+            self.policies.clear();
+            self.recovery.clear();
+            self.resets = Some(context.now_ms);
         } else {
-            let remaining = delay(self.resets);
-            if remaining.is_zero() {
-                self.policies.clear();
-                self.resets = Some(context.now_ms);
-            } else {
-                next = next.min(remaining);
-            }
-            // A profile can replace the base trigger table. Cover each distinct
-            // enabled selection once in the same window, without moving its end.
-            let policy = (policy, workspaces.clone());
-            if self.policies.contains(&policy) {
-                remaining
-            } else {
-                self.policies.push(policy);
-                Duration::ZERO
-            }
-        };
-        if resets.is_zero() {
-            self.recovery = Some(context.now_ms);
-        } else {
-            next = next.min(resets);
+            next = next.min(remaining);
         }
+        // A profile can replace the base trigger table. Cover each distinct
+        // selection within one window. Fresh scans also handle pending requests.
+        let policy = (policy, workspaces.clone());
+        let recovery_due = !self.recovery.contains(&policy);
+        if recovery_due {
+            self.recovery.push(policy.clone());
+        }
+        let resets = if context.preflight.is_err() {
+            recovery_due
+        } else if self.policies.contains(&policy) {
+            false
+        } else {
+            self.policies.push(policy);
+            true
+        };
         ScanPlan {
             weekly,
             workspaces,
-            resets: resets.is_zero(),
+            resets,
             next,
         }
     }
@@ -301,7 +308,9 @@ async fn scan(
         .unwrap_or_default();
     // Other terminals write the same user layers but cannot wake this watch.
     // Recheck even a cached opt-out, without sending backend requests while off.
-    settings.auto_redeem = auto_redeem_resets::read_settings(&config.config_layer_stack)
+    settings.auto_redeem = settings
+        .verification
+        .read(&config.config_layer_stack)
         .unwrap_or_else(|err| {
             tracing::warn!(%err, "could not read reset settings");
             None
@@ -348,6 +357,7 @@ async fn scan(
                         account_id,
                         &mut settings.auto_redeem,
                         &fresh_redemption,
+                        settings.verification,
                     ),
                 ) => result,
                 // Explicit opt-out pauses persisted recovery; re-enabling resumes replay.

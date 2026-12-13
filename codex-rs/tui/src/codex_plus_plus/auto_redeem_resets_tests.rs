@@ -308,6 +308,15 @@ async fn live_settings_are_checked_once_before_spending_and_cached() {
     ];
     let replay_cases = [
         (
+            "failed verification retained exhaustion only",
+            "[auto_redeem_resets]\nbefore_expiry_minutes=60",
+            Some(30),
+            false,
+            0,
+            true,
+            "available",
+        ),
+        (
             "pending exhaustion disabled",
             "[auto_redeem_resets]\nbefore_expiry_minutes=60",
             None,
@@ -511,15 +520,27 @@ async fn live_settings_are_checked_once_before_spending_and_cached() {
             .mount(&server)
             .await;
         let mut cached = super::settings(&config.config_layer_stack);
+        let verification = if name == "failed verification retained exhaustion only" {
+            ResetVerification::Retained(Some(AutoRedeemResets {
+                before_expiry_minutes: None,
+                weekly_exhausted_min_wait_hours: NonZeroU64::new(72),
+            }))
+        } else {
+            ResetVerification::Verified
+        };
         let result = process_account(
             &config,
             &store,
             &profile.id,
             &mut cached,
             &FreshRedemption::Allowed,
+            verification,
         )
         .await;
-        if name == "unreadable settings" {
+        if name == "failed verification retained exhaustion only" {
+            result.unwrap();
+            assert_eq!(cached, None);
+        } else if name == "unreadable settings" {
             assert!(result.is_err());
         } else {
             result.unwrap();

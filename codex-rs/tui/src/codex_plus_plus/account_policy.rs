@@ -1,5 +1,6 @@
 //! Persistence for Codex++ global settings.
 
+use super::auto_redeem_resets::ResetVerification;
 use crate::app::App;
 use crate::app_server_session::AppServerSession;
 use crate::legacy_core::config::Config;
@@ -104,7 +105,14 @@ pub(crate) async fn persist_settings(
                         .current_mut()
                         .chat_widget
                         .sync_codex_plus_plus_settings_config(&app.config);
-                    sync_scheduler(app);
+                    sync_scheduler(
+                        app,
+                        ResetVerification::Retained(
+                            crate::codex_plus_plus::auto_redeem_resets_settings(
+                                &app.config.config_layer_stack,
+                            ),
+                        ),
+                    );
                 }
                 if let Some(write_err) = write_error {
                     app.chat_widget
@@ -181,7 +189,12 @@ pub(crate) async fn persist_settings(
                 .current_mut()
                 .chat_widget
                 .sync_codex_plus_plus_settings_config(&app.config);
-            sync_scheduler(app);
+            sync_scheduler(
+                app,
+                ResetVerification::Retained(crate::codex_plus_plus::auto_redeem_resets_settings(
+                    &app.config.config_layer_stack,
+                )),
+            );
         }
         app.chat_widget
             .codex_plus_plus_settings_verification_failed(err.to_string());
@@ -191,7 +204,7 @@ pub(crate) async fn persist_settings(
         .current_mut()
         .chat_widget
         .sync_codex_plus_plus_settings_config(&app.config);
-    sync_scheduler(app);
+    sync_scheduler(app, ResetVerification::Verified);
     let effective_auto_redeem =
         crate::codex_plus_plus::auto_redeem_resets_settings(&app.config.config_layer_stack);
     // Authoritative readback matching the request is success even if the write RPC was ambiguous.
@@ -229,15 +242,16 @@ pub(crate) async fn refresh_settings(app: &mut App) -> bool {
         .current_mut()
         .chat_widget
         .sync_codex_plus_plus_settings_config(&app.config);
-    sync_scheduler(app);
+    sync_scheduler(app, ResetVerification::Verified);
     true
 }
 
-fn sync_scheduler(app: &App) {
+fn sync_scheduler(app: &App, verification: ResetVerification) {
     if let Some(scheduler) = &app.weekly_window_scheduler {
         scheduler.set_settings(
             app.config.weekly_usage_window_auto_start == WeeklyUsageWindowAutoStart::Enabled,
             crate::codex_plus_plus::auto_redeem_resets_settings(&app.config.config_layer_stack),
+            verification,
         );
     }
 }
