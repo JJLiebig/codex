@@ -217,7 +217,7 @@ async fn connected_trust_cancellation_and_acceptance_control_task_creation() -> 
                     terminal.read_output(Duration::from_millis(/*millis*/ 50))?;
                 }
                 // This PTY is not the controlling terminal. Ctrl-Z must leave the record intact.
-                terminal.write_input(b"\x1a")?;
+                terminal.write_input(b"\x1a\x1a")?;
             }
             // Confirmations must be fresh input after the protected-screen transition.
             tokio::time::sleep(Duration::from_millis(/*millis*/ 200)).await;
