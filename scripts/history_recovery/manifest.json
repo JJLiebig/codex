@@ -99,5 +99,15 @@
     "checksum_variant": "crlf",
     "executable_version": "0.166.0-alpha.6",
     "executable_sha256": "925c7d0665ffa49b0dcf748e034a805a04da984164ac92301432073b47789b99"
-  }
+  },
+  "managed_windows_ahead": [
+    {
+      "upstream": "0f2f1d2c848b00d98373915bbeed986f4df56438",
+      "path": "codex-rs/state/thread_history_migrations/0011_thread_items_revision.sql",
+      "blob": "99d96b8d5cd3662961fc289c01ca98a9fb0559c8",
+      "sql": "-- A revision identifies the saved items in one physical rollout. Its byte offset\n-- must match the projection checkpoint, which older writers can advance alone.\nALTER TABLE thread_history_projection_state ADD COLUMN items_revision TEXT;\nALTER TABLE thread_history_projection_state ADD COLUMN items_revision_byte_offset INTEGER;\n\nUPDATE thread_history_projection_state\nSET items_revision = hex(randomblob(16)),\n    items_revision_byte_offset = next_rollout_byte_offset;\n",
+      "lf": "8f2255e6def60f62d25ab22149f032e89fda0966b6c1e8bbba77b58b56c388b266b5bd9ff89be690a51bb5f906eb5b10",
+      "crlf": "a8ae0cd09a26e688167ddcc68cd0105f0ce4d25dd1e058361be35865acfec9a35d7a77d836090493a450945f1679e892"
+    }
+  ]
 }
