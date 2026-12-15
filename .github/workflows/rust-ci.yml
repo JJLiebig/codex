@@ -77,7 +77,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@d124f86f28ff42855784ff3319f48ac182c248f8 # 1.99.1
         with:
           components: rustfmt
+      # repo-checks already checks changed Rust files on pull requests.
       - name: cargo fmt
+        if: github.event_name != 'pull_request'
         run: cargo fmt -- --config imports_granularity=Item --check
       - name: Rust benchmark smoke test
         run: just bench-smoke

@@ -10,6 +10,8 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
 
+from format_scope import prettier_file, repository_files
+
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 LOCKED_PYTHON_RUNNER = "codex-rs/scripts/run_locked_python_tool.py"
@@ -41,26 +43,13 @@ def just_formatter_group(*, check: bool) -> FormatterGroup:
     return FormatterGroup("Just", (Command(tuple(args)),))
 
 
-def rust_formatter_group(*, check: bool) -> FormatterGroup:
+def rust_formatter_group(files: list[Path], *, check: bool) -> FormatterGroup:
     rust_workspace = REPO_ROOT / "codex-rs"
-    repository_files = subprocess.check_output(
-        [
-            "git",
-            "ls-files",
-            "-z",
-            "--cached",
-            "--others",
-            "--exclude-standard",
-            "--",
-            "*.rs",
-        ],
-        cwd=REPO_ROOT,
-    ).split(b"\0")
-    rust_files = sorted(
-        os.path.relpath(REPO_ROOT / os.fsdecode(encoded_path), rust_workspace)
-        for encoded_path in repository_files
-        if encoded_path and (REPO_ROOT / os.fsdecode(encoded_path)).is_file()
-    )
+    rust_files = [
+        "./" + os.path.relpath(REPO_ROOT / path, rust_workspace)
+        for path in files
+        if path.suffix == ".rs"
+    ]
     # Git supplies every source file, including files Cargo cannot discover.
     # Do not recursively format child modules again or include ignored files.
     args = [
@@ -82,16 +71,9 @@ def rust_formatter_group(*, check: bool) -> FormatterGroup:
     return FormatterGroup("Rust", commands)
 
 
-def buildifier_formatter_group(*, check: bool) -> FormatterGroup:
-    repository_files = subprocess.check_output(
-        ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
-        cwd=REPO_ROOT,
-    ).split(b"\0")
+def buildifier_formatter_group(files: list[Path], *, check: bool) -> FormatterGroup:
     buildifier_files: list[str] = []
-    for encoded_path in repository_files:
-        if not encoded_path:
-            continue
-        path = Path(os.fsdecode(encoded_path))
+    for path in files:
         name = path.name
         if (
             name in {"BUILD", "WORKSPACE", "MODULE.bazel"}
@@ -100,8 +82,9 @@ def buildifier_formatter_group(*, check: bool) -> FormatterGroup:
             or ".bzl." in name
             or ".sky." in name
         ):
-            buildifier_files.append(path.as_posix())
-    buildifier_files.sort()
+            buildifier_files.append("./" + path.as_posix())
+    if not buildifier_files:
+        return FormatterGroup("Bazel/Starlark", ())
 
     # Invoke DotSlash explicitly because Windows does not honor shebangs.
     buildifier_args = [
@@ -114,7 +97,7 @@ def buildifier_formatter_group(*, check: bool) -> FormatterGroup:
     return FormatterGroup("Bazel/Starlark", (Command(tuple(buildifier_args)),))
 
 
-def python_sdk_formatter_group(*, check: bool) -> FormatterGroup:
+def python_sdk_formatter_group(files: list[str], *, check: bool) -> FormatterGroup:
     # Each `--project` retains its local dependency and Ruff configuration context.
     uv_run_args = [
         sys.executable,
@@ -142,13 +125,13 @@ def python_sdk_formatter_group(*, check: bool) -> FormatterGroup:
     return FormatterGroup(
         "Python SDK",
         (
-            Command((*uv_run_args, *lint_args, "sdk/python")),
-            Command((*format_args, "sdk/python")),
+            Command((*uv_run_args, *lint_args, "--force-exclude", *files)),
+            Command((*format_args, "--force-exclude", *files)),
         ),
     )
 
 
-def python_scripts_formatter_group(*, check: bool) -> FormatterGroup:
+def python_scripts_formatter_group(files: list[str], *, check: bool) -> FormatterGroup:
     args = [
         sys.executable,
         LOCKED_PYTHON_RUNNER,
@@ -159,18 +142,45 @@ def python_scripts_formatter_group(*, check: bool) -> FormatterGroup:
     ]
     if check:
         args.append("--check")
-    args.append(".")
+    args.extend(["--force-exclude", *files])
     return FormatterGroup("Python scripts", (Command(tuple(args)),))
 
 
-def formatter_groups(*, check: bool) -> tuple[FormatterGroup, ...]:
-    return (
-        just_formatter_group(check=check),
-        rust_formatter_group(check=check),
-        buildifier_formatter_group(check=check),
-        python_sdk_formatter_group(check=check),
-        python_scripts_formatter_group(check=check),
-    )
+def formatter_groups(
+    *, check: bool, full: bool, prettier: bool
+) -> list[FormatterGroup]:
+    files = repository_files(REPO_ROOT, full=full)
+    if prettier:
+        paths = ["./" + path.as_posix() for path in files if prettier_file(path)]
+        if not paths:
+            return []
+        return [
+            FormatterGroup(
+                "Prettier", (Command(("pnpm", "exec", "prettier", "--check", *paths)),)
+            )
+        ]
+
+    groups = [
+        rust_formatter_group(files, check=check),
+        buildifier_formatter_group(files, check=check),
+    ]
+    if Path("justfile") in files:
+        groups.append(just_formatter_group(check=check))
+
+    sdk, scripts = [], []
+    for path in files:
+        if path.suffix in {".py", ".pyi", ".ipynb"}:
+            target = sdk if path.parts[:2] == ("sdk", "python") else scripts
+            target.append("./" + path.as_posix())
+    if sdk:
+        groups.append(
+            python_sdk_formatter_group(["sdk/python"] if full else sdk, check=check)
+        )
+    if scripts:
+        groups.append(
+            python_scripts_formatter_group(["."] if full else scripts, check=check)
+        )
+    return [group for group in groups if group.commands]
 
 
 def run_formatter_group(group: FormatterGroup) -> FormatterResult:
@@ -205,8 +215,18 @@ def main() -> int:
         action="store_true",
         help="check formatting without modifying files",
     )
+    parser.add_argument(
+        "--all", action="store_true", help="format the entire repository"
+    )
+    parser.add_argument(
+        "--check-prettier", action="store_true", help="only check Prettier files"
+    )
     args = parser.parse_args()
-    groups = formatter_groups(check=args.check)
+    groups = formatter_groups(
+        check=args.check, full=args.all, prettier=args.check_prettier
+    )
+    if not groups:
+        return 0
 
     failures: list[str] = []
     with ThreadPoolExecutor(max_workers=len(groups)) as executor:

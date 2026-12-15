@@ -95,10 +95,19 @@ jobs:
         run: python3 scripts/readme_toc.py README.md
 
       - name: Check formatting (run `just fmt` to fix)
-        run: just fmt-check
+        env:
+          FORMAT_BASE: ${{ github.event.pull_request.base.sha }}
+        run: just fmt-check ${{ github.event_name != 'pull_request' && '--all' || '' }}
 
       - name: Prettier (run `pnpm run format:fix` to fix)
-        run: pnpm run format
+        env:
+          FORMAT_BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [[ -n "$FORMAT_BASE" ]]; then
+            python3 scripts/format.py --check-prettier
+          else
+            pnpm run format
+          fi
 
       - name: Check for a clean worktree
         if: always() && !cancelled()
