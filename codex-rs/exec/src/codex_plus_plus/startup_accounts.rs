@@ -34,26 +34,44 @@ where
     Fut: Future<Output = io::Result<Config>>,
 {
     network_policy.activate(&mut config);
+    let strict = config.requires_daybreak_account();
     if !provider_uses_first_party_auth_path(&config.model_provider)
         || config.automatic_account_selection == AutomaticAccountSelection::Disabled
         || is_workload_identity_selected()
         || read_codex_api_key_from_env().is_some()
         || read_codex_access_token_from_env().is_some()
     {
+        if strict {
+            return Err(config.no_daybreak_account());
+        }
         return Ok((config, bundle, None));
     }
     let mut accounts =
         match load_startup_accounts(&config.auth_config(), StartupAccountMode::Headless).await {
             Ok(accounts) => accounts,
+            Err(err) if strict => return Err(err),
             Err(err) => {
                 tracing::warn!(%err, "failed to load startup accounts");
                 return Ok((config, bundle, None));
             }
         };
+    if strict {
+        let daybreak = config
+            .account_daybreak(accounts.iter().map(|a| &a.candidate.id))
+            .await;
+        accounts.retain(|account| {
+            daybreak
+                .get(&account.candidate.id)
+                .is_some_and(|status| status.program().is_some())
+        });
+    }
     if !accounts
         .iter()
         .any(|account| account.candidate.automation_enabled && account.has_usable_capacity())
     {
+        if strict {
+            return Err(config.no_daybreak_account());
+        }
         return Ok((config, bundle, None));
     }
     // Keep the existing bootstrap handoff when quota selection has no candidate.
@@ -86,6 +104,7 @@ where
     .await
     {
         Ok(bundle) => bundle,
+        Err(err) if strict => return Err(io::Error::other(err)),
         Err(err) => {
             tracing::warn!(%err, "failed to activate the startup account");
             return Ok((config, bundle, None));
@@ -93,6 +112,13 @@ where
     };
     let mut config = rebuild_config(selected_bundle.clone()).await?;
     network_policy.activate(&mut config);
+    if strict {
+        config.daybreak_enabled = true;
+    } else if let Some(status) = config.account_daybreak([account_id]).await.get(account_id)
+        && let Some(enabled) = config.startup_daybreak(*status)
+    {
+        config.daybreak_enabled = enabled;
+    }
     Ok((config, selected_bundle, Some(account_id.clone())))
 }
 

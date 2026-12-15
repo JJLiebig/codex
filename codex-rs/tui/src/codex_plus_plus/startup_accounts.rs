@@ -9,8 +9,6 @@ use codex_config::types::AutomaticAccountSelection;
 use codex_login::AccountCandidate;
 use codex_login::AccountId;
 use codex_login::AccountStore;
-use codex_model_provider::accounts_daybreak;
-use codex_model_provider_info::OPENAI_PROVIDER_ID;
 
 use crate::AppServerTarget;
 use crate::account_picker;
@@ -41,6 +39,7 @@ pub(crate) async fn run_startup_account_picker(
     config: &Config,
     app_server_target: &AppServerTarget,
     auto_account: bool,
+    overrides: &mut Vec<(String, codex_config::TomlValue)>,
 ) -> color_eyre::Result<StartupAccountSelection> {
     if !app_server_target.supports_startup_account_picker()
         || !config.model_provider.requires_openai_auth
@@ -52,33 +51,34 @@ pub(crate) async fn run_startup_account_picker(
     } else {
         StartupAccountMode::Configured
     };
-    let accounts = load_startup_accounts(&config.auth_config(), mode).await?;
+    let mut accounts = load_startup_accounts(&config.auth_config(), mode).await?;
+    let strict = config.requires_daybreak_account();
     if accounts.is_empty() {
+        if strict {
+            return Err(config.no_daybreak_account().into());
+        }
         return continue_without_account(auto_account);
+    }
+    let daybreak = config
+        .account_daybreak(accounts.iter().map(|a| &a.candidate.id))
+        .await;
+    if strict {
+        for account in &mut accounts {
+            account.candidate.automation_enabled &= daybreak
+                .get(&account.candidate.id)
+                .is_some_and(|status| status.program().is_some());
+        }
     }
     let automatic_default_idx = recommended_automatic_index(&accounts);
     let selected_id = if auto_account {
         let Some(default_idx) = automatic_default_idx else {
+            if strict {
+                return Err(config.no_daybreak_account().into());
+            }
             return continue_without_account(auto_account);
         };
         accounts[default_idx].candidate.id.to_string()
     } else {
-        let daybreak = if config.model_catalog.is_none()
-            && config.model_provider_id == OPENAI_PROVIDER_ID
-            && config
-                .model_provider
-                .supports_cyber_access_programs(&config.model_provider_id)
-        {
-            accounts_daybreak(
-                &config.auth_config(),
-                accounts.iter().map(|account| &account.candidate.id),
-                &config.model_provider,
-                config.model.as_deref(),
-            )
-            .await
-        } else {
-            Default::default()
-        };
         let mut picker_candidates: Vec<_> = accounts
             .iter()
             .map(|account| {
@@ -100,9 +100,14 @@ pub(crate) async fn run_startup_account_picker(
         let manual_default_idx = account_picker::recommended_candidate_index(&picker_candidates);
         let (default_idx, mode) = match (config.automatic_account_selection, automatic_default_idx)
         {
-            (AutomaticAccountSelection::Enabled, Some(default_idx)) => {
-                (default_idx, account_picker::StartupAccountPickerMode::Timed)
-            }
+            (AutomaticAccountSelection::Daybreak, None) => (
+                manual_default_idx,
+                account_picker::StartupAccountPickerMode::NoDaybreakMatch,
+            ),
+            (
+                AutomaticAccountSelection::Enabled | AutomaticAccountSelection::Daybreak,
+                Some(default_idx),
+            ) => (default_idx, account_picker::StartupAccountPickerMode::Timed),
             (AutomaticAccountSelection::Enabled, None)
             | (AutomaticAccountSelection::Disabled, _) => (
                 manual_default_idx,
@@ -126,6 +131,14 @@ pub(crate) async fn run_startup_account_picker(
         .map(|account| account.candidate.id)
         .find(|id| id.as_str() == selected_id);
     if let Some(account_id) = selected_account_id.clone() {
+        let status = daybreak.get(&account_id).copied().unwrap_or_default();
+        if strict && status.program().is_none() {
+            // A manual choice outside the filter applies only to this launch.
+            overrides.push(("automatic_account_selection".into(), "enabled".into()));
+        }
+        if let Some(enabled) = config.startup_daybreak(status) {
+            overrides.push(("daybreak".into(), enabled.into()));
+        }
         let store = AccountStore::new(config.codex_home.to_path_buf());
         let store_mode = config.cli_auth_credentials_store_mode;
         let keyring_backend_kind = config.auth_keyring_backend_kind();
@@ -160,6 +173,7 @@ pub(super) fn account_picker_candidate(
     account_picker::AccountPickerCandidate {
         id: candidate.id.to_string(),
         email: candidate.display_label.clone(),
+        daybreak: None,
         plan_type: usage.and_then(|usage| usage.plan_type),
         available_resets: usage.and_then(|usage| usage.available_resets),
         primary_window_label: crate::chatwidget::limit_label_for_window(
@@ -184,7 +198,6 @@ pub(super) fn account_picker_candidate(
         in_use,
         is_current,
         is_default: false,
-        daybreak: None,
     }
 }
 

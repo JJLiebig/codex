@@ -132,6 +132,91 @@ fn request_accounts(requests: &[Request]) -> Vec<(&str, Option<&str>)> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn daybreak_startup_checks_the_requested_model_before_ranking() -> anyhow::Result<()> {
+    let (test, server, _) = imported_accounts(Some(2), /*credits_available*/ true).await?;
+    Mock::given(method("GET"))
+        .and(path("/backend-api/wham/accounts/check"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "accounts": ["workspace", "included", "credits", "current"].map(|id| json!({
+                "id": id, "workspace_backend_origin": "https://chatgpt.com",
+                "account_routing_override": "NO_CONSTRAINT"
+            }))
+        })))
+        .mount(&server)
+        .await;
+    for account in ["included", "credits"] {
+        let model = |slug: &str, supported: bool| {
+            let programs = if supported {
+                vec!["standard", "daybreak_blue"]
+            } else {
+                vec!["standard"]
+            };
+            json!({
+                "slug": slug, "display_name": slug, "base_instructions": "Test", "supported_reasoning_levels": [],
+                "shell_type": "disabled", "visibility": "list", "supported_in_api": true,
+                "priority": 0, "support_verbosity": false, "experimental_supported_tools": [],
+                "truncation_policy": {"mode": "tokens", "limit": 10000},
+                "available_access_programs": {"cyber": programs}
+            })
+        };
+        Mock::given(method("GET"))
+            .and(path("/backend-api/models"))
+            .and(header("authorization", format!("Bearer {account}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"models": [
+                model("limited", account == "credits"), model("both", true), model("neither", false)
+            ]})))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+    }
+    let command = |model: &str| {
+        let mut cmd = exec_command(&test, &server);
+        cmd.arg("-c")
+            .arg(format!("openai_base_url='{}/backend-api'", server.uri()))
+            .args(["-c", "features.cli_daybreak=true", "-m", model]);
+        cmd
+    };
+    for (model, args, expected) in [
+        ("limited", vec!["--auto-account=daybreak"], "credits"),
+        ("both", vec![], "included"),
+    ] {
+        let response = responses::mount_sse_once(&server, completed_response()).await;
+        command(model).args(args).arg("hello").assert().success();
+        let request = response.single_request();
+        assert_eq!(
+            request.header("authorization"),
+            Some(format!("Bearer {expected}"))
+        );
+        assert_eq!(
+            request.body_json()["access_programs"],
+            json!({"cyber": "daybreak_blue"})
+        );
+    }
+    std::fs::write(
+        test.home_path().join("config.toml"),
+        "automatic_account_selection = 'daybreak'",
+    )?;
+    command("neither")
+        .arg("hello")
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains(
+            "No eligible Daybreak account is available for neither",
+        ));
+    assert_eq!(
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.method.as_str() == "POST" && r.url.path().ends_with("/responses"))
+            .count(),
+        2
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn exec_uses_included_quota_then_credits_with_the_selected_policy() -> anyhow::Result<()> {
     for (included_used, expected) in [(2, "included"), (100, "credits")] {
         let (test, server, store) =
@@ -444,10 +529,13 @@ async fn exec_skips_imported_quota_for_opt_out_and_explicit_credentials() -> any
     for expected in ["current", "env-key", "provider-bearer"] {
         let (test, server, _store) = imported_accounts(Some(2), /*credits_available*/ true).await?;
         let response = responses::mount_sse_once(&server, completed_response()).await;
-        let mut cmd = review_command(&test, &server);
+        let mut cmd = exec_command(&test, &server);
         match expected {
             "current" => {
-                cmd.args(["-c", "automatic_account_selection='disabled'"]);
+                std::fs::write(
+                    test.home_path().join("config.toml"),
+                    "automatic_account_selection = 'disabled'",
+                )?;
             }
             "env-key" => {
                 cmd.env("CODEX_API_KEY", expected);

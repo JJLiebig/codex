@@ -97,6 +97,7 @@ fn account_picker_snapshot() {
     let view = new_view(
         &rows,
         /*selected_idx*/ 1,
+        StartupAccountPickerMode::Timed,
         /*seconds_remaining*/ Some(15),
     );
     let mut terminal =
@@ -116,7 +117,10 @@ fn account_picker_snapshot() {
     insta::assert_snapshot!("account_picker_startup", terminal.backend());
 
     let view = new_view(
-        &rows, /*selected_idx*/ 1, /*seconds_remaining*/ None,
+        &rows,
+        /*selected_idx*/ 1,
+        StartupAccountPickerMode::Manual,
+        /*seconds_remaining*/ None,
     );
     terminal
         .draw(|frame| view.render(frame.area(), frame.buffer_mut()))
@@ -131,6 +135,18 @@ fn account_picker_snapshot() {
         .expect("render narrow account picker");
 
     insta::assert_snapshot!("account_picker_narrow", terminal.backend());
+
+    let view = new_view(
+        &rows,
+        /*selected_idx*/ 1,
+        StartupAccountPickerMode::NoDaybreakMatch,
+        /*seconds_remaining*/ None,
+    );
+    terminal
+        .draw(|frame| view.render(frame.area(), frame.buffer_mut()))
+        .expect("render account picker without Daybreak match");
+
+    insta::assert_snapshot!("account_picker_no_daybreak_match", terminal.backend());
 }
 
 #[test]
@@ -176,6 +192,7 @@ fn enter_selects_highlighted_candidate() {
     let mut view = new_view(
         &rows,
         /*selected_idx*/ 1,
+        StartupAccountPickerMode::Timed,
         /*seconds_remaining*/ Some(15),
     );
 
@@ -225,19 +242,24 @@ async fn input_cancels_auto_selection() -> Result<()> {
     Ok(())
 }
 #[tokio::test(flavor = "current_thread", start_paused = true)]
-async fn manual_mode_waits_for_selection() {
-    let (_event_tx, event_rx) = mpsc::unbounded_channel();
-    let mut tui = crate::tui::test_support::make_test_tui().expect("test TUI");
-    let picker = run_startup_account_picker_with_events(
-        &mut tui,
-        vec![candidates()[0].clone()],
+async fn manual_modes_wait_for_selection() {
+    for mode in [
         StartupAccountPickerMode::Manual,
-        UnboundedReceiverStream::new(event_rx),
-    );
-    tokio::pin!(picker);
-    tokio::time::advance(STARTUP_AUTO_PICK_AFTER + Duration::from_secs(1)).await;
-    let result = tokio::time::timeout(Duration::ZERO, &mut picker).await;
-    assert!(result.is_err());
+        StartupAccountPickerMode::NoDaybreakMatch,
+    ] {
+        let (_event_tx, event_rx) = mpsc::unbounded_channel();
+        let mut tui = crate::tui::test_support::make_test_tui().expect("test TUI");
+        let picker = run_startup_account_picker_with_events(
+            &mut tui,
+            vec![candidates()[0].clone()],
+            mode,
+            UnboundedReceiverStream::new(event_rx),
+        );
+        tokio::pin!(picker);
+        tokio::time::advance(STARTUP_AUTO_PICK_AFTER + Duration::from_secs(1)).await;
+        let result = tokio::time::timeout(Duration::ZERO, &mut picker).await;
+        assert!(result.is_err(), "{mode:?} picker completed without input");
+    }
 }
 
 #[test]

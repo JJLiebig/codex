@@ -2832,7 +2832,6 @@ fn merge_interactive_cli_flags(interactive: &mut TuiCli, mut subcommand_cli: Tui
         strict_config,
         approval_policy,
         web_search,
-        auto_account,
         no_alt_screen,
         no_daemon,
         prompt,
@@ -2850,7 +2849,6 @@ fn merge_interactive_cli_flags(interactive: &mut TuiCli, mut subcommand_cli: Tui
     if web_search {
         interactive.web_search = true;
     }
-    interactive.auto_account |= auto_account;
     interactive.no_alt_screen |= no_alt_screen;
     interactive.no_daemon |= no_daemon;
     if strict_config {
@@ -3361,14 +3359,28 @@ enabled = true
     }
 
     #[test]
+    fn auto_account_preserves_positional_prompts_and_exec_inherits_daybreak() {
+        let cli = MultitoolCli::try_parse_from(["codex", "--auto-account", "daybreak"]).unwrap();
+        assert_eq!(cli.interactive.prompt.as_deref(), Some("daybreak"));
+        assert_eq!(cli.interactive.auto_account.as_deref(), Some("any"));
+        let cli =
+            MultitoolCli::try_parse_from(["codex", "--auto-account=daybreak", "exec", "hello"])
+                .unwrap();
+        let Some(Subcommand::Exec(mut exec)) = cli.subcommand else {
+            panic!("expected exec")
+        };
+        exec.shared
+            .inherit_exec_root_options(&cli.interactive.shared);
+        assert_eq!(exec.auto_account.as_deref(), Some("daybreak"));
+    }
+
+    #[test]
     fn auto_account_is_exposed_in_help() {
         let help = help_from_args(&["codex", "--help"]);
 
         assert!(help.contains("--auto-account"), "{help}");
         assert!(
-            help.contains(
-                "Immediately select the recommended eligible account without showing the startup picker."
-            ),
+            help.contains("require Daybreak access for the requested model"),
             "{help}"
         );
     }

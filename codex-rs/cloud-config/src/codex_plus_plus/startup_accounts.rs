@@ -88,7 +88,7 @@ pub async fn load_startup_accounts(
         }
     };
     let automatic = mode == StartupAccountMode::ExplicitAutomatic
-        || config.automatic_account_selection == AutomaticAccountSelection::Enabled;
+        || config.automatic_account_selection != AutomaticAccountSelection::Disabled;
     if let Some(auth) = &root_auth
         && !root_auth_allows_selection(auth, automatic)
     {

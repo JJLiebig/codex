@@ -163,7 +163,7 @@ pub(super) async fn run_main_inner(
     let embedded_network_policy =
         codex_app_server_client::EmbeddedNetworkPolicy::load(&launch_loader_overrides).await;
     let workload_identity_selected = is_workload_identity_selected();
-    if workload_identity_selected && cli.auto_account {
+    if workload_identity_selected && cli.auto_account.is_some() {
         return Err(std::io::Error::other(
             "no eligible account is available for --auto-account",
         ));
@@ -208,6 +208,9 @@ pub(super) async fn run_main_inner(
                 overrides_root_permissions: false,
             });
         }
+    }
+    if cli.auto_account.as_deref() == Some("daybreak") {
+        cli_kv_overrides.push(("automatic_account_selection".into(), "daybreak".into()));
     }
     // Like --model, --search applies to the thread without configuring the daemon.
     // Append it after explicit -c overrides to preserve its precedence.
@@ -316,7 +319,7 @@ pub(super) async fn run_main_inner(
     let initial_screen = if cli.resume_picker || cli.fork_picker || cli.agents_overview {
         startup_draft::StartupDraftInitialScreen::SessionPicker
     } else if !cli.cloud.enabled
-        && !cli.auto_account
+        && cli.auto_account.is_none()
         && !cli.oss
         && explicit_remote_endpoint.is_none()
         && (reuse_implicit_local_daemon || embedded_search_preflight)
@@ -329,7 +332,7 @@ pub(super) async fn run_main_inner(
         )
     {
         startup_draft::StartupDraftInitialScreen::Onboarding
-    } else if !cli.auto_account
+    } else if cli.auto_account.is_none()
         && !cli.oss
         && explicit_remote_endpoint.is_none()
         && !workload_identity_selected
@@ -644,7 +647,8 @@ pub(super) async fn run_main_inner(
             startup_draft.tui_mut(),
             &config,
             &app_server_target,
-            cli.auto_account,
+            cli.auto_account.is_some(),
+            &mut cli_kv_overrides,
         )
         .await
         .map_err(std::io::Error::other)?

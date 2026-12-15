@@ -153,14 +153,14 @@ fn unsupported_settings_save_only_the_visible_settings() {
 fn redemption_toggles_save_independently() {
     for (row, expected) in [
         (
-            2,
+            3,
             AutoRedeemResets {
                 before_expiry_minutes: None,
                 weekly_exhausted_min_wait_hours: None,
             },
         ),
         (
-            3,
+            4,
             AutoRedeemResets {
                 weekly_exhausted_min_wait_hours: std::num::NonZeroU64::new(72),
                 ..AutoRedeemResets::default()
@@ -202,8 +202,8 @@ fn redemption_rows_describe_configured_thresholds() {
     );
     assert_eq!(
         [
-            params.items[2].description.as_deref(),
-            params.items[3].description.as_deref()
+            params.items[3].description.as_deref(),
+            params.items[4].description.as_deref()
         ],
         [
             Some("Within 15m of expiry."),
@@ -220,6 +220,7 @@ fn weekly_setting_saves_full_selection() {
         ModelCapacityRetryMode::Bounded,
     );
 
+    view.handle_key_event(KeyEvent::from(KeyCode::Down));
     view.handle_key_event(KeyEvent::from(KeyCode::Down));
     view.handle_key_event(KeyEvent::from(KeyCode::Char(' ')));
     view.handle_key_event(KeyEvent::from(KeyCode::Enter));
@@ -251,10 +252,9 @@ fn capacity_setting_saves_indefinite_mode() {
         ModelCapacityRetryMode::Bounded,
     );
 
-    view.handle_key_event(KeyEvent::from(KeyCode::Down));
-    view.handle_key_event(KeyEvent::from(KeyCode::Down));
-    view.handle_key_event(KeyEvent::from(KeyCode::Down));
-    view.handle_key_event(KeyEvent::from(KeyCode::Down));
+    for _ in 0..5 {
+        view.handle_key_event(KeyEvent::from(KeyCode::Down));
+    }
     view.handle_key_event(KeyEvent::from(KeyCode::Char(' ')));
     view.handle_key_event(KeyEvent::from(KeyCode::Enter));
 
@@ -285,7 +285,7 @@ fn compact_tool_activity_saves_full_selection() {
         ModelCapacityRetryMode::Bounded,
     );
 
-    for _ in 0..5 {
+    for _ in 0..6 {
         view.handle_key_event(KeyEvent::from(KeyCode::Down));
     }
     view.handle_key_event(KeyEvent::from(KeyCode::Char(' ')));
@@ -302,7 +302,7 @@ fn compact_tool_activity_saves_full_selection() {
 
 #[test]
 fn herdr_question_toggles_save_independently() {
-    for row in [6, 7] {
+    for row in [7, 8] {
         let (mut view, mut rx) = settings_view(AutomaticOn, WeeklyOn, CapacityBounded);
         for _ in 0..row {
             view.handle_key_event(KeyEvent::from(KeyCode::Down));
@@ -318,9 +318,37 @@ fn herdr_question_toggles_save_independently() {
         assert_eq!(
             herdr_questions,
             HerdrQuestions {
-                keep_on_message: row != 6,
-                keep_on_turn_completion: row != 7,
+                keep_on_message: row != 7,
+                keep_on_turn_completion: row != 8,
             }
+        );
+    }
+}
+
+#[test]
+fn daybreak_selection_saves_and_survives_unrelated_toggles() {
+    for (current, row, expected) in [
+        (AutomaticDaybreak, 2, AutomaticDaybreak),
+        (AutomaticOn, 1, AutomaticDaybreak),
+        (AutomaticDaybreak, 0, AutomaticOff),
+        (AutomaticDaybreak, 1, AutomaticOn),
+    ] {
+        let (mut view, mut rx) = settings_view(current, WeeklyOn, CapacityBounded);
+        for _ in 0..row {
+            view.handle_key_event(KeyEvent::from(KeyCode::Down));
+        }
+        view.handle_key_event(KeyEvent::from(KeyCode::Char(' ')));
+        view.handle_key_event(KeyEvent::from(KeyCode::Enter));
+        let AppEvent::PersistCodexPlusPlusSettings {
+            automatic_account_selection,
+            ..
+        } = rx.try_recv().unwrap()
+        else {
+            panic!("expected settings save")
+        };
+        assert_eq!(
+            automatic_account_selection, expected,
+            "{current:?} row {row}"
         );
     }
 }

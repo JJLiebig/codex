@@ -24,6 +24,7 @@ pub(crate) async fn persist_settings(
     let automatic = match automatic_account_selection {
         AutomaticAccountSelection::Enabled => "enabled",
         AutomaticAccountSelection::Disabled => "disabled",
+        AutomaticAccountSelection::Daybreak => "daybreak",
     };
     let mut writes = vec![crate::config_update::replace_config_value(
         "automatic_account_selection",
@@ -133,6 +134,7 @@ pub(crate) async fn persist_settings(
         .and_then(serde_json::Value::as_str)
     {
         Some("disabled") => AutomaticAccountSelection::Disabled,
+        Some("daybreak") => AutomaticAccountSelection::Daybreak,
         _ => AutomaticAccountSelection::Enabled,
     };
     let effective_weekly = match response
