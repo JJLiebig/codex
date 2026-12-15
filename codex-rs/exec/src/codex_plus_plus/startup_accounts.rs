@@ -111,7 +111,13 @@ where
     };
     let account_id = &account.candidate.id;
     let selected_bundle = match cloud_config_bundle_loader_for_selected_account(
-        config.auth_config(),
+        network_policy.bind_bootstrap_auth(codex_login::AuthConfig {
+            chatgpt_base_url: codex_cloud_config::configured_discovery_url(
+                &config.config_layer_stack,
+            )
+            .map(str::to_owned),
+            ..config.auth_config()
+        }),
         Some(account_id),
         config.config_layer_stack.requirements_toml(),
         bundle.config_server_resolution(),

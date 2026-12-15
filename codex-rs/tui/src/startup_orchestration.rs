@@ -402,12 +402,10 @@ pub(super) async fn run_main_inner(
             err
         }
     })?;
+    let bootstrap_auth = bootstrap_auth_config(&codex_home, &presentation.bootstrap_config)?;
     let resolution = if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
         codex_cloud_config::ensure_config_server_login(
-            embedded_network_policy.bind_bootstrap_auth(bootstrap_auth_config(
-                &codex_home,
-                &presentation.bootstrap_config,
-            )?),
+            embedded_network_policy.bind_bootstrap_auth(bootstrap_auth.clone()),
             presentation
                 .bootstrap_config
                 .config_layer_stack
@@ -645,6 +643,11 @@ pub(super) async fn run_main_inner(
         LocalSettings::from_layers(&config.codex_home, &config.config_layer_stack)?;
     startup_draft.apply_settings(&local_settings, config.cwd.as_path());
 
+    // Workspace policy can change the backend for requests, but not its own discovery URL.
+    let policy_auth = app_server_target.auth_config_for_cloud_loader(AuthConfig {
+        chatgpt_base_url: bootstrap_auth.chatgpt_base_url,
+        ..config.auth_config()
+    });
     let (initial_account_id, reload_cloud_config) = if workload_identity_selected {
         (None, false)
     } else {
@@ -682,7 +685,7 @@ pub(super) async fn run_main_inner(
     if reload_cloud_config {
         cloud_config_bundle = startup_draft
             .run_until(cloud_config_bundle_loader_for_selected_account(
-                config.auth_config(),
+                embedded_network_policy.bind_bootstrap_auth(policy_auth.clone()),
                 initial_account_id.as_ref(),
                 config.config_layer_stack.requirements_toml(),
                 cloud_config_bundle.config_server_resolution(),
@@ -706,9 +709,7 @@ pub(super) async fn run_main_inner(
     } else if !workload_identity_selected {
         cloud_config_bundle = startup_draft
             .run_until(managed_config_bundle_loader_for_storage(
-                embedded_network_policy.bind_bootstrap_auth(
-                    app_server_target.auth_config_for_cloud_loader(config.auth_config()),
-                ),
+                embedded_network_policy.bind_bootstrap_auth(policy_auth.clone()),
                 config.config_layer_stack.requirements_toml(),
                 /*enable_codex_api_key_env*/ false,
                 cloud_config_bundle.config_server_resolution(),
@@ -1045,8 +1046,9 @@ pub(super) async fn run_main_inner(
 
     set_default_client_residency_requirement(config.enforce_residency.value());
 
-    // The initial approval preset is validated against the selected thread's config.
-    if cli.initial_approval_preset.is_none()
+    // Resume verifies the actual roots returned by the server, including read-only ones.
+    if !(cli.resume_picker || cli.resume_last || cli.resume_session_id.is_some())
+        && cli.initial_approval_preset.is_none()
         && let Some(warning) = add_dir_warning_message(
             &cli.add_dir,
             &config.permissions.effective_permission_profile(),
@@ -1110,7 +1112,7 @@ pub(super) async fn run_main_inner(
         let (non_blocking, guard) = non_blocking(log_file);
         let env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
             EnvFilter::new(
-                "codex_core=info,codex_tui=info,codex_rmcp_client=info,codex_realtime_webrtc=warn",
+                "codex_core=info,codex_plugin_materialization=info,codex_tui=info,codex_rmcp_client=info,codex_realtime_webrtc=warn",
             )
         });
         let file_layer = tracing_subscriber::fmt::layer()
@@ -1209,6 +1211,7 @@ pub(super) async fn run_main_inner(
         overrides,
         cli_kv_overrides,
         cloud_config_bundle,
+        policy_auth.chatgpt_base_url,
         feedback,
         log_db,
         state_db,

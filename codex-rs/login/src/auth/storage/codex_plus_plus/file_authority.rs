@@ -5,10 +5,8 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::path::PathBuf;
 
-use super::super::AuthDotJson;
-use super::super::AuthStorageBackend;
 use super::super::FileAuthStorage;
-use crate::account_lease::AuthRefreshGuard;
+use serde::Serialize;
 
 #[derive(Clone, Debug)]
 pub(in super::super) struct FileAuthorityMarker {
@@ -33,54 +31,19 @@ impl FileAuthorityMarker {
         }
     }
 
-    pub(in super::super) fn load_authoritative(
-        &self,
-        file_storage: &FileAuthStorage,
-        guard: &AuthRefreshGuard,
-    ) -> io::Result<Option<AuthDotJson>> {
-        if !self.is_active()? {
-            return Ok(None);
-        }
-        let auth = file_storage.load_with_guard(guard)?.ok_or_else(|| {
+    pub(in super::super) fn authoritative<T>(&self, value: Option<T>) -> io::Result<Option<T>> {
+        value.map(Some).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::NotFound,
                 "authoritative auth file is missing",
             )
-        })?;
-        Ok(Some(auth))
+        })
     }
 
-    pub(in super::super) fn save_if_authoritative(
-        &self,
-        file_storage: &FileAuthStorage,
-        auth: &AuthDotJson,
-        guard: &AuthRefreshGuard,
-    ) -> io::Result<bool> {
-        if !self.is_active()? {
-            return Ok(false);
-        }
-        file_storage.save_with_guard(auth, guard)?;
-        Ok(true)
-    }
-
-    pub(in super::super) fn save_fallback(
-        &self,
-        file_storage: &FileAuthStorage,
-        auth: &AuthDotJson,
-        guard: &AuthRefreshGuard,
-    ) -> io::Result<()> {
-        self.activate()?;
-        file_storage.save_with_guard(auth, guard)
-    }
-
-    pub(in super::super) fn prepare_keyring_save(
-        &self,
-        auth: &AuthDotJson,
-        guard: &AuthRefreshGuard,
-    ) -> io::Result<()> {
+    pub(in super::super) fn prepare_keyring_save(&self, auth: &impl Serialize) -> io::Result<()> {
         if self.is_active()? {
             let codex_home = self.path.parent().ok_or(io::ErrorKind::InvalidInput)?;
-            FileAuthStorage::new(codex_home.to_path_buf()).save_with_guard(auth, guard)?;
+            FileAuthStorage::new(codex_home.to_path_buf()).write(auth)?;
         }
         Ok(())
     }

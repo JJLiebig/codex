@@ -30,7 +30,7 @@ impl ChatWidget {
     pub(super) fn can_submit_prompt_now(&self) -> bool {
         !self.cloud_input_waiting()
             && self.is_session_configured()
-            && !self.is_plan_streaming_in_tui()
+            && (!self.is_plan_streaming_in_tui() || self.turn_lifecycle.is_persistent_turn())
             && !self.input_queue.submissions_paused()
             && !self.input_queue.rate_limit_recovery_pending
             && (!self.input_queue.user_turn_pending_start || self.turn_lifecycle.agent_turn_running)
@@ -105,11 +105,21 @@ impl ChatWidget {
             }
             return;
         }
+        if matches!(
+            input_result,
+            InputResult::Command(_)
+                | InputResult::ServiceTierCommand(_)
+                | InputResult::CommandWithArgs(..)
+        ) {
+            self.dismiss_getting_started();
+        }
         let follow_transcript = match &input_result {
             // Opening settings is not a request to leave the current reading anchor.
             // Inline commands still follow so their output (including usage errors) is visible.
+            InputResult::Command(SlashCommand::Goal) if self.persistent_mode_available() => false,
             InputResult::Command(
                 SlashCommand::Model
+                | SlashCommand::Persistent
                 | SlashCommand::Presets
                 | SlashCommand::Keymap
                 | SlashCommand::Memories
@@ -150,18 +160,14 @@ impl ChatWidget {
                         self.queue_user_message(user_message);
                         return;
                     }
-                    // Submitted is emitted when user submits.
-                    // Reset any reasoning header only when we are actually submitting a turn.
-                    self.reasoning_buffer.clear();
-                    self.reasoning_header = None;
-                    self.reasoning_summary_parts.clear();
-                    self.set_status_header(String::from("Working"));
-                    self.submit_user_message_with_history_and_shell_escape_policy(
-                        user_message,
-                        UserMessageHistoryRecord::UserMessageText,
-                        ShellEscapePolicy::Allow,
-                        UserMessageSource::DirectEnter,
-                    );
+                    // A persistent steer continues the current streamed reasoning item.
+                    if !self.turn_lifecycle.is_persistent_turn() {
+                        self.reasoning_buffer.clear();
+                        self.reasoning_header = None;
+                        self.reasoning_summary_parts.clear();
+                        self.set_status_header(String::from("Working"));
+                    }
+                    self.submit_prompt(user_message, UserMessageSource::DirectEnter);
                 } else {
                     self.queue_user_message(user_message);
                 }
@@ -172,7 +178,12 @@ impl ChatWidget {
                 action,
                 pending_pastes,
             } => {
-                let user_message = self.user_message_from_submission(text, text_elements);
+                // Queue just the settings command. Images belong to the next draft.
+                let user_message = if action == QueuedInputAction::PersistentCommand {
+                    UserMessage::from(text)
+                } else {
+                    self.user_message_from_submission(text, text_elements)
+                };
                 if self.queue_user_message_with_options(user_message, action, pending_pastes) {
                     self.app_event_tx.send(AppEvent::FollowTranscript);
                 }
@@ -263,8 +274,11 @@ impl ChatWidget {
             && !self.is_user_turn_pending_or_running()
             && !self.input_queue.submissions_paused()
             && !self.input_queue.rate_limit_recovery_pending;
-        if action != QueuedInputAction::ParseSlash {
-            self.empty_state_animation.borrow_mut().dismiss();
+        if !matches!(
+            action,
+            QueuedInputAction::ParseSlash | QueuedInputAction::PersistentCommand
+        ) {
+            self.dismiss_turn_welcome(/*replay_kind*/ None);
         }
         if !should_run_now || action != QueuedInputAction::Plain {
             let queued_slash_prompt = action == QueuedInputAction::ParseSlash
@@ -343,7 +357,7 @@ impl ChatWidget {
 
     /// If idle and there are queued inputs, submit exactly one to start the next turn.
     pub(crate) fn maybe_send_next_queued_input(&mut self) -> bool {
-        if !self.app_event_tx.view_focused() {
+        if self.cloud_connection_pending() || !self.app_event_tx.view_focused() {
             return false;
         }
         if self.thread_stream_disconnected
@@ -352,6 +366,7 @@ impl ChatWidget {
             || self.fork_in_progress
             || self.has_misalignment_policy_violation()
             || self.input_queue.submissions_paused()
+            || self.daybreak_refresh_pending
             || self.input_queue.rate_limit_recovery_pending
             || self.input_queue.recovered_queue
             || self.input_queue.recovered_answers
@@ -462,7 +477,8 @@ impl ChatWidget {
                     }
                     break;
                 }
-                QueuedInputAction::ParseSlash => {
+                QueuedInputAction::ParseSlash | QueuedInputAction::PersistentCommand => {
+                    self.dismiss_getting_started();
                     let drain = self.submit_queued_slash_prompt(queued_message);
                     if drain == QueueDrain::Stop {
                         submitted_follow_up = self.is_user_turn_pending_or_running();
@@ -506,6 +522,8 @@ impl ChatWidget {
             self.input_queue.recovered_answers = false;
         }
         let has_queued = self.has_queued_follow_up_messages();
+        self.input_queue.recovered_queue &=
+            has_queued || !self.input_queue.pending_steers.is_empty();
         if let Some(questions) = &mut self.bottom_pane.questions {
             questions.has_queued_messages = has_queued;
         }

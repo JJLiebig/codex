@@ -38,11 +38,11 @@ fn observed_storage_forwards_guarded_operations_and_preserves_rollback_file() ->
             openai_api_key: Some("rollback-file".into()),
             ..auth.clone()
         };
-        FileAuthStorage::new(home.path().to_path_buf()).save_with_guard(&fallback, &guard)?;
+        FileAuthStorage::new(home.path().to_path_buf()).save(&fallback)?;
         if mode == AuthCredentialsStoreMode::Keyring {
             storage.save_preserving_file(&auth)?;
             assert_eq!(
-                FileAuthStorage::new(home.path().to_path_buf()).load_with_guard(&guard)?,
+                FileAuthStorage::new(home.path().to_path_buf()).load()?,
                 Some(fallback)
             );
         }

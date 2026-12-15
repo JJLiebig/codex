@@ -116,9 +116,8 @@ pub(super) async fn configure(
     let caller_auth = config.auth_config();
     let load_default_policy = async {
         let bootstrap_config = config_manager
-            .load_startup_config(Some(config.cwd.to_path_buf()))
-            .await?
-            .config;
+            .load_embedded_startup_config(&config.cwd)
+            .await?;
         let bootstrap_auth = codex_login::AuthConfig {
             chatgpt_base_url: Some(bootstrap_config.chatgpt_base_url.clone()),
             forced_login_method: bootstrap_config.forced_login_method,

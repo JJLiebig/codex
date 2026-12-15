@@ -128,6 +128,34 @@ fn selected_profile_round_trips_without_losing_metadata() {
 }
 
 #[test]
+fn imported_marker_and_handoff_preserve_the_inactive_login() -> anyhow::Result<()> {
+    let home = tempdir()?;
+    let store = AccountStore::new(home.path().to_path_buf());
+    let first = import_test_account(&store, home.path(), "first", "account-a");
+    let other = import_test_account(&store, home.path(), "second", "account-b");
+    let active = load_auth(&store.account_home(&first.id)).unwrap();
+    let inactive = load_auth(&store.account_home(&other.id)).unwrap();
+    let path = home.path().join("auth.json");
+    let mut record = serde_json::to_value(&active)?;
+    record["other_sessions"] = serde_json::json!([inactive]);
+    std::fs::write(&path, serde_json::to_vec(&record)?)?;
+
+    store.import_current(Some("first".to_string()), FILE, Default::default())?;
+    assert_eq!(
+        export(&store),
+        AccountHandoffOutcome::Completed(first.clone())
+    );
+    assert_eq!(reconcile(&store), AccountHandoffOutcome::Completed(first));
+    let after: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?)?;
+    assert_eq!(after["other_sessions"], record["other_sessions"]);
+    assert_eq!(
+        serde_json::from_value::<AuthDotJson>(after)?,
+        root_marker(active)
+    );
+    Ok(())
+}
+
+#[test]
 fn reconciliation_uses_the_freshest_matching_auth() {
     for (root_refresh_offset, preserve_profile) in [(Some(3), false), (Some(1), true), (None, true)]
     {

@@ -819,7 +819,12 @@ async fn start_if_idle(
         turn_context.extension_data.insert(context);
     }
     Ok(session
-        .start_task(turn_context, task_input, RegularTask::new())
+        .register_task(
+            turn_context,
+            task_input,
+            RegularTask::new(),
+            Some(&turn_state),
+        )
         .await)
 }
 
@@ -1138,15 +1143,27 @@ impl Session {
         };
         self.bind_realtime_handoffs_to_turn(std::slice::from_ref(&input), active_turn_id)
             .await;
-        self.input_queue
-            .extend_pending_input_and_notify_for_turn_state(
-                active_turn.turn_state.as_ref(),
+        let user_steer =
+            matches!(&input, TurnInput::UserInput { metadata, .. } if metadata.origin.is_user());
+        {
+            // Keep the steer and its delivery hold in the same batch, even if
+            // verification opens after the message arrives.
+            let mut state = active_turn.turn_state.lock().await;
+            self.input_queue.enqueue_and_notify(
+                &mut state,
                 vec![InputQueueEntry {
                     input,
                     additional_context: additional_context.take().map(SubmittedAdditionalContext),
                 }],
-            )
-            .await;
+            );
+            if user_steer {
+                state.pending_input.queued_steer = Some(
+                    self.services
+                        .elicitations
+                        .on_user_steer(&active_task.turn_context.retained_prompts),
+                );
+            }
+        }
         if let Some(link) = active_task.span_link.clone() {
             link.add_to(dispatch_span);
         }

@@ -274,7 +274,7 @@ impl CommandExecManager {
                 env,
                 arg0,
                 size.unwrap_or_default(),
-                codex_utils_pty::ChildFds::Inherited(&[]),
+                codex_utils_pty::ChildFds::Attached(command.attachments),
             )
             .await
         } else {
@@ -288,7 +288,7 @@ impl CommandExecManager {
                 windows_sandbox: None,
                 tty: false,
                 stdin_open: stream_stdin,
-                inherited_fds: codex_utils_pty::ChildFds::Inherited(&[]),
+                inherited_fds: codex_utils_pty::ChildFds::Attached(command.attachments),
             })
             .await
         };

@@ -158,15 +158,11 @@ fn file_storage_failed_replacement_cleans_up_temporary_file() -> anyhow::Result<
     std::fs::create_dir(&auth_path)?;
     let storage = FileAuthStorage::new(home.path().to_path_buf());
     let auth = serde_json::from_value(json!({"OPENAI_API_KEY": "test-key"}))?;
-    let guard = AuthRefreshGuard::acquire(home.path())?;
-    let before = std::fs::read_dir(home.path())?
-        .map(|entry| entry.map(|entry| entry.file_name()))
-        .collect::<std::io::Result<std::collections::BTreeSet<_>>>()?;
-    assert!(storage.save_with_guard(&auth, &guard).is_err());
+    assert!(storage.save(&auth).is_err());
     let entries = std::fs::read_dir(home.path())?
         .map(|entry| entry.map(|entry| entry.file_name()))
-        .collect::<std::io::Result<std::collections::BTreeSet<_>>>()?;
-    assert_eq!(entries, before);
+        .collect::<std::io::Result<Vec<_>>>()?;
+    assert_eq!(entries, vec![std::ffi::OsString::from("auth.json")]);
     assert!(auth_path.is_dir());
     Ok(())
 }
@@ -967,3 +963,31 @@ mod policy;
 
 #[path = "storage_error_tests.rs"]
 mod errors;
+
+#[test]
+fn refreshing_the_root_preserves_the_other_grant_and_unknown_fields() -> anyhow::Result<()> {
+    let home = tempdir()?;
+    let mut root = auth_with_prefix("first");
+    root.auth_mode = Some(AuthMode::Chatgpt);
+    root.openai_api_key = None;
+    let other = serde_json::to_value(auth_with_prefix("second"))?;
+    let path = get_auth_file(home.path());
+    let mut on_disk = serde_json::to_value(&root)?;
+    on_disk["other_sessions"] = json!([other]);
+    on_disk["future_field"] = json!({"nested": true});
+    std::fs::write(&path, serde_json::to_vec(&on_disk)?)?;
+    let storage = create_auth_storage(
+        home.path().to_path_buf(),
+        AuthCredentialsStoreMode::File,
+        AuthKeyringBackendKind::Direct,
+    );
+    let mut refreshed = root.clone();
+    refreshed.tokens.as_mut().unwrap().access_token = "refreshed".into();
+    storage.compare_and_save(&root, &refreshed)?;
+    assert!(storage.compare_and_save(&root, &root).is_err());
+    let after: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?)?;
+    assert_eq!(after["future_field"], on_disk["future_field"]);
+    assert_eq!(after["other_sessions"], on_disk["other_sessions"]);
+    assert_eq!(serde_json::from_value::<AuthDotJson>(after)?, refreshed);
+    Ok(())
+}
