@@ -245,6 +245,7 @@ struct ExecRunArgs {
     config: Config,
     overrides: ConfigOverrides,
     daybreak_override: Option<bool>,
+    require_daybreak: bool,
     dangerously_bypass_approvals_and_sandbox: bool,
     exec_span: tracing::Span,
     images: Vec<PathBuf>,
@@ -369,11 +370,6 @@ pub async fn run_main(cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Result
         !cloud.enabled || auto_account.is_none(),
         "--auto-account requires a local session"
     );
-    if auto_account.as_deref() == Some("daybreak") {
-        config_overrides
-            .raw_overrides
-            .push(r#"automatic_account_selection="daybreak""#.into());
-    }
     if worktree {
         if ignore_user_config {
             anyhow::bail!("--worktree cannot be combined with --ignore-user-config");
@@ -708,12 +704,15 @@ pub async fn run_main(cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Result
     };
     let mut config = build_config(cloud_config_bundle.clone()).await?;
     embedded_network_policy.activate(&mut config);
+    let require_daybreak =
+        auto_account.as_deref() == Some("daybreak") || config.requires_daybreak_account();
     let (config, cloud_config_bundle, initial_account_id) = if cloud.enabled {
         (config, cloud_config_bundle, None)
     } else {
         startup_accounts::prepare(
             config,
             auto_account.is_some(),
+            require_daybreak,
             cloud_config_bundle,
             &embedded_network_policy,
             build_config,
@@ -746,7 +745,8 @@ pub async fn run_main(cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Result
             "warning: Untrusted project-local configuration is disabled. Run `codex exec --trust` to allow project configuration and MCP servers for this and future chats in the project, including MCP commands outside the sandbox. Explicitly untrusted projects must have their trust setting updated first."
         );
     }
-    let daybreak_override = (config.requires_daybreak_account()
+    let require_daybreak = require_daybreak && initial_account_id.is_some();
+    let daybreak_override = (require_daybreak
         || cli_kv_overrides.iter().any(|(key, _)| key == "daybreak"))
     .then_some(config.daybreak_enabled);
 
@@ -927,6 +927,7 @@ pub async fn run_main(cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Result
         config,
         overrides,
         daybreak_override,
+        require_daybreak,
         dangerously_bypass_approvals_and_sandbox,
         exec_span: exec_span.clone(),
         images,
@@ -995,6 +996,7 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<()> {
         config,
         overrides,
         daybreak_override,
+        require_daybreak,
         dangerously_bypass_approvals_and_sandbox,
         exec_span,
         images,
@@ -1462,7 +1464,7 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<()> {
                 }
                 None => None,
             };
-            if config.requires_daybreak_account() {
+            if require_daybreak {
                 use codex_app_server_protocol::CyberAccessProgram;
                 anyhow::ensure!(
                     matches!(

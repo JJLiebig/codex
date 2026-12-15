@@ -208,10 +208,19 @@ async fn daybreak_startup_checks_the_requested_model_before_ranking() -> anyhow:
             .args(["-c", "features.cli_daybreak=true", "-m", model]);
         cmd
     };
-    for (model, args, expected) in [
-        ("limited", vec!["--auto-account=daybreak"], "credits"),
-        ("both", vec![], "included"),
+    for (model, args, saved, expected) in [
+        (
+            "limited",
+            vec!["--auto-account=daybreak"],
+            "disabled",
+            "credits",
+        ),
+        ("both", vec![], "enabled", "included"),
     ] {
+        std::fs::write(
+            test.home_path().join("config.toml"),
+            format!("automatic_account_selection = '{saved}'"),
+        )?;
         let response = responses::mount_sse_once(&server, completed_response()).await;
         command(model).args(args).arg("hello").assert().success();
         let request = response.single_request();
@@ -570,6 +579,10 @@ async fn exec_skips_imported_quota_for_opt_out_and_explicit_credentials() -> any
                 )?;
             }
             "env-key" => {
+                std::fs::write(
+                    test.home_path().join("config.toml"),
+                    "automatic_account_selection = 'daybreak'",
+                )?;
                 cmd.env("CODEX_API_KEY", expected);
             }
             _ => {

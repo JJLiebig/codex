@@ -27,6 +27,7 @@ use codex_model_provider::provider_uses_first_party_auth_path;
 pub(super) async fn prepare<Fut>(
     mut config: Config,
     explicit: bool,
+    strict: bool,
     bundle: CloudConfigBundleLoader,
     network_policy: &EmbeddedNetworkPolicy,
     rebuild_config: impl FnOnce(CloudConfigBundleLoader) -> Fut,
@@ -35,9 +36,8 @@ where
     Fut: Future<Output = io::Result<Config>>,
 {
     network_policy.activate(&mut config);
-    let strict = config.requires_daybreak_account();
     let required = explicit || strict;
-    if explicit && !strict {
+    if explicit && config.automatic_account_selection == AutomaticAccountSelection::Disabled {
         config.automatic_account_selection = AutomaticAccountSelection::Enabled;
     }
     let no_candidate = || {
@@ -53,7 +53,7 @@ where
         || read_codex_api_key_from_env().is_some()
         || read_codex_access_token_from_env().is_some()
     {
-        if required {
+        if explicit {
             return Err(no_candidate());
         }
         return Ok((config, bundle, None));
@@ -104,6 +104,9 @@ where
         .map(|index| &accounts[index])
         .filter(|account| account.has_usable_capacity())
     else {
+        if required {
+            return Err(no_candidate());
+        }
         return Ok((config, bundle, None));
     };
     let account_id = &account.candidate.id;
