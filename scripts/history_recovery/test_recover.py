@@ -286,6 +286,11 @@ class RecoveryTests(unittest.TestCase):
                         self.target["managed_windows_migrations"][1],
                         "ALTER TABLE thread_turns DROP COLUMN client_turn_id",
                     ),
+                    (
+                        11,
+                        self.target["managed_windows_ahead"][0],
+                        "ALTER TABLE thread_history_projection_state DROP COLUMN items_revision",
+                    ),
                 ):
                     with self.subTest(version=version):
                         db.executescript(entry["sql"])
@@ -326,9 +331,9 @@ class RecoveryTests(unittest.TestCase):
                             recovery.classify(db, self.target, managed_windows=True)
                         db.execute("ROLLBACK")
                 db.execute(
-                    "INSERT INTO _sqlx_migrations SELECT 11,description,installed_on,success,checksum,execution_time FROM _sqlx_migrations WHERE version=10"
+                    "INSERT INTO _sqlx_migrations SELECT 12,description,installed_on,success,checksum,execution_time FROM _sqlx_migrations WHERE version=10"
                 )
-                with self.assertRaisesRegex(recovery.Refused, "unknown migration 11"):
+                with self.assertRaisesRegex(recovery.Refused, "unknown migration 12"):
                     recovery.classify(db, self.target, managed_windows=True)
                 db.close()
 

@@ -14,7 +14,7 @@ import sys
 import time
 
 
-MANIFEST_SHA256 = "264a4ced4e40854e0295acbd616054a95f542bb7cbb87d480cbbfe54c6998e2a"
+MANIFEST_SHA256 = "1fdf9dbaeee209eb788bae0150512fb6b9d2e6efa5bc77e103a28939fabeb181"
 TARGET_PROFILE = "upstream-alpha6-windows"
 UNIX_TARGET_PROFILE = "fork-0.166.0-unix"
 TARGET_PROFILES = (TARGET_PROFILE, UNIX_TARGET_PROFILE)
@@ -42,6 +42,7 @@ def manifest(target_profile=TARGET_PROFILE):
         result["canonical"]
         + result["historical"]
         + result["managed_windows_migrations"]
+        + result["managed_windows_ahead"]
     ):
         sql = entry["sql"].encode()
         blob = b"blob " + str(len(sql)).encode() + b"\0" + sql
@@ -113,7 +114,12 @@ def classify(db, target, *, managed_windows=False):
         raise Refused("unknown, missing, or future migration versions")
     canonical, historical = target["canonical"], target["historical"]
     if managed_windows:
-        canonical = canonical + target["managed_windows_migrations"]
+        # A newer client can share history with the bundled runtime.
+        canonical = (
+            canonical
+            + target["managed_windows_migrations"]
+            + target["managed_windows_ahead"]
+        )
     entries = canonical[: len(rows)]
     state = "healthy" if len(rows) < 8 else "canonical"
     if len(rows) >= 8 and rows[7][4] in [
