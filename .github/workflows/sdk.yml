@@ -152,7 +152,10 @@ jobs:
         run: |
           uv sync --only-group dev --frozen
           uv run --only-group dev --frozen --no-sync ruff check --output-format=github .
-          uv run --only-group dev --frozen --no-sync ruff format --check .
+          # repo-checks already checks changed SDK files on pull requests.
+          if [[ "$GITHUB_EVENT_NAME" != pull_request ]]; then
+            uv run --only-group dev --frozen --no-sync ruff format --check .
+          fi
           uv run --only-group dev --frozen --no-sync pytest
 
       - name: Save bazel repository cache
