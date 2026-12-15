@@ -45,6 +45,7 @@ pub(crate) struct AccountPickerCandidate {
     pub(crate) in_use: bool,
     pub(crate) is_current: bool,
     pub(crate) is_default: bool,
+    pub(crate) daybreak: Option<codex_model_provider::DaybreakStatus>,
 }
 
 impl AccountPickerCandidate {
@@ -258,6 +259,15 @@ fn selection_item(candidate: &AccountPickerCandidate) -> SelectionItem {
     let resets = candidate
         .available_resets
         .map_or_else(|| "-".to_string(), |count| count.to_string());
+    let daybreak = candidate.daybreak.as_ref().map_or("", |status| {
+        use codex_model_provider::DaybreakStatus;
+        match status {
+            DaybreakStatus::Blue => "Daybreak: Blue  ",
+            DaybreakStatus::Red => "Daybreak: Red  ",
+            DaybreakStatus::Unavailable => "Daybreak: —  ",
+            DaybreakStatus::Unknown => "Daybreak: ?  ",
+        }
+    });
     let in_use = if candidate.in_use { "    In use" } else { "" };
     let blocked_until = candidate
         .blocked_until
@@ -291,7 +301,7 @@ fn selection_item(candidate: &AccountPickerCandidate) -> SelectionItem {
             candidate.email.clone()
         },
         description: Some(format!(
-            "{tier}Resets: {resets}  {usage}{blocked_until}{in_use}"
+            "{tier}Resets: {resets}  {daybreak}{usage}{blocked_until}{in_use}"
         )),
         description_style: Some(Style::default()),
         dismiss_on_select: true,

@@ -26,6 +26,7 @@ fn candidates() -> Vec<AccountPickerCandidate> {
             in_use: true,
             is_current: true,
             is_default: false,
+            daybreak: None,
         },
         AccountPickerCandidate {
             id: "acct_b".to_string(),
@@ -44,6 +45,7 @@ fn candidates() -> Vec<AccountPickerCandidate> {
             in_use: false,
             is_current: false,
             is_default: true,
+            daybreak: None,
         },
         AccountPickerCandidate {
             id: "acct_c".to_string(),
@@ -62,15 +64,22 @@ fn candidates() -> Vec<AccountPickerCandidate> {
             in_use: false,
             is_current: false,
             is_default: false,
+            daybreak: None,
         },
     ]
 }
 
 #[test]
 fn account_picker_snapshot() {
+    use codex_model_provider::DaybreakStatus;
+
     let mut rows = candidates();
+    rows[0].daybreak = Some(DaybreakStatus::Blue);
+    rows[1].daybreak = Some(DaybreakStatus::Red);
+    rows[2].daybreak = Some(DaybreakStatus::Unknown);
     rows[1].weekly_usage_left_percent = None;
     let mut weekly_only = rows[1].clone();
+    weekly_only.daybreak = Some(DaybreakStatus::Unavailable);
     weekly_only.id = "acct_weekly".to_string();
     weekly_only.email = "weekly@example.com".to_string();
     weekly_only.plan_type = Some(codex_protocol::account::PlanType::ProLite);
@@ -114,6 +123,14 @@ fn account_picker_snapshot() {
         .expect("render account picker after input");
 
     insta::assert_snapshot!("account_picker_manual", terminal.backend());
+
+    let mut terminal =
+        Terminal::new(VT100Backend::new(/*width*/ 80, /*height*/ 11)).expect("terminal");
+    terminal
+        .draw(|frame| view.render(frame.area(), frame.buffer_mut()))
+        .expect("render narrow account picker");
+
+    insta::assert_snapshot!("account_picker_narrow", terminal.backend());
 }
 
 #[test]

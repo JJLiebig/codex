@@ -9,6 +9,8 @@ use codex_config::types::AutomaticAccountSelection;
 use codex_login::AccountCandidate;
 use codex_login::AccountId;
 use codex_login::AccountStore;
+use codex_model_provider::accounts_daybreak;
+use codex_model_provider_info::OPENAI_PROVIDER_ID;
 
 use crate::AppServerTarget;
 use crate::account_picker;
@@ -61,15 +63,38 @@ pub(crate) async fn run_startup_account_picker(
         };
         accounts[default_idx].candidate.id.to_string()
     } else {
+        let daybreak = if config.model_catalog.is_none()
+            && config.model_provider_id == OPENAI_PROVIDER_ID
+            && config
+                .model_provider
+                .supports_cyber_access_programs(&config.model_provider_id)
+        {
+            accounts_daybreak(
+                &config.auth_config(),
+                accounts.iter().map(|account| &account.candidate.id),
+                &config.model_provider,
+                config.model.as_deref(),
+            )
+            .await
+        } else {
+            Default::default()
+        };
         let mut picker_candidates: Vec<_> = accounts
             .iter()
             .map(|account| {
-                account_picker_candidate(
+                let mut row = account_picker_candidate(
                     &account.candidate,
                     account.usage.as_ref(),
                     account.in_use,
                     account.is_current,
-                )
+                );
+                row.daybreak = Some(
+                    daybreak
+                        .get(&account.candidate.id)
+                        .copied()
+                        .unwrap_or_default(),
+                );
+                row
             })
             .collect();
         let manual_default_idx = account_picker::recommended_candidate_index(&picker_candidates);
@@ -159,6 +184,7 @@ pub(super) fn account_picker_candidate(
         in_use,
         is_current,
         is_default: false,
+        daybreak: None,
     }
 }
 
