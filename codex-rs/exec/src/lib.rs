@@ -365,8 +365,11 @@ pub async fn run_main(cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Result
         worktree,
     } = shared;
 
+    anyhow::ensure!(
+        !cloud.enabled || auto_account.is_none(),
+        "--auto-account requires a local session"
+    );
     if auto_account.as_deref() == Some("daybreak") {
-        anyhow::ensure!(!cloud.enabled, "--auto-account requires a local session");
         config_overrides
             .raw_overrides
             .push(r#"automatic_account_selection="daybreak""#.into());
@@ -710,6 +713,7 @@ pub async fn run_main(cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Result
     } else {
         startup_accounts::prepare(
             config,
+            auto_account.is_some(),
             cloud_config_bundle,
             &embedded_network_policy,
             build_config,

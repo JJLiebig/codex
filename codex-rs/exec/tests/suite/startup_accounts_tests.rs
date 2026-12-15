@@ -132,6 +132,37 @@ fn request_accounts(requests: &[Request]) -> Vec<(&str, Option<&str>)> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explicit_auto_account_requires_a_usable_pick_even_with_automation_off()
+-> anyhow::Result<()> {
+    let (test, server, store) = imported_accounts(Some(2), /*credits_available*/ false).await?;
+    std::fs::write(
+        test.home_path().join("config.toml"),
+        "automatic_account_selection = 'disabled'",
+    )?;
+    let response = responses::mount_sse_once(&server, completed_response()).await;
+    exec_command(&test, &server)
+        .args(["--auto-account", "hello"])
+        .assert()
+        .success();
+    assert_eq!(
+        response.single_request().header("authorization"),
+        Some("Bearer included".into())
+    );
+    let included = store
+        .list()?
+        .into_iter()
+        .find(|profile| profile.label == "included")
+        .unwrap();
+    store.set_automation_enabled(&included.id, /*automation_enabled*/ false)?;
+    exec_command(&test, &server)
+        .args(["--auto-account", "hello"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("no eligible account"));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn daybreak_startup_checks_the_requested_model_before_ranking() -> anyhow::Result<()> {
     let (test, server, _) = imported_accounts(Some(2), /*credits_available*/ true).await?;
     let workspaces = ["workspace", "included", "credits", "current"].map(|id| {

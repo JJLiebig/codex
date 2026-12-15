@@ -282,12 +282,24 @@ fn settings_item(
     save_weekly: bool,
 ) -> SelectionItem {
     let toggle_action = Arc::clone(&toggle);
+    let account_modes = (
+        Arc::clone(&selection.automatic),
+        Arc::clone(&selection.daybreak),
+    );
     SelectionItem {
         name: name.to_string(),
         description: Some(description.to_string()),
         toggle: Some(SelectionToggle {
             is_on: toggle.load(Ordering::Relaxed),
-            action: Box::new(move |is_on, _tx| toggle_action.store(is_on, Ordering::Relaxed)),
+            action: Box::new(move |is_on, _tx| {
+                toggle_action.store(is_on, Ordering::Relaxed);
+                let (automatic, daybreak) = &account_modes;
+                if is_on && Arc::ptr_eq(&toggle_action, daybreak) {
+                    automatic.store(true, Ordering::Relaxed);
+                } else if !is_on && Arc::ptr_eq(&toggle_action, automatic) {
+                    daybreak.store(false, Ordering::Relaxed);
+                }
+            }),
         }),
         actions: vec![settings_save_action(selection, save_weekly)],
         dismiss_on_select: true,

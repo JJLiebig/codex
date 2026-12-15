@@ -143,7 +143,12 @@ impl ChatWidget {
         self.sync_context_window_visibility();
         self.daybreak_enabled = self.config.features.enabled(Feature::CliDaybreak)
             && (session.daybreak_enabled
-                || (self.config.requires_daybreak_account() && self.config.daybreak_enabled))
+                || (self.config.daybreak_enabled
+                    && crate::app_server_session::launch_value(
+                        &self.config.config_layer_stack,
+                        "daybreak",
+                    )
+                    .is_some()))
             && !matches!(display, SessionConfiguredDisplay::SideConversation);
         #[cfg(target_os = "windows")]
         if self.windows_sandbox_local_server

@@ -330,6 +330,7 @@ fn daybreak_selection_saves_and_survives_unrelated_toggles() {
     for (current, row, expected) in [
         (AutomaticDaybreak, 2, AutomaticDaybreak),
         (AutomaticOn, 1, AutomaticDaybreak),
+        (AutomaticOff, 1, AutomaticDaybreak),
         (AutomaticDaybreak, 0, AutomaticOff),
         (AutomaticDaybreak, 1, AutomaticOn),
     ] {

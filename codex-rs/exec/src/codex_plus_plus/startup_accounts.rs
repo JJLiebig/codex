@@ -26,6 +26,7 @@ use codex_model_provider::provider_uses_first_party_auth_path;
 
 pub(super) async fn prepare<Fut>(
     mut config: Config,
+    explicit: bool,
     bundle: CloudConfigBundleLoader,
     network_policy: &EmbeddedNetworkPolicy,
     rebuild_config: impl FnOnce(CloudConfigBundleLoader) -> Fut,
@@ -35,21 +36,32 @@ where
 {
     network_policy.activate(&mut config);
     let strict = config.requires_daybreak_account();
+    let required = explicit || strict;
+    if explicit && !strict {
+        config.automatic_account_selection = AutomaticAccountSelection::Enabled;
+    }
+    let no_candidate = || {
+        if strict {
+            config.no_daybreak_account()
+        } else {
+            io::Error::other("no eligible account is available for --auto-account")
+        }
+    };
     if !provider_uses_first_party_auth_path(&config.model_provider)
         || config.automatic_account_selection == AutomaticAccountSelection::Disabled
         || is_workload_identity_selected()
         || read_codex_api_key_from_env().is_some()
         || read_codex_access_token_from_env().is_some()
     {
-        if strict {
-            return Err(config.no_daybreak_account());
+        if required {
+            return Err(no_candidate());
         }
         return Ok((config, bundle, None));
     }
     let mut accounts =
         match load_startup_accounts(&config.auth_config(), StartupAccountMode::Headless).await {
             Ok(accounts) => accounts,
-            Err(err) if strict => return Err(err),
+            Err(err) if required => return Err(err),
             Err(err) => {
                 tracing::warn!(%err, "failed to load startup accounts");
                 return Ok((config, bundle, None));
@@ -69,8 +81,8 @@ where
         .iter()
         .any(|account| account.candidate.automation_enabled && account.has_usable_capacity())
     {
-        if strict {
-            return Err(config.no_daybreak_account());
+        if required {
+            return Err(no_candidate());
         }
         return Ok((config, bundle, None));
     }
@@ -104,7 +116,7 @@ where
     .await
     {
         Ok(bundle) => bundle,
-        Err(err) if strict => return Err(io::Error::other(err)),
+        Err(err) if required => return Err(io::Error::other(err)),
         Err(err) => {
             tracing::warn!(%err, "failed to activate the startup account");
             return Ok((config, bundle, None));

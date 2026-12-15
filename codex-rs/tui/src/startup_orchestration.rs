@@ -209,9 +209,6 @@ pub(super) async fn run_main_inner(
             });
         }
     }
-    if cli.auto_account.as_deref() == Some("daybreak") {
-        cli_kv_overrides.push(("automatic_account_selection".into(), "daybreak".into()));
-    }
     // Like --model, --search applies to the thread without configuring the daemon.
     // Append it after explicit -c overrides to preserve its precedence.
     if cli.web_search {
@@ -455,6 +452,15 @@ pub(super) async fn run_main_inner(
     )?;
 
     let implicit_connection = !cli.cloud.enabled && explicit_remote_endpoint.is_none();
+    if implicit_connection
+        && codex_plus_plus::requires_account_picker(
+            cli.auto_account.as_deref(),
+            bootstrap_config.config_toml.automatic_account_selection,
+        )
+    {
+        daemon_exclusion.get_or_insert("startup account selection");
+    }
+    let reuse_implicit_local_daemon = daemon_exclusion.is_none();
     let default_daemon = if implicit_connection && reuse_implicit_local_daemon {
         startup_draft
             .run_until(maybe_probe_default_daemon_socket(&codex_home))
@@ -647,7 +653,7 @@ pub(super) async fn run_main_inner(
             startup_draft.tui_mut(),
             &config,
             &app_server_target,
-            cli.auto_account.is_some(),
+            cli.auto_account.as_deref(),
             &mut cli_kv_overrides,
         )
         .await

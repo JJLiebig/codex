@@ -34,13 +34,22 @@ pub(crate) fn may_run_startup_account_picker(codex_home: &Path) -> bool {
         })
 }
 
+// A shared daemon cannot take ownership of the login selected at launch.
+pub(crate) fn requires_account_picker(
+    mode: Option<&str>,
+    saved: Option<AutomaticAccountSelection>,
+) -> bool {
+    mode.is_some() || saved == Some(AutomaticAccountSelection::Daybreak)
+}
+
 pub(crate) async fn run_startup_account_picker(
     tui: &mut Tui,
     config: &Config,
     app_server_target: &AppServerTarget,
-    auto_account: bool,
+    auto_mode: Option<&str>,
     overrides: &mut Vec<(String, codex_config::TomlValue)>,
 ) -> color_eyre::Result<StartupAccountSelection> {
+    let auto_account = auto_mode.is_some();
     if !app_server_target.supports_startup_account_picker()
         || !config.model_provider.requires_openai_auth
     {
@@ -52,7 +61,7 @@ pub(crate) async fn run_startup_account_picker(
         StartupAccountMode::Configured
     };
     let mut accounts = load_startup_accounts(&config.auth_config(), mode).await?;
-    let strict = config.requires_daybreak_account();
+    let strict = auto_mode == Some("daybreak") || config.requires_daybreak_account();
     if accounts.is_empty() {
         if strict {
             return Err(config.no_daybreak_account().into());
@@ -132,11 +141,12 @@ pub(crate) async fn run_startup_account_picker(
         .find(|id| id.as_str() == selected_id);
     if let Some(account_id) = selected_account_id.clone() {
         let status = daybreak.get(&account_id).copied().unwrap_or_default();
-        if strict && status.program().is_none() {
-            // A manual choice outside the filter applies only to this launch.
-            overrides.push(("automatic_account_selection".into(), "enabled".into()));
-        }
-        if let Some(enabled) = config.startup_daybreak(status) {
+        let enabled = if strict {
+            Some(status.program().is_some())
+        } else {
+            config.startup_daybreak(status)
+        };
+        if let Some(enabled) = enabled {
             overrides.push(("daybreak".into(), enabled.into()));
         }
         let store = AccountStore::new(config.codex_home.to_path_buf());
