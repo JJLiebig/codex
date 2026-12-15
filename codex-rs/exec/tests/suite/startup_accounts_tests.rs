@@ -134,14 +134,15 @@ fn request_accounts(requests: &[Request]) -> Vec<(&str, Option<&str>)> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn daybreak_startup_checks_the_requested_model_before_ranking() -> anyhow::Result<()> {
     let (test, server, _) = imported_accounts(Some(2), /*credits_available*/ true).await?;
+    let workspaces = ["workspace", "included", "credits", "current"].map(|id| {
+        json!({
+            "id": id, "workspace_backend_origin": "https://chatgpt.com",
+            "account_routing_override": "NO_CONSTRAINT"
+        })
+    });
     Mock::given(method("GET"))
         .and(path("/backend-api/wham/accounts/check"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "accounts": ["workspace", "included", "credits", "current"].map(|id| json!({
-                "id": id, "workspace_backend_origin": "https://chatgpt.com",
-                "account_routing_override": "NO_CONSTRAINT"
-            }))
-        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"accounts": workspaces})))
         .mount(&server)
         .await;
     for account in ["included", "credits"] {
