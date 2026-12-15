@@ -6,16 +6,16 @@ expression: "render_settings(AutomaticAccountSelection::Disabled,\nWeeklyUsageWi
   Select the settings to enable.
 
 
-› 1. [ ] Automatic account selection  Choose and switch accounts when needed.       
-  2. [*] Keep retrying at capacity    After 1, 2, 5, and 15 minutes, retry every 15
-                                      minutes.
-  3. [ ] Compact tool activity        Keep routine tool details in Ctrl+T instead of
-                                      the main conversation.
-  4. [*] Keep questions on messages   Herdr peer messages won't dismiss an open
-                                      question
-  5. [*] Keep questions after turns   Question and draft stay after a successful
-                                      Herdr turn
-
+› 1. [ ] Automatic account selection    Choose and switch accounts when needed.     
+  2. [ ] Auto-select Daybreak accounts  Choose only Daybreak accounts at startup.
+  3. [*] Keep retrying at capacity      After 1, 2, 5, and 15 minutes, retry every
+                                        15 minutes.
+  4. [ ] Compact tool activity          Keep routine tool details in Ctrl+T instead
+                                        of the main conversation.
+  5. [*] Keep questions on messages     Herdr peer messages won't dismiss an open
+                                        question
+  6. [*] Keep questions after turns     Question and draft stay after a successful
+                                        Herdr turn
 
 
 

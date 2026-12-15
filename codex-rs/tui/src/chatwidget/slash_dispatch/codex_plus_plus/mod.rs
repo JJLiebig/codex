@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
+use AutomaticAccountSelection::Daybreak as AutomaticDaybreak;
 use AutomaticAccountSelection::Disabled as AutomaticOff;
 use AutomaticAccountSelection::Enabled as AutomaticOn;
 use ModelCapacityRetryMode::Bounded as CapacityBounded;
@@ -104,6 +105,7 @@ impl ChatWidget {
 #[derive(Clone, Default)]
 struct SettingsSelection {
     automatic: Arc<AtomicBool>,
+    daybreak: Arc<AtomicBool>,
     weekly: Arc<AtomicBool>,
     auto_redeem_expiring: Arc<AtomicBool>,
     auto_redeem_exhausted: Arc<AtomicBool>,
@@ -155,7 +157,8 @@ fn codex_plus_plus_settings_params(
     let defaults = AutoRedeemResets::default();
     let thresholds = current_auto_redeem.unwrap_or(defaults);
     let selection = SettingsSelection {
-        automatic: Arc::new(AtomicBool::new(current_automatic == AutomaticOn)),
+        automatic: Arc::new(AtomicBool::new(current_automatic != AutomaticOff)),
+        daybreak: Arc::new(AtomicBool::new(current_automatic == AutomaticDaybreak)),
         weekly: Arc::new(AtomicBool::new(current_weekly == WeeklyOn)),
         auto_redeem_expiring: Arc::new(AtomicBool::new(
             current_auto_redeem.is_some_and(|settings| settings.before_expiry_minutes.is_some()),
@@ -177,13 +180,22 @@ fn codex_plus_plus_settings_params(
         keep_on_message: Arc::new(AtomicBool::new(questions.keep_on_message)),
         keep_on_turn_completion: Arc::new(AtomicBool::new(questions.keep_on_turn_completion)),
     };
-    let mut items = vec![settings_item(
-        "Automatic account selection",
-        "Choose and switch accounts when needed.",
-        Arc::clone(&selection.automatic),
-        selection.clone(),
-        weekly_supported,
-    )];
+    let mut items = vec![
+        settings_item(
+            "Automatic account selection",
+            "Choose and switch accounts when needed.",
+            Arc::clone(&selection.automatic),
+            selection.clone(),
+            weekly_supported,
+        ),
+        settings_item(
+            "Auto-select Daybreak accounts",
+            "Choose only Daybreak accounts at startup.",
+            Arc::clone(&selection.daybreak),
+            selection.clone(),
+            weekly_supported,
+        ),
+    ];
     if let Some(status) = dcg_status {
         items.insert(
             0,
@@ -270,12 +282,24 @@ fn settings_item(
     save_weekly: bool,
 ) -> SelectionItem {
     let toggle_action = Arc::clone(&toggle);
+    let account_modes = (
+        Arc::clone(&selection.automatic),
+        Arc::clone(&selection.daybreak),
+    );
     SelectionItem {
         name: name.to_string(),
         description: Some(description.to_string()),
         toggle: Some(SelectionToggle {
             is_on: toggle.load(Ordering::Relaxed),
-            action: Box::new(move |is_on, _tx| toggle_action.store(is_on, Ordering::Relaxed)),
+            action: Box::new(move |is_on, _tx| {
+                toggle_action.store(is_on, Ordering::Relaxed);
+                let (automatic, daybreak) = &account_modes;
+                if is_on && Arc::ptr_eq(&toggle_action, daybreak) {
+                    automatic.store(true, Ordering::Relaxed);
+                } else if !is_on && Arc::ptr_eq(&toggle_action, automatic) {
+                    daybreak.store(false, Ordering::Relaxed);
+                }
+            }),
         }),
         actions: vec![settings_save_action(selection, save_weekly)],
         dismiss_on_select: true,
@@ -288,10 +312,12 @@ fn settings_save_action(
     save_weekly: bool,
 ) -> crate::bottom_pane::SelectionAction {
     Box::new(move |tx| {
-        let automatic = if selection.automatic.load(Ordering::Relaxed) {
-            AutomaticOn
-        } else {
+        let automatic = if !selection.automatic.load(Ordering::Relaxed) {
             AutomaticOff
+        } else if selection.daybreak.load(Ordering::Relaxed) {
+            AutomaticDaybreak
+        } else {
+            AutomaticOn
         };
         tx.send(AppEvent::PersistCodexPlusPlusSettings {
             automatic_account_selection: automatic,

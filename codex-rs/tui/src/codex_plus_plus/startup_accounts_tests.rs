@@ -41,6 +41,26 @@ fn startup_picker_preflight_is_conservative_for_enabled_or_unreadable_accounts()
 }
 
 #[test]
+fn daybreak_launch_uses_the_picker_even_with_a_running_local_daemon() -> std::io::Result<()> {
+    let socket = codex_utils_absolute_path::AbsolutePathBuf::relative_to_current_dir("codex.sock")?;
+    for (mode, saved) in [
+        (Some("daybreak"), AutomaticAccountSelection::Disabled),
+        (None, AutomaticAccountSelection::Daybreak),
+    ] {
+        let target = crate::app_server_target_for_launch(
+            /*cloud*/ false,
+            None,
+            Some(socket.clone()),
+            !requires_account_picker(mode, Some(saved)),
+            /*workload_identity_selected*/ false,
+            None,
+        )?;
+        assert!(target.supports_startup_account_picker());
+    }
+    Ok(())
+}
+
+#[test]
 fn auto_account_requires_an_eligible_account() {
     assert_eq!(
         continue_without_account(/*auto_account*/ true)

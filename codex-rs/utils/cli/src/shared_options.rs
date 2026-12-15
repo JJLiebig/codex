@@ -22,6 +22,12 @@ pub struct SharedCliOptions {
     )]
     pub images: Vec<PathBuf>,
 
+    /// Immediately select the recommended eligible account and skip the startup picker.
+    /// Pass =daybreak to require Daybreak access for the requested model.
+    #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "any",
+          value_parser = ["any", "daybreak"], value_name = "MODE")]
+    pub auto_account: Option<String>,
+
     /// Model the agent should use.
     #[arg(long, short = 'm')]
     pub model: Option<String>,
@@ -104,6 +110,7 @@ impl SharedCliOptions {
         let Self {
             override_usage: _,
             images,
+            auto_account,
             model,
             oss,
             oss_provider,
@@ -119,6 +126,7 @@ impl SharedCliOptions {
         let Self {
             override_usage: _,
             images: root_images,
+            auto_account: root_auto_account,
             model: root_model,
             oss: root_oss,
             oss_provider: root_oss_provider,
@@ -132,6 +140,9 @@ impl SharedCliOptions {
             add_dir: root_add_dir,
         } = root;
 
+        if auto_account.is_none() {
+            auto_account.clone_from(root_auto_account);
+        }
         if model.is_none() {
             model.clone_from(root_model);
         }
@@ -176,6 +187,7 @@ impl SharedCliOptions {
         let Self {
             override_usage: _,
             images,
+            auto_account,
             model,
             oss,
             oss_provider,
@@ -189,6 +201,9 @@ impl SharedCliOptions {
             add_dir,
         } = subcommand;
 
+        if auto_account.is_some() {
+            self.auto_account = auto_account;
+        }
         if let Some(model) = model {
             self.model = Some(model);
         }

@@ -45,6 +45,7 @@ pub(crate) struct AccountPickerCandidate {
     pub(crate) in_use: bool,
     pub(crate) is_current: bool,
     pub(crate) is_default: bool,
+    pub(crate) daybreak: Option<codex_model_provider::DaybreakStatus>,
 }
 
 impl AccountPickerCandidate {
@@ -73,6 +74,8 @@ impl AccountPickerCandidate {
 pub(crate) enum StartupAccountPickerMode {
     Timed,
     Manual,
+    /// Strict Daybreak selection found no eligible account; the user must choose.
+    NoDaybreakMatch,
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum StartupAccountPickerSelection {
@@ -105,6 +108,7 @@ async fn run_startup_account_picker_with_events(
     let mut view = new_view(
         &candidates,
         default_idx,
+        mode,
         auto_pick.then_some(STARTUP_AUTO_PICK_AFTER.as_secs()),
     );
     draw_view(tui, &view)?;
@@ -143,7 +147,7 @@ async fn run_startup_account_picker_with_events(
                         if auto_pick {
                             auto_pick = false;
                             let selected_idx = view.selected_index().unwrap_or(default_idx);
-                            view = new_view(&candidates, selected_idx, None);
+                            view = new_view(&candidates, selected_idx, mode, None);
                         }
                         draw_view(tui, &view)?;
                     }
@@ -151,7 +155,7 @@ async fn run_startup_account_picker_with_events(
                         if auto_pick {
                             auto_pick = false;
                             let selected_idx = view.selected_index().unwrap_or(default_idx);
-                            view = new_view(&candidates, selected_idx, None);
+                            view = new_view(&candidates, selected_idx, mode, None);
                             draw_view(tui, &view)?;
                         }
                     }
@@ -172,7 +176,7 @@ async fn run_startup_account_picker_with_events(
             _ = tick.tick(), if auto_pick => {
                 let remaining = deadline.saturating_duration_since(Instant::now()).as_secs();
                 let selected_idx = view.selected_index().unwrap_or(default_idx);
-                view = new_view(&candidates, selected_idx, Some(remaining));
+                view = new_view(&candidates, selected_idx, mode, Some(remaining));
                 draw_view(tui, &view)?;
             }
         }
@@ -212,11 +216,12 @@ fn default_candidate_index(candidates: &[AccountPickerCandidate]) -> usize {
 fn new_view(
     candidates: &[AccountPickerCandidate],
     selected_idx: usize,
+    mode: StartupAccountPickerMode,
     seconds_remaining: Option<u64>,
 ) -> ListSelectionView {
     let (tx, _rx) = mpsc::unbounded_channel::<AppEvent>();
     ListSelectionView::new(
-        selection_params(candidates, selected_idx, seconds_remaining),
+        selection_params(candidates, selected_idx, mode, seconds_remaining),
         AppEventSender::new(tx),
         RuntimeKeymap::defaults().list,
     )
@@ -225,10 +230,14 @@ fn new_view(
 fn selection_params(
     candidates: &[AccountPickerCandidate],
     selected_idx: usize,
+    mode: StartupAccountPickerMode,
     seconds_remaining: Option<u64>,
 ) -> SelectionViewParams {
     SelectionViewParams {
         title: Some("Choose account".to_string()),
+        subtitle: (mode == StartupAccountPickerMode::NoDaybreakMatch).then(|| {
+            "No matching Daybreak account found. Choose an account to continue.".to_string()
+        }),
         footer_note: seconds_remaining.map(|seconds_remaining| {
             Line::from(vec![
                 "Auto-selects in ".dim(),
@@ -258,6 +267,15 @@ fn selection_item(candidate: &AccountPickerCandidate) -> SelectionItem {
     let resets = candidate
         .available_resets
         .map_or_else(|| "-".to_string(), |count| count.to_string());
+    let daybreak = candidate.daybreak.as_ref().map_or("", |status| {
+        use codex_model_provider::DaybreakStatus;
+        match status {
+            DaybreakStatus::Blue => "Daybreak: Blue  ",
+            DaybreakStatus::Red => "Daybreak: Red  ",
+            DaybreakStatus::Unavailable => "Daybreak: —  ",
+            DaybreakStatus::Unknown => "Daybreak: ?  ",
+        }
+    });
     let in_use = if candidate.in_use { "    In use" } else { "" };
     let blocked_until = candidate
         .blocked_until
@@ -291,7 +309,7 @@ fn selection_item(candidate: &AccountPickerCandidate) -> SelectionItem {
             candidate.email.clone()
         },
         description: Some(format!(
-            "{tier}Resets: {resets}  {usage}{blocked_until}{in_use}"
+            "{tier}Resets: {resets}  {daybreak}{usage}{blocked_until}{in_use}"
         )),
         description_style: Some(Style::default()),
         dismiss_on_select: true,

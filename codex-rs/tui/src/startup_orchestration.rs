@@ -163,7 +163,7 @@ pub(super) async fn run_main_inner(
     let embedded_network_policy =
         codex_app_server_client::EmbeddedNetworkPolicy::load(&launch_loader_overrides).await;
     let workload_identity_selected = is_workload_identity_selected();
-    if workload_identity_selected && cli.auto_account {
+    if workload_identity_selected && cli.auto_account.is_some() {
         return Err(std::io::Error::other(
             "no eligible account is available for --auto-account",
         ));
@@ -316,7 +316,7 @@ pub(super) async fn run_main_inner(
     let initial_screen = if cli.resume_picker || cli.fork_picker || cli.agents_overview {
         startup_draft::StartupDraftInitialScreen::SessionPicker
     } else if !cli.cloud.enabled
-        && !cli.auto_account
+        && cli.auto_account.is_none()
         && !cli.oss
         && explicit_remote_endpoint.is_none()
         && (reuse_implicit_local_daemon || embedded_search_preflight)
@@ -329,7 +329,7 @@ pub(super) async fn run_main_inner(
         )
     {
         startup_draft::StartupDraftInitialScreen::Onboarding
-    } else if !cli.auto_account
+    } else if cli.auto_account.is_none()
         && !cli.oss
         && explicit_remote_endpoint.is_none()
         && !workload_identity_selected
@@ -452,6 +452,15 @@ pub(super) async fn run_main_inner(
     )?;
 
     let implicit_connection = !cli.cloud.enabled && explicit_remote_endpoint.is_none();
+    if implicit_connection
+        && codex_plus_plus::requires_account_picker(
+            cli.auto_account.as_deref(),
+            bootstrap_config.config_toml.automatic_account_selection,
+        )
+    {
+        daemon_exclusion.get_or_insert("startup account selection");
+    }
+    let reuse_implicit_local_daemon = daemon_exclusion.is_none();
     let default_daemon = if implicit_connection && reuse_implicit_local_daemon {
         startup_draft
             .run_until(maybe_probe_default_daemon_socket(&codex_home))
@@ -644,7 +653,8 @@ pub(super) async fn run_main_inner(
             startup_draft.tui_mut(),
             &config,
             &app_server_target,
-            cli.auto_account,
+            cli.auto_account.as_deref(),
+            &mut cli_kv_overrides,
         )
         .await
         .map_err(std::io::Error::other)?

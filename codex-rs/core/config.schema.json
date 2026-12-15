@@ -493,6 +493,13 @@
           "type": "string"
         },
         {
+          "description": "Only select accounts with Daybreak access for the requested model.",
+          "enum": [
+            "daybreak"
+          ],
+          "type": "string"
+        },
+        {
           "description": "Keep the current or explicitly selected account until the user changes it.",
           "enum": [
             "disabled"

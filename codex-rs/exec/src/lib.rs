@@ -245,6 +245,7 @@ struct ExecRunArgs {
     config: Config,
     overrides: ConfigOverrides,
     daybreak_override: Option<bool>,
+    require_daybreak: bool,
     dangerously_bypass_approvals_and_sandbox: bool,
     exec_span: tracing::Span,
     images: Vec<PathBuf>,
@@ -294,6 +295,10 @@ pub async fn run_main(cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Result
         cli.remote.clone(),
         cli.remote_auth_token_env.clone(),
     )? {
+        anyhow::ensure!(
+            cli.auto_account.is_none(),
+            "--auto-account requires a local session"
+        );
         return remote::run(cli, endpoint).await;
     }
     if cli.trust && cli.ignore_user_config {
@@ -347,6 +352,7 @@ pub async fn run_main(cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Result
     let SharedCliOptions {
         override_usage,
         images,
+        auto_account,
         model: model_cli_arg,
         oss,
         oss_provider,
@@ -360,6 +366,10 @@ pub async fn run_main(cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Result
         worktree,
     } = shared;
 
+    anyhow::ensure!(
+        !cloud.enabled || auto_account.is_none(),
+        "--auto-account requires a local session"
+    );
     if worktree {
         if ignore_user_config {
             anyhow::bail!("--worktree cannot be combined with --ignore-user-config");
@@ -694,11 +704,15 @@ pub async fn run_main(cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Result
     };
     let mut config = build_config(cloud_config_bundle.clone()).await?;
     embedded_network_policy.activate(&mut config);
+    let require_daybreak =
+        auto_account.as_deref() == Some("daybreak") || config.requires_daybreak_account();
     let (config, cloud_config_bundle, initial_account_id) = if cloud.enabled {
         (config, cloud_config_bundle, None)
     } else {
         startup_accounts::prepare(
             config,
+            auto_account.is_some(),
+            require_daybreak,
             cloud_config_bundle,
             &embedded_network_policy,
             build_config,
@@ -731,10 +745,10 @@ pub async fn run_main(cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Result
             "warning: Untrusted project-local configuration is disabled. Run `codex exec --trust` to allow project configuration and MCP servers for this and future chats in the project, including MCP commands outside the sandbox. Explicitly untrusted projects must have their trust setting updated first."
         );
     }
-    let daybreak_override = cli_kv_overrides
-        .iter()
-        .any(|(key, _)| key == "daybreak")
-        .then_some(config.daybreak_enabled);
+    let require_daybreak = require_daybreak && initial_account_id.is_some();
+    let daybreak_override = (require_daybreak
+        || cli_kv_overrides.iter().any(|(key, _)| key == "daybreak"))
+    .then_some(config.daybreak_enabled);
 
     #[allow(clippy::print_stderr)]
     match check_execpolicy_for_warnings(&config.config_layer_stack).await {
@@ -913,6 +927,7 @@ pub async fn run_main(cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Result
         config,
         overrides,
         daybreak_override,
+        require_daybreak,
         dangerously_bypass_approvals_and_sandbox,
         exec_span: exec_span.clone(),
         images,
@@ -981,6 +996,7 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<()> {
         config,
         overrides,
         daybreak_override,
+        require_daybreak,
         dangerously_bypass_approvals_and_sandbox,
         exec_span,
         images,
@@ -1448,6 +1464,16 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<()> {
                 }
                 None => None,
             };
+            if require_daybreak {
+                use codex_app_server_protocol::CyberAccessProgram;
+                anyhow::ensure!(
+                    matches!(
+                        cyber_access_program,
+                        Some(CyberAccessProgram::DaybreakBlue | CyberAccessProgram::DaybreakRed)
+                    ),
+                    "Daybreak support is unknown for this session. Verify Daybreak access before sending a turn."
+                );
+            }
             let response: TurnStartResponse = send_request_with_response(
                 &client,
                 ClientRequest::TurnStart {

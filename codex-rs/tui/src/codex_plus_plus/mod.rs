@@ -42,6 +42,7 @@ pub(crate) use release_status::refresh_release_status;
 pub(crate) use release_status::release_status_filepath;
 pub(super) use startup_accounts::StartupAccountSelection;
 pub(super) use startup_accounts::may_run_startup_account_picker;
+pub(super) use startup_accounts::requires_account_picker;
 pub(super) use startup_accounts::run_startup_account_picker;
 pub(crate) use weekly_window_scheduler::WeeklyWindowScheduler;
 pub(crate) use weekly_window_scheduler::WeeklyWindowStatus;

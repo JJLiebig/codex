@@ -1314,7 +1314,14 @@ See the Codex keymap documentation for supported actions and examples."
         }
         app.update_visible_history_rows(tui.terminal.last_known_screen_size);
         let initial_session_started_at = Instant::now();
-        if let Some(started) = initial_started_thread {
+        if let Some(mut started) = initial_started_thread {
+            // A launch choice overrides the initial resume or fork in either direction.
+            // Later thread switches read their own saved preference.
+            if crate::app_server_session::launch_value(&app.config.config_layer_stack, "daybreak")
+                .is_some()
+            {
+                started.session.daybreak_enabled = app.config.daybreak_enabled;
+            }
             let thread_id = started.session.thread_id;
             app.chat_widget
                 .set_task_mentions_enabled(started.task_tools_available);

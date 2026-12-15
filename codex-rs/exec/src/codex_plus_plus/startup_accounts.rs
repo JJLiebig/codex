@@ -26,6 +26,8 @@ use codex_model_provider::provider_uses_first_party_auth_path;
 
 pub(super) async fn prepare<Fut>(
     mut config: Config,
+    explicit: bool,
+    strict: bool,
     bundle: CloudConfigBundleLoader,
     network_policy: &EmbeddedNetworkPolicy,
     rebuild_config: impl FnOnce(CloudConfigBundleLoader) -> Fut,
@@ -34,26 +36,54 @@ where
     Fut: Future<Output = io::Result<Config>>,
 {
     network_policy.activate(&mut config);
+    let required = explicit || strict;
+    if explicit && config.automatic_account_selection == AutomaticAccountSelection::Disabled {
+        config.automatic_account_selection = AutomaticAccountSelection::Enabled;
+    }
+    let no_candidate = || {
+        if strict {
+            config.no_daybreak_account()
+        } else {
+            io::Error::other("no eligible account is available for --auto-account")
+        }
+    };
     if !provider_uses_first_party_auth_path(&config.model_provider)
         || config.automatic_account_selection == AutomaticAccountSelection::Disabled
         || is_workload_identity_selected()
         || read_codex_api_key_from_env().is_some()
         || read_codex_access_token_from_env().is_some()
     {
+        if explicit {
+            return Err(no_candidate());
+        }
         return Ok((config, bundle, None));
     }
     let mut accounts =
         match load_startup_accounts(&config.auth_config(), StartupAccountMode::Headless).await {
             Ok(accounts) => accounts,
+            Err(err) if required => return Err(err),
             Err(err) => {
                 tracing::warn!(%err, "failed to load startup accounts");
                 return Ok((config, bundle, None));
             }
         };
+    if strict {
+        let daybreak = config
+            .account_daybreak(accounts.iter().map(|a| &a.candidate.id))
+            .await;
+        accounts.retain(|account| {
+            daybreak
+                .get(&account.candidate.id)
+                .is_some_and(|status| status.program().is_some())
+        });
+    }
     if !accounts
         .iter()
         .any(|account| account.candidate.automation_enabled && account.has_usable_capacity())
     {
+        if required {
+            return Err(no_candidate());
+        }
         return Ok((config, bundle, None));
     }
     // Keep the existing bootstrap handoff when quota selection has no candidate.
@@ -74,6 +104,9 @@ where
         .map(|index| &accounts[index])
         .filter(|account| account.has_usable_capacity())
     else {
+        if required {
+            return Err(no_candidate());
+        }
         return Ok((config, bundle, None));
     };
     let account_id = &account.candidate.id;
@@ -86,6 +119,7 @@ where
     .await
     {
         Ok(bundle) => bundle,
+        Err(err) if required => return Err(io::Error::other(err)),
         Err(err) => {
             tracing::warn!(%err, "failed to activate the startup account");
             return Ok((config, bundle, None));
@@ -93,6 +127,13 @@ where
     };
     let mut config = rebuild_config(selected_bundle.clone()).await?;
     network_policy.activate(&mut config);
+    if strict {
+        config.daybreak_enabled = true;
+    } else if let Some(status) = config.account_daybreak([account_id]).await.get(account_id)
+        && let Some(enabled) = config.startup_daybreak(*status)
+    {
+        config.daybreak_enabled = enabled;
+    }
     Ok((config, selected_bundle, Some(account_id.clone())))
 }
 

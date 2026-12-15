@@ -170,6 +170,8 @@ pub enum AutomaticAccountSelection {
     /// Preserve automatic startup selection and account failover.
     #[default]
     Enabled,
+    /// Only select accounts with Daybreak access for the requested model.
+    Daybreak,
     /// Keep the current or explicitly selected account until the user changes it.
     Disabled,
 }
