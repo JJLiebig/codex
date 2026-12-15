@@ -101,7 +101,8 @@ class RetryTest(unittest.TestCase):
     def test_all_allocation_jobs_retried_together(self):
         api = FakeGitHub()
         self.assertEqual(
-            self.run_controller(api), {"status": "retried", "run": 100, "jobs": [40, 30]}
+            self.run_controller(api),
+            {"status": "retried", "run": 100, "jobs": [40, 30]},
         )
         self.assertEqual(api.posts, [f"{ROOT}/actions/runs/100/rerun-failed-jobs"])
 
@@ -244,7 +245,8 @@ class RetryTest(unittest.TestCase):
         )
         api.commits["codex-plus-plus-v0.166.0-fork.5"] = "b" * 40
         self.assertEqual(
-            self.run_controller(api), {"status": "retried", "run": 100, "jobs": [40, 30]}
+            self.run_controller(api),
+            {"status": "retried", "run": 100, "jobs": [40, 30]},
         )
         self.assertEqual(api.posts, [f"{ROOT}/actions/runs/100/rerun-failed-jobs"])
 
@@ -271,7 +273,9 @@ class RetryTest(unittest.TestCase):
                         self.run_controller(api),
                         {"status": "retried", "run": 100, "jobs": [40, 30]},
                     )
-                    self.assertEqual(api.posts, [f"{ROOT}/actions/runs/100/rerun-failed-jobs"])
+                    self.assertEqual(
+                        api.posts, [f"{ROOT}/actions/runs/100/rerun-failed-jobs"]
+                    )
                 else:
                     with self.assertRaises(subprocess.CalledProcessError):
                         self.run_controller(api)

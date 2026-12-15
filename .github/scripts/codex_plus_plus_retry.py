@@ -90,7 +90,10 @@ def retry_latest(api, repository, now):
                 continue
         break
     else:
-        return {"status": "skipped", "reason": "no prepared build matches its release tag"}
+        return {
+            "status": "skipped",
+            "reason": "no prepared build matches its release tag",
+        }
     # Three extra run attempts total, shared by all macOS jobs.
     if run["run_attempt"] >= 4:
         return {"status": "skipped", "reason": "three extra attempts exhausted"}
@@ -143,7 +146,11 @@ def retry_latest(api, repository, now):
     # Every other job succeeded or was skipped, so this reruns only the stranded macOS jobs.
     # One attempt for all of them keeps app and voice from each needing a separate retry.
     api(f"{root}/actions/runs/{run['id']}/rerun-failed-jobs", method="POST")
-    return {"status": "retried", "run": run["id"], "jobs": [job["id"] for job in pending]}
+    return {
+        "status": "retried",
+        "run": run["id"],
+        "jobs": [job["id"] for job in pending],
+    }
 
 
 if __name__ == "__main__":
