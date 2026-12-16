@@ -32,9 +32,10 @@ The workflows in this directory are split so that pull requests get fast, review
 
 ## Codex++ macOS Allocation Retries
 
-`codex-plus-plus-retry.yml` runs twice an hour after it reaches the default branch;
-it can also be dispatched manually on that branch. It retries one macOS app,
-voice, or assembly job when its latest check proves hosted-runner allocation failed.
+`codex-plus-plus-retry.yml` is scheduled on the default branch every 12 hours
+at 00:17 and 12:17 UTC. You can also dispatch it manually on that branch.
+It retries failed macOS app, voice, or assembly jobs when their latest checks
+prove hosted-runner allocation failed.
 The source release must be completed, match its tag and commit, and be less than
 one day old so its retained artifacts can still be used. At most three extra run
 attempts are allowed in total across the three macOS jobs, including manual reruns.
