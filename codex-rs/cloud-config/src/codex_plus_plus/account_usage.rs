@@ -11,9 +11,9 @@ use codex_login::AccountStore;
 use codex_login::AuthConfig;
 use codex_login::AuthCredentialsStoreMode;
 use codex_login::AuthDotJson;
-use codex_login::AuthRouteConfig;
 use codex_login::CodexAuth;
 use codex_login::refresh_auth_from_storage;
+use codex_model_provider::ChatgptBaseUrl;
 use codex_protocol::auth::RefreshTokenFailedError;
 use codex_protocol::auth::RefreshTokenFailedReason;
 use codex_protocol::protocol::RateLimitReachedType;
@@ -150,6 +150,21 @@ async fn fetch(
     account_home: PathBuf,
     auth_config: &AuthConfig,
 ) -> std::result::Result<AccountUsage, AccountUsageFetchError> {
+    fetch_using(account_home, auth_config, |url, auth| {
+        BackendClient::from_auth(
+            url,
+            auth,
+            auth_config.auth_route_config.http_client_factory().clone(),
+        )
+    })
+    .await
+}
+
+async fn fetch_using(
+    account_home: PathBuf,
+    auth_config: &AuthConfig,
+    client: impl Fn(&str, &CodexAuth) -> BackendClient,
+) -> std::result::Result<AccountUsage, AccountUsageFetchError> {
     if !auth_config
         .is_login_method_allowed(codex_protocol::config_types::ForcedLoginMethod::Chatgpt)
     {
@@ -160,16 +175,16 @@ async fn fetch(
     }
     let effective_chatgpt_workspaces = auth_config.effective_chatgpt_workspaces();
     let auth_route_config = &auth_config.auth_route_config;
-    let chatgpt_base_url = auth_config
-        .chatgpt_base_url
-        .as_deref()
-        .context("ChatGPT base URL is unavailable")
-        .map_err(AccountUsageFetchError::new)?;
+    let chatgpt_base_url = auth_config.chatgpt_base_url.as_deref();
+    let endpoint = chatgpt_base_url
+        .map(ChatgptBaseUrl::from)
+        .unwrap_or_default();
+    let request = |auth: &CodexAuth| fetch_usage(client(endpoint.resolve(auth), auth));
     let auth = CodexAuth::from_auth_storage(
         &account_home,
         AuthCredentialsStoreMode::File,
         effective_chatgpt_workspaces.as_deref(),
-        Some(chatgpt_base_url),
+        chatgpt_base_url,
         auth_config.keyring_backend_kind,
         auth_route_config,
     )
@@ -178,13 +193,13 @@ async fn fetch(
     .context("imported account is not authenticated")
     .map_err(AccountUsageFetchError::new)?;
 
-    match fetch_with_auth(&auth, chatgpt_base_url, auth_route_config).await {
+    match request(&auth).await {
         Err(err) if is_unauthorized(&err) => {
             let auth = match refresh_auth_from_storage(
                 &account_home,
                 AuthCredentialsStoreMode::File,
                 effective_chatgpt_workspaces.as_deref(),
-                Some(chatgpt_base_url),
+                chatgpt_base_url,
                 auth_config.keyring_backend_kind,
                 auth_route_config,
             )
@@ -201,30 +216,16 @@ async fn fetch(
             }
             .context("imported account is not authenticated")
             .map_err(AccountUsageFetchError::new)?;
-            fetch_with_auth(&auth, chatgpt_base_url, auth_route_config)
-                .await
-                .map_err(AccountUsageFetchError::new)
+            request(&auth).await.map_err(AccountUsageFetchError::new)
         }
         result => result.map_err(AccountUsageFetchError::new),
     }
 }
 
-async fn fetch_with_auth(
-    auth: &CodexAuth,
-    chatgpt_base_url: &str,
-    auth_route_config: &AuthRouteConfig,
-) -> Result<AccountUsage> {
-    let response = tokio::time::timeout(
-        FETCH_TIMEOUT,
-        BackendClient::from_auth(
-            chatgpt_base_url,
-            auth,
-            auth_route_config.http_client_factory().clone(),
-        )
-        .get_rate_limits_with_reset_credits(),
-    )
-    .await
-    .context("rate-limit request timed out")??;
+async fn fetch_usage(client: BackendClient) -> Result<AccountUsage> {
+    let response = tokio::time::timeout(FETCH_TIMEOUT, client.get_rate_limits_with_reset_credits())
+        .await
+        .context("rate-limit request timed out")??;
     Ok(account_usage(&response))
 }
 

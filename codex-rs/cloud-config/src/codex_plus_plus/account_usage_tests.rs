@@ -8,10 +8,58 @@ use wiremock::MockServer;
 
 const TEST_ID_TOKEN: &str = "eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0.eyJlbWFpbCI6InVzZXJAZXhhbXBsZS5jb20iLCJlbWFpbF92ZXJpZmllZCI6dHJ1ZSwiaHR0cHM6Ly9hcGkub3BlbmFpLmNvbS9hdXRoIjp7ImNoYXRncHRfdXNlcl9pZCI6InVzZXItMTIzNDUiLCJ1c2VyX2lkIjoidXNlci0xMjM0NSIsImNoYXRncHRfcGxhbl90eXBlIjoicHJvIiwiY2hhdGdwdF9hY2NvdW50X2lkIjoiYWNjb3VudC0xMjMifX0.c2ln";
 
-#[tokio::test]
-async fn fetch_enforces_forced_workspace_before_network() {
+fn imported_account_home() -> tempfile::TempDir {
     let home = tempfile::tempdir().unwrap();
     std::fs::write(home.path().join("auth.json"), format!(r#"{{"OPENAI_API_KEY":null,"tokens":{{"id_token":"{TEST_ID_TOKEN}","access_token":"token","refresh_token":"refresh","account_id":"account-123"}},"last_refresh":"2099-01-01T00:00:00Z"}}"#)).unwrap();
+    home
+}
+
+#[tokio::test]
+async fn default_endpoint_loads_imported_account_quota() {
+    let home = imported_account_home();
+    let config = ConfigBuilder::default()
+        .codex_home(home.path().into())
+        .build()
+        .await
+        .unwrap()
+        .auth_config();
+    assert_eq!(config.chatgpt_base_url, None);
+    let server = MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(/*s*/ 200).set_body_json(serde_json::json!({
+                "plan_type": "pro",
+                "rate_limit": {
+                    "allowed": true,
+                    "limit_reached": false,
+                    "primary_window": {
+                        "used_percent": 25,
+                        "limit_window_seconds": 604800,
+                        "reset_after_seconds": 86400,
+                        "reset_at": 2_000_000_000,
+                    }
+                }
+            })),
+        )
+        .mount(&server)
+        .await;
+    let usage = fetch_using(home.path().into(), &config, |url, auth| {
+        assert_eq!(url, codex_model_provider::DEFAULT_CHATGPT_BASE_URL);
+        BackendClient::from_auth(
+            server.uri(),
+            auth,
+            config.auth_route_config.http_client_factory().clone(),
+        )
+    })
+    .await
+    .map_err(|err| err.error)
+    .unwrap();
+    assert_eq!(usage.weekly_remaining_percent, Some(75));
+}
+
+#[tokio::test]
+async fn fetch_enforces_forced_workspace_before_network() {
+    let home = imported_account_home();
     let server = MockServer::start().await;
     let mut config = ConfigBuilder::default()
         .codex_home(home.path().into())
@@ -30,8 +78,7 @@ async fn fetch_enforces_forced_workspace_before_network() {
 
 #[tokio::test]
 async fn refreshed_usage_reconciles_persisted_account_cooldown() {
-    let home = tempfile::tempdir().unwrap();
-    std::fs::write(home.path().join("auth.json"), format!(r#"{{"OPENAI_API_KEY":null,"tokens":{{"id_token":"{TEST_ID_TOKEN}","access_token":"token","refresh_token":"refresh","account_id":"account-123"}},"last_refresh":"2099-01-01T00:00:00Z"}}"#)).unwrap();
+    let home = imported_account_home();
     let store = AccountStore::new(home.path().to_path_buf());
     let profile = store
         .import_current(

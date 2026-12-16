@@ -2835,6 +2835,7 @@ dependencies = [
  "codex-http-client",
  "codex-keyring-store",
  "codex-login",
+ "codex-model-provider",
  "codex-otel",
  "codex-protocol",
  "codex-rmcp-client",
