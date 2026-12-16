@@ -288,7 +288,7 @@ class RecoveryTests(unittest.TestCase):
                     ),
                     (
                         11,
-                        self.target["managed_windows_ahead"][0],
+                        self.target["managed_windows_migrations"][2],
                         "ALTER TABLE thread_history_projection_state DROP COLUMN items_revision",
                     ),
                 ):

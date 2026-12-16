@@ -18,6 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "codex_plus_plus"))
 
 import release  # noqa: E402
 import github_release  # noqa: E402
+import history_upgrade  # noqa: E402
 
 
 VERSION = "0.144.0-fork.1"
@@ -252,6 +253,13 @@ class GitHubReleaseTest(unittest.TestCase):
 
 
 class CodexPlusPlusReleaseTest(unittest.TestCase):
+    def test_windows_recovery_packages_current_history_migrations(self):
+        with tempfile.TemporaryDirectory() as folder:
+            package = Path(folder)
+            history_upgrade.add_recovery(package)
+            recovery = package / "codex-resources" / "history-upgrade"
+            self.assertTrue((recovery / "manifest.json").is_file())
+
     def test_npm_view_accepts_npm_12_singleton_arrays(self) -> None:
         cases = (
             (release.PACKAGE_NAME, "name", release.PACKAGE_NAME),
