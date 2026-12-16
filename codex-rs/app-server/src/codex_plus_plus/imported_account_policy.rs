@@ -74,7 +74,7 @@ impl ConfigManager {
         let imported_account = auth_manager.active_account_id().is_some();
         let loader = managed_config_bundle_loader(
             auth_manager,
-            config.chatgpt_base_url.clone(),
+            self.device_discovery_url(config),
             self.codex_home.clone(),
             config
                 .http_client_factory()

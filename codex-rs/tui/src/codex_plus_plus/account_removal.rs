@@ -117,7 +117,7 @@ fn confirmation_view(label: &str) -> ListSelectionView {
             ..Default::default()
         },
         AppEventSender::new(tx),
-        RuntimeKeymap::defaults().list,
+        RuntimeKeymap::defaults().list.clone(),
     )
 }
 

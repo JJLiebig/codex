@@ -81,6 +81,23 @@ async fn automatic_usage_reset_reads_current_account_and_submits_one_continuatio
     }
     let recovered = next_usage_event(&mut events).await?;
     app.handle_event(&mut tui, &mut server, recovered).await?;
+    // The live ChatGPT thread still owns this read after the default changes to a gateway.
+    std::fs::write(
+        home.path().join("config.toml"),
+        format!(
+            r#"
+chatgpt_base_url = "{url}"
+cli_auth_credentials_store = "file"
+model_provider = "custom"
+[model_providers.custom]
+name = "Gateway"
+base_url = "{url}/v1"
+usage_url = "{url}/gateway-usage"
+experimental_bearer_token = "fake-provider-token"
+"#,
+            url = backend.uri()
+        ),
+    )?;
     let account_id = serde_json::from_str("\"acct_f2b6477631260f18\"")?;
     app.handle_event(
         &mut tui,

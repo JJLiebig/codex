@@ -25,9 +25,13 @@ pub(super) async fn load_startup_policy(
     let policy = if account.is_some() {
         // Keep the policy loader supplied by the caller, including requirements
         // that may rule out the selected account during activation.
-        config_manager
+        let policy = config_manager
             .load_latest_config(Some(config.cwd.to_path_buf()))
-            .await?
+            .await?;
+        config_manager
+            .remember_device_discovery_url(&config.cwd)
+            .await?;
+        policy
     } else {
         load_default_policy.await?
     };

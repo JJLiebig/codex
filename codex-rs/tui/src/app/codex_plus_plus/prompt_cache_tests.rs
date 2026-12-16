@@ -105,7 +105,7 @@ async fn prompt_cache_survives_background_completion_rebuild_and_switch() {
     let first_key = app.thread_view_key(first);
     let second_key = app.thread_view_key(second);
     let (widget, _sender, _events, _ops) = make_chatwidget_manual_with_sender().await;
-    app.insert_attached_widget(second_key, widget);
+    app.insert_attached_widget(second_key, widget, app.task_root);
     app.select_loaded_view(second_key);
     assert_eq!(app.inactive_view_key(first), Some(first_key));
     app.enqueue_thread_notification(

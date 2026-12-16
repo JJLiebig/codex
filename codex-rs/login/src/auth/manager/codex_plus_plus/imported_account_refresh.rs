@@ -11,9 +11,7 @@ use super::super::CodexAuth;
 use super::super::RefreshTokenError;
 use super::super::RefreshTokenFailedError;
 use super::super::ReloadOutcome;
-use super::super::load_auth_dot_json_with_guard;
 use super::super::logout_all_stores_with_guard;
-use super::super::revoke_auth_tokens;
 use crate::account::AccountId;
 use crate::account::AccountStore;
 use crate::account::account_id_for_auth;
@@ -87,20 +85,6 @@ impl ManagedAuthRefreshLocks {
             Ok(false)
         }
     }
-
-    pub(in crate::auth::manager) fn release_index_lock(&mut self) {
-        self.index_guard = None;
-    }
-
-    pub(in crate::auth::manager) async fn reacquire_index_lock(&mut self) -> std::io::Result<()> {
-        let account_store = self.account_store.clone();
-        self.index_guard = Some(
-            tokio::task::spawn_blocking(move || account_store.acquire_index_lock())
-                .await
-                .map_err(std::io::Error::other)??,
-        );
-        Ok(())
-    }
 }
 
 impl AuthManager {
@@ -137,72 +121,6 @@ impl AuthManager {
         })
         .await
         .map_err(std::io::Error::other)?
-    }
-
-    pub(in crate::auth::manager) async fn revoke_managed_auth(
-        &self,
-        locks: &ManagedAuthRefreshLocks,
-    ) {
-        let Ok(root_guard) = locks.guard_for(&self.codex_home) else {
-            tracing::warn!("auth refresh guard is missing during revocation");
-            return;
-        };
-        let mut auth_snapshots = Vec::new();
-        if let Some(auth) = self
-            .auth_cached()
-            .and_then(|auth| auth.get_current_auth_json())
-            .filter(|auth| !is_root_account_marker(auth))
-        {
-            auth_snapshots.push(auth);
-        }
-        if let Some(auth) = load_auth_snapshot(
-            &self.codex_home,
-            AuthCredentialsStoreMode::Ephemeral,
-            AuthKeyringBackendKind::default(),
-            root_guard,
-        )
-        .filter(|auth| !is_root_account_marker(auth))
-        {
-            auth_snapshots.push(auth);
-        }
-        if self.auth_credentials_store_mode != AuthCredentialsStoreMode::Ephemeral
-            && let Some(auth) = load_auth_snapshot(
-                &self.codex_home,
-                self.auth_credentials_store_mode,
-                self.keyring_backend_kind,
-                root_guard,
-            )
-            .filter(|auth| !is_root_account_marker(auth))
-        {
-            auth_snapshots.push(auth);
-        }
-        for account_home in locks.account_homes() {
-            let Ok(guard) = locks.guard_for(account_home) else {
-                tracing::warn!(auth_home = %account_home.display(), "auth refresh guard is missing during revocation");
-                continue;
-            };
-            if let Some(auth) = load_auth_snapshot(
-                account_home,
-                AuthCredentialsStoreMode::File,
-                AuthKeyringBackendKind::default(),
-                guard,
-            ) {
-                auth_snapshots.push(auth);
-            }
-        }
-
-        let mut revoked_tokens = HashSet::new();
-        for auth in auth_snapshots {
-            let Some(token) = revocation_token(&auth) else {
-                continue;
-            };
-            if !revoked_tokens.insert(token.to_string()) {
-                continue;
-            }
-            if let Err(err) = revoke_auth_tokens(Some(&auth), &self.auth_route_config).await {
-                tracing::warn!("failed to revoke auth tokens during logout: {err}");
-            }
-        }
     }
 
     pub(in crate::auth::manager) async fn quiesce_managed_account_resets(
@@ -318,6 +236,7 @@ impl AuthManager {
     pub(in crate::auth::manager) fn logout_all_managed_auth(
         &self,
         auth_locks: &ManagedAuthRefreshLocks,
+        mut grants: Option<&mut Vec<AuthDotJson>>,
     ) -> std::io::Result<bool> {
         let mut removed = auth_locks.disable_all()?;
         removed |= logout_all_stores_with_guard(
@@ -325,6 +244,7 @@ impl AuthManager {
             self.auth_credentials_store_mode,
             self.keyring_backend_kind,
             auth_locks.guard_for(&self.codex_home)?,
+            grants.as_deref_mut(),
         )?;
         for account_home in auth_locks.account_homes() {
             removed |= logout_all_stores_with_guard(
@@ -332,6 +252,7 @@ impl AuthManager {
                 AuthCredentialsStoreMode::File,
                 AuthKeyringBackendKind::default(),
                 auth_locks.guard_for(account_home)?,
+                grants.as_deref_mut(),
             )?;
         }
         Ok(removed)
@@ -425,33 +346,4 @@ fn file_account_homes(account_store: &AccountStore) -> std::io::Result<(Vec<Path
     account_homes.sort();
     account_homes.dedup();
     Ok((account_homes, index_readable))
-}
-
-fn load_auth_snapshot(
-    auth_home: &Path,
-    store_mode: AuthCredentialsStoreMode,
-    keyring_backend_kind: AuthKeyringBackendKind,
-    guard: &AuthRefreshGuard,
-) -> Option<AuthDotJson> {
-    match load_auth_dot_json_with_guard(auth_home, store_mode, keyring_backend_kind, guard) {
-        Ok(auth) => auth,
-        Err(err) => {
-            tracing::warn!(
-                auth_home = %auth_home.display(),
-                "failed to load stored auth during logout: {err}"
-            );
-            None
-        }
-    }
-}
-
-fn revocation_token(auth: &AuthDotJson) -> Option<&str> {
-    let tokens = auth.tokens.as_ref()?;
-    if !tokens.refresh_token.is_empty() {
-        Some(tokens.refresh_token.as_str())
-    } else if !tokens.access_token.is_empty() {
-        Some(tokens.access_token.as_str())
-    } else {
-        None
-    }
 }

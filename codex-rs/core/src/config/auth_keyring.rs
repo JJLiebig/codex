@@ -1,6 +1,7 @@
 use super::Config;
 use super::ConfigTomlLoadResult;
 use super::ManagedFeatures;
+use super::configured_chatgpt_base_url;
 use super::resolve_bootstrap_auth_route_config;
 use codex_config::types::AuthKeyringBackendKind;
 use codex_features::Feature;
@@ -8,6 +9,7 @@ use codex_features::FeatureConfigSource;
 use codex_features::FeatureOverrides;
 use codex_features::Features;
 use codex_login::AuthConfig;
+use codex_model_provider::ChatgptBaseUrl;
 use std::path::Path;
 
 impl Config {
@@ -24,7 +26,10 @@ impl Config {
             keyring_backend_kind: self.auth_keyring_backend_kind(),
             automatic_account_selection: self.automatic_account_selection,
             forced_login_method: self.forced_login_method,
-            chatgpt_base_url: Some(self.chatgpt_base_url.clone()),
+            chatgpt_base_url: match self.chatgpt_backend_url() {
+                ChatgptBaseUrl::Default => None,
+                ChatgptBaseUrl::Configured(url) => Some(url),
+            },
             forced_chatgpt_workspace_id: self.forced_chatgpt_workspace_id.clone(),
             managed_auth_policy: self.config_layer_stack.requirements().managed_auth_policy(),
             auth_route_config: self.auth_route_config(),
@@ -62,7 +67,8 @@ pub fn bootstrap_auth_config(
         keyring_backend_kind: resolve_bootstrap_auth_keyring_backend_kind(bootstrap_config)?,
         automatic_account_selection: config.automatic_account_selection.unwrap_or_default(),
         forced_login_method: config.forced_login_method,
-        chatgpt_base_url: config.chatgpt_base_url.clone(),
+        chatgpt_base_url: configured_chatgpt_base_url(config, &bootstrap_config.config_layer_stack)
+            .map(str::to_owned),
         forced_chatgpt_workspace_id,
         managed_auth_policy: requirements.managed_auth_policy(),
         auth_route_config: resolve_bootstrap_auth_route_config(
@@ -72,9 +78,6 @@ pub fn bootstrap_auth_config(
     };
     if let Some(required) = requirements.cli_auth_credentials_store.as_ref() {
         auth_config.auth_credentials_store_mode = required.value;
-    }
-    if let Some(required) = requirements.chatgpt_base_url.as_ref() {
-        auth_config.chatgpt_base_url = Some(required.value.clone());
     }
     auth_config.validate()?;
     Ok(auth_config)

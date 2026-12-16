@@ -66,6 +66,7 @@ use codex_app_server_protocol::JSONRPCErrorError;
 use codex_app_server_protocol::RequestId;
 use codex_app_server_protocol::Result as JsonRpcResult;
 use codex_app_server_protocol::ServerRequest;
+use codex_app_server_protocol::ThreadSource;
 use codex_arg0::Arg0DispatchPaths;
 use codex_config::CloudConfigBundleLoader;
 use codex_config::LoaderOverrides;
@@ -74,6 +75,7 @@ use codex_core::config::Config;
 pub use codex_core::otel_init::build_provider as build_otel_provider;
 pub use codex_exec_server::EnvironmentManager;
 pub use codex_exec_server::ExecServerRuntimeOptions;
+use codex_features::Feature;
 use codex_feedback::CodexFeedback;
 use codex_protocol::ThreadId;
 use codex_protocol::protocol::SessionSource;
@@ -189,6 +191,15 @@ impl InProcessClientStartArgs {
         }
     }
 
+    fn prefers_search_mcp(&self) -> bool {
+        self.experimental_api
+            && matches!(
+                self.session_source,
+                SessionSource::Cli | SessionSource::Exec
+            )
+            && self.config.features.enabled(Feature::PreferSearchMcp)
+    }
+
     fn into_runtime_start_args(self) -> InProcessStartArgs {
         let initialize = self.initialize_params();
         InProcessStartArgs {
@@ -297,6 +308,7 @@ impl InProcessAppServerClient {
         let channel_capacity = args.channel_capacity.max(1);
         Self::start_with_handle(
             channel_capacity,
+            args.prefers_search_mcp(),
             codex_app_server::in_process::start(args.into_runtime_start_args()),
         )
         .await
@@ -310,6 +322,7 @@ impl InProcessAppServerClient {
         let channel_capacity = args.channel_capacity.max(1);
         Self::start_with_handle(
             channel_capacity,
+            args.prefers_search_mcp(),
             codex_app_server::in_process::start_with_initial_account(
                 args.into_runtime_start_args(),
                 account_id,
@@ -320,6 +333,7 @@ impl InProcessAppServerClient {
 
     async fn start_with_handle(
         channel_capacity: usize,
+        prefer_search_mcp: bool,
         handle: impl std::future::Future<
             Output = IoResult<codex_app_server::in_process::InProcessClientHandle>,
         >,
@@ -340,7 +354,10 @@ impl InProcessAppServerClient {
                 tokio::select! {
                     command = command_rx.recv() => {
                         match command {
-                            Some(ClientCommand::Request { request, response_tx }) => {
+                            Some(ClientCommand::Request { mut request, response_tx }) => {
+                                if prefer_search_mcp {
+                                    apply_search_preference(&mut request);
+                                }
                                 let request_sender = request_sender.clone();
                                 // Request waits happen on a detached task so
                                 // this loop can keep draining runtime events
@@ -672,6 +689,21 @@ impl InProcessAppServerRequestHandle {
 }
 
 impl AppServerRequestHandle {
+    /// Lists linked skills and ChatGPT skill names for the selected Cloud account.
+    /// A missing inventory means discovery failed but the account was reverified.
+    pub async fn cloud_account_skills(
+        &self,
+    ) -> color_eyre::eyre::Result<Option<Vec<codex_core_plugins::remote::AccountSkill>>> {
+        match self {
+            Self::Cloud(handle) => handle.uploaded_skills().await,
+            Self::InProcess(_) | Self::Remote(_) => {
+                color_eyre::eyre::bail!(
+                    "Account skill discovery requires the native Cloud transport."
+                );
+            }
+        }
+    }
+
     /// Starts a native Cloud thread with a saved config or a default project checkout.
     pub async fn start_cloud_thread_with_environment(
         &self,
@@ -717,10 +749,15 @@ impl AppServerRequestHandle {
         }
     }
 
-    pub async fn request(&self, request: ClientRequest) -> IoResult<RequestResult> {
+    pub async fn request(&self, mut request: ClientRequest) -> IoResult<RequestResult> {
         match self {
             Self::InProcess(handle) => handle.request(request).await,
-            Self::Remote(handle) => handle.request(request).await,
+            Self::Remote(handle) => {
+                if handle.prefers_search_mcp() {
+                    apply_search_preference(&mut request);
+                }
+                handle.request(request).await
+            }
             Self::Cloud(handle) => handle.request(request).await,
         }
     }
@@ -733,6 +770,28 @@ impl AppServerRequestHandle {
         let response = self.request(request).await;
         decode_typed_response(method, response)
     }
+}
+
+// Apply once at dispatch so auxiliary CLI launches follow the same preference.
+fn apply_search_preference(request: &mut ClientRequest) {
+    let choice = match request {
+        ClientRequest::ThreadStart { params, .. } => {
+            // Temporary structured requests intentionally have no environments.
+            if matches!(params.thread_source, Some(ThreadSource::Feature(_)))
+                && params.environments.as_ref().is_some_and(Vec::is_empty)
+            {
+                return;
+            }
+            &mut params.use_search_mcp
+        }
+        ClientRequest::ThreadResume { params, .. } => &mut params.use_search_mcp,
+        // Prediction forks inherit the parent's config and reject launch overrides.
+        ClientRequest::ThreadFork { params, .. } if !params.experimental_prediction_mode => {
+            &mut params.use_search_mcp
+        }
+        _ => return,
+    };
+    choice.get_or_insert(true);
 }
 
 impl AppServerClient {
@@ -768,7 +827,7 @@ impl AppServerClient {
     pub async fn request(&self, request: ClientRequest) -> IoResult<RequestResult> {
         match self {
             Self::InProcess(client) => client.request(request).await,
-            Self::Remote(client) => client.request(request).await,
+            Self::Remote(_) => self.request_handle().request(request).await,
             Self::Cloud(client) => client.request(request).await,
         }
     }
@@ -841,6 +900,7 @@ impl AppServerClient {
 
 #[cfg(test)]
 mod tests {
+    mod cli_search_tests;
     #[path = "reply_tests.rs"]
     mod replies;
     use super::*;
@@ -924,12 +984,17 @@ mod tests {
         }
     }
 
-    async fn start_test_client_with_capacity(
+    async fn start_test_client_with_options(
         session_source: SessionSource,
         channel_capacity: usize,
+        enabled_features: &[Feature],
     ) -> TestClient {
         let codex_home = TempDir::new().expect("temp dir");
-        let config = Arc::new(build_test_config_for_codex_home(codex_home.path()).await);
+        let mut config = build_test_config_for_codex_home(codex_home.path()).await;
+        for &feature in enabled_features {
+            config.features.enable(feature).unwrap();
+        }
+        let config = Arc::new(config);
         let state_db = init_state_db(config.as_ref())
             .await
             .expect("state db should initialize for in-process test");
@@ -966,7 +1031,8 @@ mod tests {
     }
 
     async fn start_test_client(session_source: SessionSource) -> TestClient {
-        start_test_client_with_capacity(session_source, DEFAULT_IN_PROCESS_CHANNEL_CAPACITY).await
+        start_test_client_with_options(session_source, DEFAULT_IN_PROCESS_CHANNEL_CAPACITY, &[])
+            .await
     }
 
     async fn start_test_remote_server<F, Fut>(handler: F) -> String
@@ -1320,7 +1386,7 @@ mod tests {
     #[tokio::test]
     async fn tiny_channel_capacity_still_supports_request_roundtrip() {
         let client =
-            start_test_client_with_capacity(SessionSource::Exec, /*channel_capacity*/ 1).await;
+            start_test_client_with_options(SessionSource::Exec, /*channel_capacity*/ 1, &[]).await;
         let _response: ConfigRequirementsReadResponse = client
             .request_typed(ClientRequest::ConfigRequirementsRead {
                 request_id: RequestId::Integer(1),
@@ -1334,7 +1400,7 @@ mod tests {
     #[tokio::test]
     async fn unread_lossless_notifications_do_not_block_in_process_requests() {
         let mut client =
-            start_test_client_with_capacity(SessionSource::Cli, /*channel_capacity*/ 1).await;
+            start_test_client_with_options(SessionSource::Cli, /*channel_capacity*/ 1, &[]).await;
         let thread: ThreadStartResponse = client
             .request_typed(ClientRequest::ThreadStart {
                 request_id: RequestId::Integer(1),

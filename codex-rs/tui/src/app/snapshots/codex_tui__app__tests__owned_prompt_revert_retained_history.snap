@@ -2,9 +2,9 @@
 source: tui/src/app/tests.rs
 expression: transcript
 ---
-  /permissions - choose what Codex is allowed to do
-  /model - choose what model and reasoning effort to use
-  /review - review any changes and find issues
+  >_ OpenAI Codex (v<VERSION>)
+     /tmp/project
+
   Welcome to Codex++. Use /codexplusplus for settings and /accounts to enable
   or disable accounts.
 

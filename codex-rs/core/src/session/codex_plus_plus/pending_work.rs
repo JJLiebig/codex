@@ -20,7 +20,8 @@ pub(super) async fn reserve(session: &Session) -> Option<PendingWorkTurnReservat
         return None;
     }
     let needs_new_turn = session.input_queue.has_trigger_turn_mailbox_items().await;
-    let has_pending_mail = if session.input_queue.has_pending_mailbox_items().await {
+    let queued_mail = session.input_queue.has_pending_mailbox_items().await;
+    let has_pending_mail = if queued_mail {
         true
     } else {
         let mut state = session.state.lock().await;
@@ -69,7 +70,10 @@ pub(super) async fn reserve(session: &Session) -> Option<PendingWorkTurnReservat
     } else {
         session.agent_message_wake_options().await
     };
-    let active_turn = active_turn.get_or_insert_with(ActiveTurn::default);
+    let active_turn = active_turn.insert(ActiveTurn {
+        from_recorded_mail: mailbox_ready && !queued_mail,
+        ..Default::default()
+    });
     Some(PendingWorkTurnReservation {
         turn_state: Arc::clone(&active_turn.turn_state),
         previous_options,

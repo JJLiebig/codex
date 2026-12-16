@@ -28,10 +28,7 @@ pub async fn cloud_config_bundle_loader_for_selected_account(
         .await;
     };
     let http_client_factory = config.auth_route_config.http_client_factory().clone();
-    let chatgpt_base_url = config
-        .chatgpt_base_url
-        .clone()
-        .unwrap_or_else(|| "https://chatgpt.com/backend-api/".to_string());
+    let chatgpt_base_url = config.chatgpt_base_url.clone();
     let codex_home = config.codex_home.clone();
     let Some(auth_manager) =
         AuthManager::new_from_imported_account_file(config, selected_account_id).await?
