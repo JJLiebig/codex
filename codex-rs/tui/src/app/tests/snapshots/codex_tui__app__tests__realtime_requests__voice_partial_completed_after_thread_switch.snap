@@ -16,7 +16,10 @@ Restored owner:
   gpt-test default · /tmp/project
   ? for shortcuts
 
-  >_ OpenAI Codex (v0.0.0)
+  >_ OpenAI Codex (v<VERSION>)
      /tmp/project
+
+  Welcome to Codex++. Use /codexplusplus for settings and /accounts to enable
+  or disable accounts.
 
 › spoken partial completed

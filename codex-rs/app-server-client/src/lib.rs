@@ -191,6 +191,15 @@ impl InProcessClientStartArgs {
         }
     }
 
+    fn prefers_search_mcp(&self) -> bool {
+        self.experimental_api
+            && matches!(
+                self.session_source,
+                SessionSource::Cli | SessionSource::Exec
+            )
+            && self.config.features.enabled(Feature::PreferSearchMcp)
+    }
+
     fn into_runtime_start_args(self) -> InProcessStartArgs {
         let initialize = self.initialize_params();
         InProcessStartArgs {
@@ -296,15 +305,10 @@ impl InProcessAppServerClient {
     /// The returned client is ready for requests and ordered event consumption.
     /// Request queues remain bounded without blocking on unread notifications.
     pub async fn start(args: InProcessClientStartArgs) -> IoResult<Self> {
-        let prefer_search_mcp = args.experimental_api
-            && matches!(
-                args.session_source,
-                SessionSource::Cli | SessionSource::Exec
-            )
-            && args.config.features.enabled(Feature::PreferSearchMcp);
         let channel_capacity = args.channel_capacity.max(1);
         Self::start_with_handle(
             channel_capacity,
+            args.prefers_search_mcp(),
             codex_app_server::in_process::start(args.into_runtime_start_args()),
         )
         .await
@@ -318,6 +322,7 @@ impl InProcessAppServerClient {
         let channel_capacity = args.channel_capacity.max(1);
         Self::start_with_handle(
             channel_capacity,
+            args.prefers_search_mcp(),
             codex_app_server::in_process::start_with_initial_account(
                 args.into_runtime_start_args(),
                 account_id,
@@ -328,6 +333,7 @@ impl InProcessAppServerClient {
 
     async fn start_with_handle(
         channel_capacity: usize,
+        prefer_search_mcp: bool,
         handle: impl std::future::Future<
             Output = IoResult<codex_app_server::in_process::InProcessClientHandle>,
         >,

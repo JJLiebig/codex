@@ -716,6 +716,7 @@ async fn opens_agent_transcript_beside_parent_and_returns_to_chooser() -> color_
     assert_eq!(app.docked_agent(), Some((root, child)));
     let screen = side_frame(&mut app, &mut tui, Size::new(180, 20))?;
     assert!(app.sidebar_has_focus());
+    let screen = screen.replace(crate::version::codex_cli_version(), "<VERSION>");
     insta::assert_snapshot!(
         "watch_only_subagent",
         crate::chatwidget::tests::helpers::normalize_agent_center_snapshot(

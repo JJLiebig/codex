@@ -49,6 +49,7 @@ async fn getting_started_disappears_on_first_submission() -> Result<()> {
             view.transcript_view
                 .render(area, &mut buffer, &view.transcript_cells);
             normalize_snapshot_paths(transcript_composer::buffer_text(&buffer).trim_end())
+                .replace(crate::version::codex_cli_version(), "<VERSION>")
         };
         let draft = render(&mut app);
         assert_eq!(draft.contains("To get started"), show_tooltips);

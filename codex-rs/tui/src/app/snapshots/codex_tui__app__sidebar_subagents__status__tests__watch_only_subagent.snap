@@ -3,13 +3,13 @@ source: tui/src/app/sidebar_agent_status_tests.rs
 expression: "crate::chatwidget::tests::helpers::normalize_agent_center_snapshot(screen.replace(&child.to_string(),\n\"[agent id]\"))"
 ---
                                                                                                                        │ reviewer      ×                                      +  ›
-  >_ OpenAI Codex (v0.0.0)                                                                                             │esc close · Watch only
+  >_ OpenAI Codex (v<VERSION>)                                                                                           │esc close · Watch only
      /tmp/project                                                                                                      │
-                                                                                                                       │  >_ OpenAI Codex (v0.0.0)
-• Started `/root/reviewer`                                                                                             │     /
+                                                                                                                       │  >_ OpenAI Codex (v<VERSION>)
+  Welcome to Codex++. Use /codexplusplus for settings and /accounts to enable                                          │     /
+  or disable accounts.                                                                                                 │
                                                                                                                        │
-                                                                                                                       │
-                                                                                                                       │› Review result
+• Started `/root/reviewer`                                                                                             │› Review result
                                                                                                                        │
                                                                                                                        │
                                                                                                                        │• Agent thread [agent id] could

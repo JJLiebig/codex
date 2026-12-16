@@ -22,7 +22,7 @@ fn settings_view(
     tokio::sync::mpsc::UnboundedReceiver<AppEvent>,
 ) {
     let (tx, rx) = unbounded_channel();
-    let keymap = settings_list_keymap(RuntimeKeymap::defaults().list);
+    let keymap = settings_list_keymap(RuntimeKeymap::defaults().list.clone());
     let weekly_supported = automatic == AutomaticAccountSelection::Enabled;
     (
         ListSelectionView::new(
@@ -95,7 +95,7 @@ async fn custom_provider_keeps_maintenance_controls_snapshot() {
         Some("http://localhost:1234/v1".to_string()),
     );
     let (tx, _rx) = unbounded_channel();
-    let keymap = settings_list_keymap(RuntimeKeymap::defaults().list);
+    let keymap = settings_list_keymap(RuntimeKeymap::defaults().list.clone());
     let view = ListSelectionView::new(
         codex_plus_plus_settings_params(
             AutomaticAccountSelection::Disabled,
@@ -198,7 +198,7 @@ fn redemption_rows_describe_configured_thresholds() {
         HerdrQuestions::default(),
         /*weekly_supported*/ true,
         /*dcg_status*/ None,
-        &settings_list_keymap(RuntimeKeymap::defaults().list),
+        &settings_list_keymap(RuntimeKeymap::defaults().list.clone()),
     );
     assert_eq!(
         [
@@ -370,7 +370,7 @@ fn escape_cancels_without_writing() {
 
 #[test]
 fn settings_hint_uses_list_keymap() {
-    let mut keymap = RuntimeKeymap::defaults().list;
+    let mut keymap = RuntimeKeymap::defaults().list.clone();
     keymap.accept = vec![key_hint::plain(KeyCode::Char(' '))];
     keymap.cancel = vec![key_hint::plain(KeyCode::Char('q'))];
     let keymap = settings_list_keymap(keymap);

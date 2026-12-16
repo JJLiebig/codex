@@ -960,7 +960,7 @@ pub(super) async fn fetch_all_mcp_server_statuses(
     Ok(statuses)
 }
 
-async fn fetch_account_rate_limits(
+pub(super) async fn fetch_account_rate_limits(
     request_handle: AppServerRequestHandle,
     params: GetAccountRateLimitsParams,
     source: &RateLimitSource,

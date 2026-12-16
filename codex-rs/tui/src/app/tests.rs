@@ -12044,7 +12044,8 @@ async fn prompt_edit_reverts_earlier_and_first_visible_prompts_in_place_scenario
         })
         .collect::<Vec<_>>()
         .join("\n");
-    let transcript = normalize_snapshot_paths(transcript);
+    let transcript = normalize_snapshot_paths(transcript)
+        .replace(crate::version::codex_cli_version(), "<VERSION>");
     insta::assert_snapshot!("owned_prompt_revert_retained_history", transcript);
     assert!(Arc::ptr_eq(
         &child,

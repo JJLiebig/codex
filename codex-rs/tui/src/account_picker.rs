@@ -223,7 +223,7 @@ fn new_view(
     ListSelectionView::new(
         selection_params(candidates, selected_idx, mode, seconds_remaining),
         AppEventSender::new(tx),
-        RuntimeKeymap::defaults().list,
+        RuntimeKeymap::defaults().list.clone(),
     )
 }
 

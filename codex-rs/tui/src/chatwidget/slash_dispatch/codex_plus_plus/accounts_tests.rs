@@ -46,7 +46,7 @@ fn accounts_view(
     tokio::sync::mpsc::UnboundedReceiver<AppEvent>,
 ) {
     let (tx, rx) = unbounded_channel();
-    let keymap = settings_list_keymap(RuntimeKeymap::defaults().list);
+    let keymap = settings_list_keymap(RuntimeKeymap::defaults().list.clone());
     (
         ListSelectionView::new(
             accounts_settings_params(rows, codex_home, &keymap),
