@@ -105,7 +105,7 @@ impl App {
     }
 
     /// A displayed transcript can outlive the server thread that supplied its provider.
-    fn live_rate_limit_thread_id(&self) -> Option<ThreadId> {
+    pub(super) fn live_rate_limit_thread_id(&self) -> Option<ThreadId> {
         self.active_thread_id().filter(|&id| {
             self.chat_widget.thread_id() == Some(id)
                 && !self.should_attach_live_thread_for_selection(id)

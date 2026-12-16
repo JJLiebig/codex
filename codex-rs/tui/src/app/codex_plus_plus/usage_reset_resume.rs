@@ -19,6 +19,9 @@ impl App {
         let Some(turn_id) = self.chat_widget.usage_reset_turn(completed_at) else {
             return;
         };
+        let account_thread = self
+            .live_rate_limit_thread_id()
+            .filter(|_| self.rate_limit_source() == Some(RateLimitSource::Account));
         let handle = app_server.request_handle();
         let tx = self.app_event_tx.clone();
         let hard_stop_generation = self.rate_limit_hard_stop_generation;
@@ -28,7 +31,7 @@ impl App {
                 fetch_account_rate_limits(
                     handle,
                     GetAccountRateLimitsParams {
-                        thread_id: None,
+                        thread_id: account_thread.map(|id| id.to_string()),
                         supports_luna_reserve: true,
                         exclude_reset_credit_details: false,
                     },
