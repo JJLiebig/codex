@@ -6,6 +6,9 @@ use codex_core::StartThreadOptions;
 use codex_features::Feature;
 use codex_login::CodexAuth;
 use codex_protocol::protocol::TurnEnvironmentSelection;
+use codex_thread_store::ForkBoundary;
+use codex_thread_store::InheritedHistoryVisibility;
+use codex_thread_store::PrepareForkParams;
 use core_test_support::responses::ev_assistant_message;
 use core_test_support::responses::ev_completed;
 use core_test_support::responses::ev_function_call_with_namespace;
@@ -81,14 +84,24 @@ async fn prompt_cache_key_policy_applies_across_turns(policy: PromptCacheKey) ->
     Ok(())
 }
 
-#[test_case::test_case(PromptCacheKey::SessionDerived; "session_derived")]
-#[test_case::test_case(PromptCacheKey::Omit; "omitted")]
+#[test_case::test_case(PromptCacheKey::SessionDerived, false; "session_derived")]
+#[test_case::test_case(PromptCacheKey::Omit, false; "omitted")]
+#[test_case::test_case(PromptCacheKey::SessionDerived, true; "saved_fork")]
+#[test_case::test_case(PromptCacheKey::Custom("shared-prefix".to_string()), true; "saved_fork_custom")]
+#[test_case::test_case(PromptCacheKey::Omit, true; "saved_fork_omitted")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn api_key_subagent_inherits_prompt_cache_key_policy(policy: PromptCacheKey) -> Result<()> {
+async fn api_key_subagent_inherits_prompt_cache_key_policy(
+    policy: PromptCacheKey,
+    saved_fork: bool,
+) -> Result<()> {
     let server = start_mock_server().await;
+    if saved_fork {
+        mount_sse_once(&server, sse(vec![ev_completed("parent")])).await;
+    }
     let spawn_args = serde_json::to_string(&json!({
         "message": CHILD_TASK,
         "task_name": "worker",
+        "fork_turns": "all",
     }))?;
     let root_request = mount_sse_once(
         &server,
@@ -140,6 +153,34 @@ async fn api_key_subagent_inherits_prompt_cache_key_policy(policy: PromptCacheKe
     start_with_prompt_cache_key(&mut test, policy.clone()).await?;
     let expected_session_id = test.session_configured.session_id.to_string();
     let expected_cache_key = expected_prompt_cache_key(&policy, &expected_session_id);
+    if saved_fork {
+        test.submit_text_turn("parent").await?;
+        test.codex.flush_rollout().await?;
+        let prepared = test
+            .thread_store
+            .prepare_fork(PrepareForkParams {
+                thread_id: test.session_configured.thread_id,
+                boundary: ForkBoundary::Latest,
+            })
+            .await?;
+        let fork = test
+            .thread_manager
+            .fork_prepared_thread(
+                StartThreadOptions {
+                    prompt_cache_key: policy,
+                    ..test.start_thread_options().await
+                },
+                prepared,
+                InheritedHistoryVisibility::Full,
+            )
+            .await?;
+        assert_ne!(
+            fork.session_configured.session_id,
+            test.session_configured.session_id
+        );
+        test.codex = fork.thread;
+        test.session_configured = fork.session_configured;
+    }
     test.submit_turn(ROOT_PROMPT).await?;
 
     let root_request = root_request.single_request();
@@ -150,6 +191,15 @@ async fn api_key_subagent_inherits_prompt_cache_key_policy(policy: PromptCacheKe
     )
     .await?;
     let child_thread_id = child_request.header("thread-id").expect("child thread ID");
+    let child_metadata: Value = serde_json::from_str(
+        child_request.body_json()["client_metadata"]["x-codex-turn-metadata"]
+            .as_str()
+            .expect("child turn metadata"),
+    )?;
+    assert_eq!(
+        child_metadata["session_id"],
+        test.session_configured.session_id.to_string()
+    );
 
     assert_eq!(
         (
@@ -190,12 +240,36 @@ async fn api_key_subagent_inherits_prompt_cache_key_policy(policy: PromptCacheKe
     Ok(())
 }
 
+#[test_case::test_case(true, false; "ephemeral")]
+#[test_case::test_case(false, false; "saved")]
+#[test_case::test_case(true, true; "saved_then_ephemeral")]
+#[test_case::test_case(false, true; "saved_then_saved")]
 #[tokio::test]
-async fn ephemeral_fork_shares_cache_routing_but_keeps_session_identity() -> Result<()> {
+async fn fork_shares_cache_routing_but_keeps_session_identity(
+    ephemeral: bool,
+    nested: bool,
+) -> Result<()> {
     use codex_core::ForkSnapshot;
     use core_test_support::responses::mount_sse_sequence;
 
     let server = start_mock_server().await;
+    let mut test = test_codex().build_with_auto_env(&server).await?;
+    let parent_session = test.session_configured.session_id.to_string();
+    if nested {
+        mount_sse_once(&server, sse(vec![ev_completed("source")])).await;
+        test.submit_text_turn("source").await?;
+        test.codex.flush_rollout().await?;
+        let saved = test
+            .thread_manager
+            .fork_legacy_thread(
+                usize::MAX,
+                test.start_thread_options().await,
+                test.codex.rollout_path().expect("source rollout"),
+            )
+            .await?;
+        test.codex = saved.thread;
+        test.session_configured = saved.session_configured;
+    }
     let requests = mount_sse_sequence(
         &server,
         vec![
@@ -204,12 +278,10 @@ async fn ephemeral_fork_shares_cache_routing_but_keeps_session_identity() -> Res
         ],
     )
     .await;
-    let mut test = test_codex().build_with_auto_env(&server).await?;
     test.submit_text_turn("parent").await?;
     test.codex.flush_rollout().await?;
-    let parent_session = test.session_configured.session_id.to_string();
     let mut config = test.config.clone();
-    config.ephemeral = true;
+    config.ephemeral = ephemeral;
     let fork = test
         .thread_manager
         .fork_legacy_thread(
@@ -230,6 +302,10 @@ async fn ephemeral_fork_shares_cache_routing_but_keeps_session_identity() -> Res
         .await?;
     let fork_session = fork.session_configured.session_id.to_string();
     assert_ne!(fork_session, parent_session);
+    assert_ne!(
+        fork.session_configured.session_id,
+        test.session_configured.session_id
+    );
     test.codex = fork.thread;
     test.submit_text_turn("side").await?;
     let requests = requests.requests();
