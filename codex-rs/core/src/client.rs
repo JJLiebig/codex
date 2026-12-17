@@ -866,7 +866,9 @@ impl ModelClient {
     // ChatGPT derives cache affinity from the Responses session-id header. Keep the
     // actual session identity in turn metadata, hooks, and history/notes requests.
     fn responses_session_id(&self, metadata: &CodexResponsesMetadata) -> String {
-        if self.state.session_source.is_non_root_agent() {
+        if self.state.session_source.is_non_root_agent()
+            && !crate::codex_plus_plus::fork_cache::is_spawned_agent(&self.state.session_source)
+        {
             metadata.session_id.clone()
         } else {
             self.session_derived_cache_key(metadata)

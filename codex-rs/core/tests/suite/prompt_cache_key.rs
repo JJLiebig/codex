@@ -81,14 +81,24 @@ async fn prompt_cache_key_policy_applies_across_turns(policy: PromptCacheKey) ->
     Ok(())
 }
 
-#[test_case::test_case(PromptCacheKey::SessionDerived; "session_derived")]
-#[test_case::test_case(PromptCacheKey::Omit; "omitted")]
+#[test_case::test_case(PromptCacheKey::SessionDerived, false; "session_derived")]
+#[test_case::test_case(PromptCacheKey::Omit, false; "omitted")]
+#[test_case::test_case(PromptCacheKey::SessionDerived, true; "saved_fork")]
+#[test_case::test_case(PromptCacheKey::Custom("shared-prefix".to_string()), true; "saved_fork_custom")]
+#[test_case::test_case(PromptCacheKey::Omit, true; "saved_fork_omitted")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn api_key_subagent_inherits_prompt_cache_key_policy(policy: PromptCacheKey) -> Result<()> {
+async fn api_key_subagent_inherits_prompt_cache_key_policy(
+    policy: PromptCacheKey,
+    saved_fork: bool,
+) -> Result<()> {
     let server = start_mock_server().await;
+    if saved_fork {
+        mount_sse_once(&server, sse(vec![ev_completed("parent")])).await;
+    }
     let spawn_args = serde_json::to_string(&json!({
         "message": CHILD_TASK,
         "task_name": "worker",
+        "fork_turns": "all",
     }))?;
     let root_request = mount_sse_once(
         &server,
@@ -140,6 +150,27 @@ async fn api_key_subagent_inherits_prompt_cache_key_policy(policy: PromptCacheKe
     start_with_prompt_cache_key(&mut test, policy.clone()).await?;
     let expected_session_id = test.session_configured.session_id.to_string();
     let expected_cache_key = expected_prompt_cache_key(&policy, &expected_session_id);
+    if saved_fork {
+        test.submit_text_turn("parent").await?;
+        test.codex.flush_rollout().await?;
+        let fork = test
+            .thread_manager
+            .fork_legacy_thread(
+                usize::MAX,
+                StartThreadOptions {
+                    prompt_cache_key: policy,
+                    ..test.start_thread_options().await
+                },
+                test.codex.rollout_path().expect("parent rollout"),
+            )
+            .await?;
+        assert_ne!(
+            fork.session_configured.session_id,
+            test.session_configured.session_id
+        );
+        test.codex = fork.thread;
+        test.session_configured = fork.session_configured;
+    }
     test.submit_turn(ROOT_PROMPT).await?;
 
     let root_request = root_request.single_request();
@@ -150,6 +181,15 @@ async fn api_key_subagent_inherits_prompt_cache_key_policy(policy: PromptCacheKe
     )
     .await?;
     let child_thread_id = child_request.header("thread-id").expect("child thread ID");
+    let child_metadata: Value = serde_json::from_str(
+        child_request.body_json()["client_metadata"]["x-codex-turn-metadata"]
+            .as_str()
+            .expect("child turn metadata"),
+    )?;
+    assert_eq!(
+        child_metadata["session_id"],
+        test.session_configured.session_id.to_string()
+    );
 
     assert_eq!(
         (

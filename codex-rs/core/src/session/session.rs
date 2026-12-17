@@ -2109,7 +2109,13 @@ impl Session {
                     &session_configuration.session_source,
                     session_configuration.parent_thread_id,
                 )
-                .or_else(|| fork_source.map(|source| source.to_string())),
+                .or_else(|| {
+                    local_agent_runtime.fork_cache_route(
+                        &session_configuration.session_source,
+                        fork_source,
+                        owns_session && !config.ephemeral,
+                    )
+                }),
                 tx_event.clone(),
                 &thread_extension_data,
                 crate::cyber_access_program::ApiKeyCyberAccessPrograms::from_config(&config),
