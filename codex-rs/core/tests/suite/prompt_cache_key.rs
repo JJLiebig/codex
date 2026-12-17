@@ -240,14 +240,36 @@ async fn api_key_subagent_inherits_prompt_cache_key_policy(
     Ok(())
 }
 
-#[test_case::test_case(true; "ephemeral")]
-#[test_case::test_case(false; "saved")]
+#[test_case::test_case(true, false; "ephemeral")]
+#[test_case::test_case(false, false; "saved")]
+#[test_case::test_case(true, true; "saved_then_ephemeral")]
+#[test_case::test_case(false, true; "saved_then_saved")]
 #[tokio::test]
-async fn fork_shares_cache_routing_but_keeps_session_identity(ephemeral: bool) -> Result<()> {
+async fn fork_shares_cache_routing_but_keeps_session_identity(
+    ephemeral: bool,
+    nested: bool,
+) -> Result<()> {
     use codex_core::ForkSnapshot;
     use core_test_support::responses::mount_sse_sequence;
 
     let server = start_mock_server().await;
+    let mut test = test_codex().build_with_auto_env(&server).await?;
+    let parent_session = test.session_configured.session_id.to_string();
+    if nested {
+        mount_sse_once(&server, sse(vec![ev_completed("source")])).await;
+        test.submit_text_turn("source").await?;
+        test.codex.flush_rollout().await?;
+        let saved = test
+            .thread_manager
+            .fork_legacy_thread(
+                usize::MAX,
+                test.start_thread_options().await,
+                test.codex.rollout_path().expect("source rollout"),
+            )
+            .await?;
+        test.codex = saved.thread;
+        test.session_configured = saved.session_configured;
+    }
     let requests = mount_sse_sequence(
         &server,
         vec![
@@ -256,10 +278,8 @@ async fn fork_shares_cache_routing_but_keeps_session_identity(ephemeral: bool) -
         ],
     )
     .await;
-    let mut test = test_codex().build_with_auto_env(&server).await?;
     test.submit_text_turn("parent").await?;
     test.codex.flush_rollout().await?;
-    let parent_session = test.session_configured.session_id.to_string();
     let mut config = test.config.clone();
     config.ephemeral = ephemeral;
     let fork = test
@@ -282,6 +302,10 @@ async fn fork_shares_cache_routing_but_keeps_session_identity(ephemeral: bool) -
         .await?;
     let fork_session = fork.session_configured.session_id.to_string();
     assert_ne!(fork_session, parent_session);
+    assert_ne!(
+        fork.session_configured.session_id,
+        test.session_configured.session_id
+    );
     test.codex = fork.thread;
     test.submit_text_turn("side").await?;
     let requests = requests.requests();

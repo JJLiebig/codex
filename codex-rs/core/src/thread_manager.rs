@@ -2128,8 +2128,9 @@ impl ThreadManager {
                 options.thread_instructions_provider.clone(),
             )
             .await;
-        let fork_model_id_mapping =
-            source.map(|thread| Arc::clone(&thread.session.services.model_id_mapping));
+        let fork_model_id_mapping = source
+            .as_ref()
+            .map(|thread| Arc::clone(&thread.session.services.model_id_mapping));
         let multi_agent_version = self
             .state
             .effective_multi_agent_version_for_spawn(
@@ -2169,6 +2170,11 @@ impl ThreadManager {
             );
         }
         let agent_control = self.agent_control_for_config(&options.config);
+        agent_control.runtime.inherit_fork_route(
+            source.as_deref(),
+            session_source,
+            &options.initial_history,
+        );
         let mut request =
             ThreadSpawnRequest::new(options, Arc::clone(&self.state.auth_manager), agent_control);
         request.forked_from_thread_id = source_thread_id;
