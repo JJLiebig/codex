@@ -75,7 +75,7 @@ pub(crate) async fn run_startup_account_picker(
         for account in &mut accounts {
             account.candidate.automation_enabled &= daybreak
                 .get(&account.candidate.id)
-                .is_some_and(|status| status.program().is_some());
+                .is_some_and(|status| status.enrollment.available());
         }
     }
     let automatic_default_idx = recommended_automatic_index(&accounts);
@@ -100,7 +100,7 @@ pub(crate) async fn run_startup_account_picker(
                 row.daybreak = Some(
                     daybreak
                         .get(&account.candidate.id)
-                        .copied()
+                        .map(|status| status.enrollment)
                         .unwrap_or_default(),
                 );
                 row
@@ -141,12 +141,7 @@ pub(crate) async fn run_startup_account_picker(
         .find(|id| id.as_str() == selected_id);
     if let Some(account_id) = selected_account_id.clone() {
         let status = daybreak.get(&account_id).copied().unwrap_or_default();
-        let enabled = if strict {
-            Some(status.program().is_some())
-        } else {
-            config.startup_daybreak(status)
-        };
-        if let Some(enabled) = enabled {
+        if let Some(enabled) = config.startup_daybreak(status.selected_model) {
             overrides.push(("daybreak".into(), enabled.into()));
         }
         let store = AccountStore::new(config.codex_home.to_path_buf());

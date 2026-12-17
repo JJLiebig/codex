@@ -1,4 +1,4 @@
-//! Discover Daybreak for the selected model without changing the active account.
+//! Discover account enrollment and selected-model support without changing the active account.
 
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -19,23 +19,26 @@ use tokio::task::JoinSet;
 use crate::create_model_provider;
 use crate::provider_uses_first_party_auth_path;
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+// Higher variants take precedence across the account's catalog.
+#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
 pub enum DaybreakStatus {
-    Blue,
-    Red,
-    Unavailable,
     #[default]
     Unknown,
+    Unavailable,
+    Red,
+    Blue,
 }
 
 impl DaybreakStatus {
-    pub fn program(self) -> Option<CyberAccessProgram> {
-        match self {
-            Self::Blue => Some(CyberAccessProgram::DaybreakBlue),
-            Self::Red => Some(CyberAccessProgram::DaybreakRed),
-            Self::Unavailable | Self::Unknown => None,
-        }
+    pub fn available(self) -> bool {
+        matches!(self, Self::Blue | Self::Red)
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct AccountDaybreak {
+    pub enrollment: DaybreakStatus,
+    pub selected_model: DaybreakStatus,
 }
 
 /// Query only the requested imported logins. A missing result means unknown.
@@ -45,7 +48,7 @@ pub async fn accounts_daybreak<'a>(
     account_ids: impl IntoIterator<Item = &'a AccountId>,
     provider: &ModelProviderInfo,
     model: Option<&str>,
-) -> HashMap<AccountId, DaybreakStatus> {
+) -> HashMap<AccountId, AccountDaybreak> {
     let mut statuses = HashMap::new();
     if !provider_uses_first_party_auth_path(provider) || provider.gateway_oauth.is_some() {
         return statuses;
@@ -98,7 +101,7 @@ async fn discover(
     config: AuthConfig,
     provider: ModelProviderInfo,
     model: Option<String>,
-) -> Option<DaybreakStatus> {
+) -> Option<AccountDaybreak> {
     let home = config.codex_home.clone();
     let auth = AuthManager::new_from_file_auth(config).await.ok()??;
     if !matches!(auth.auth_cached(), Some(CodexAuth::Chatgpt(_))) {
@@ -120,17 +123,26 @@ async fn discover(
             http,
         )
         .await;
-    let programs = catalog
+    let mut result = AccountDaybreak::default();
+    for entry in catalog
         .iter()
-        .find(|entry| entry.origin == ModelOrigin::Provider && entry.slug == selected)?
-        .available_access_programs
-        .as_ref()?;
-    match programs.daybreak() {
-        Some(CyberAccessProgram::DaybreakBlue) => Some(DaybreakStatus::Blue),
-        Some(CyberAccessProgram::DaybreakRed) => Some(DaybreakStatus::Red),
-        _ if programs.standard().is_some() => Some(DaybreakStatus::Unavailable),
-        _ => None,
+        .filter(|entry| entry.origin == ModelOrigin::Provider)
+    {
+        let Some(programs) = &entry.available_access_programs else {
+            continue;
+        };
+        let status = match programs.daybreak() {
+            Some(CyberAccessProgram::DaybreakBlue) => DaybreakStatus::Blue,
+            Some(CyberAccessProgram::DaybreakRed) => DaybreakStatus::Red,
+            _ if programs.standard().is_some() => DaybreakStatus::Unavailable,
+            _ => continue,
+        };
+        result.enrollment = result.enrollment.max(status);
+        if entry.slug == selected {
+            result.selected_model = status;
+        }
     }
+    Some(result)
 }
 
 #[cfg(test)]

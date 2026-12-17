@@ -1489,7 +1489,7 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<()> {
                 }
                 None => None,
             };
-            if require_daybreak {
+            if require_daybreak && daybreak_enabled {
                 use codex_app_server_protocol::CyberAccessProgram;
                 anyhow::ensure!(
                     matches!(

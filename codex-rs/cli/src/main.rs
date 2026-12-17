@@ -3385,7 +3385,7 @@ enabled = true
 
         assert!(help.contains("--auto-account"), "{help}");
         assert!(
-            help.contains("require Daybreak access for the requested model"),
+            help.contains("require a Daybreak-enrolled account"),
             "{help}"
         );
     }

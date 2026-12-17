@@ -47,7 +47,7 @@ fn import(config: &AuthConfig, id: &str) -> AccountId {
 }
 
 #[tokio::test]
-async fn picker_uses_only_the_selected_models_programs_for_each_identity() {
+async fn picker_distinguishes_enrollment_from_selected_model_support() {
     use CyberAccessProgram::DaybreakBlue;
     use CyberAccessProgram::DaybreakRed;
     use CyberAccessProgram::Standard;
@@ -82,16 +82,27 @@ async fn picker_uses_only_the_selected_models_programs_for_each_identity() {
         entry
     };
     let blue = import(&config, "blue");
+    let reversed = import(&config, "reversed");
     let red = import(&config, "red");
+    let standard = import(&config, "standard");
+    let empty = import(&config, "empty");
     let offline = import(&config, "offline");
-    for (account, programs) in [
-        ("blue", vec![DaybreakRed, DaybreakBlue]),
-        ("red", vec![DaybreakRed]),
+    for (account, first, second) in [
+        ("blue", vec![DaybreakRed], vec![DaybreakBlue]),
+        ("reversed", vec![DaybreakBlue], vec![DaybreakRed]),
+        ("red", vec![DaybreakRed], vec![]),
+        ("standard", vec![], vec![]),
+        ("empty", vec![], vec![]),
     ] {
+        let default = if account == "empty" {
+            vec![]
+        } else {
+            vec![Standard]
+        };
         let catalog = json!({"models": [
-            model("selected", 1, programs),
-            model("default", 0, vec![Standard]),
-            model("empty", 2, Vec::new()),
+            model("default", 0, default),
+            model("first", 1, first),
+            model("second", 2, second),
         ]});
         Mock::given(method("GET"))
             .and(path("/models"))
@@ -114,32 +125,45 @@ async fn picker_uses_only_the_selected_models_programs_for_each_identity() {
             .await
             .is_empty()
     );
+    use DaybreakStatus::Blue;
+    use DaybreakStatus::Red;
+    use DaybreakStatus::Unavailable;
+    use DaybreakStatus::Unknown;
+    let status = |enrollment, selected_model| AccountDaybreak {
+        enrollment,
+        selected_model,
+    };
     let statuses = accounts_daybreak(
         &config,
-        [&blue, &red, &offline],
+        [&blue, &reversed, &red, &standard, &empty, &offline],
         &provider,
-        Some("selected"),
+        Some("default"),
     )
     .await;
     assert_eq!(
         statuses,
         HashMap::from([
-            (blue.clone(), DaybreakStatus::Blue),
-            (red.clone(), DaybreakStatus::Red),
-            (offline, DaybreakStatus::Unknown),
+            (blue.clone(), status(Blue, Unavailable)),
+            (reversed, status(Blue, Unavailable)),
+            (red.clone(), status(Red, Unavailable)),
+            (standard, status(Unavailable, Unavailable)),
+            (empty, status(Unknown, Unknown)),
+            (offline, status(Unknown, Unknown)),
         ])
     );
 
-    // Each account serves the next startup from its own cache. A prefix
-    // match, an empty list, or a different model must never confer access.
+    // Reuse each account's own cache and require an exact model match for activation.
     for (slug, expected) in [
-        (None, DaybreakStatus::Unavailable),
-        (Some("selected-preview"), DaybreakStatus::Unknown),
-        (Some("empty"), DaybreakStatus::Unknown),
+        (None, Unavailable),
+        (Some("first-preview"), Unknown),
+        (Some("first"), Red),
     ] {
         assert_eq!(
             accounts_daybreak(&config, [&blue, &red], &provider, slug).await,
-            HashMap::from([(blue.clone(), expected), (red.clone(), expected)])
+            HashMap::from([
+                (blue.clone(), status(Blue, expected)),
+                (red.clone(), status(Red, expected))
+            ])
         );
     }
 }

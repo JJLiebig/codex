@@ -163,8 +163,9 @@ async fn explicit_auto_account_requires_a_usable_pick_even_with_automation_off()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn daybreak_startup_checks_the_requested_model_before_ranking() -> anyhow::Result<()> {
-    let (test, server, _) = imported_accounts(Some(2), /*credits_available*/ true).await?;
+async fn daybreak_startup_ranks_enrolled_accounts_and_respects_model_support() -> anyhow::Result<()>
+{
+    let (test, server, store) = imported_accounts(Some(2), /*credits_available*/ true).await?;
     let workspaces = ["workspace", "included", "credits", "current"].map(|id| {
         json!({
             "id": id, "workspace_backend_origin": "https://chatgpt.com",
@@ -188,14 +189,17 @@ async fn daybreak_startup_checks_the_requested_model_before_ranking() -> anyhow:
                 "shell_type": "disabled", "visibility": "list", "supported_in_api": true,
                 "priority": 0, "support_verbosity": false, "experimental_supported_tools": [],
                 "truncation_policy": {"mode": "tokens", "limit": 10000},
-                "available_access_programs": {"cyber": programs}
+                "available_access_programs": {
+                    "cyber": programs,
+                    "daybreak_availability": if supported { "available" } else { "unavailable_for_model" }
+                }
             })
         };
         Mock::given(method("GET"))
             .and(path("/backend-api/models"))
             .and(header("authorization", format!("Bearer {account}")))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({"models": [
-                model("limited", account == "credits"), model("both", true), model("neither", false)
+                model("limited", false), model("compatible", account == "included")
             ]})))
             .with_priority(1)
             .mount(&server)
@@ -213,9 +217,16 @@ async fn daybreak_startup_checks_the_requested_model_before_ranking() -> anyhow:
             "limited",
             vec!["--auto-account=daybreak"],
             "disabled",
-            "credits",
+            "standard",
         ),
-        ("both", vec![], "enabled", "included"),
+        ("compatible", vec![], "enabled", "daybreak_blue"),
+        ("limited", vec![], "daybreak", "standard"),
+        (
+            "compatible",
+            vec!["-c", "daybreak=false"],
+            "daybreak",
+            "standard",
+        ),
     ] {
         std::fs::write(
             test.home_path().join("config.toml"),
@@ -226,23 +237,26 @@ async fn daybreak_startup_checks_the_requested_model_before_ranking() -> anyhow:
         let request = response.single_request();
         assert_eq!(
             request.header("authorization"),
-            Some(format!("Bearer {expected}"))
+            Some("Bearer included".to_string())
         );
         assert_eq!(
             request.body_json()["access_programs"],
-            json!({"cyber": "daybreak_blue"})
+            json!({"cyber": expected})
         );
     }
-    std::fs::write(
-        test.home_path().join("config.toml"),
-        "automatic_account_selection = 'daybreak'",
-    )?;
-    command("neither")
+    // Only the standard-only account still has usable capacity and automation enabled.
+    let enrolled = store
+        .list()?
+        .into_iter()
+        .find(|profile| profile.label == "included")
+        .unwrap();
+    store.set_automation_enabled(&enrolled.id, /*automation_enabled*/ false)?;
+    command("limited")
         .arg("hello")
         .assert()
         .failure()
         .stderr(predicates::str::contains(
-            "No eligible Daybreak account is available for neither",
+            "No eligible Daybreak-enrolled account",
         ));
     assert_eq!(
         server
@@ -252,7 +266,7 @@ async fn daybreak_startup_checks_the_requested_model_before_ranking() -> anyhow:
             .iter()
             .filter(|r| r.method.as_str() == "POST" && r.url.path().ends_with("/responses"))
             .count(),
-        2
+        4
     );
     Ok(())
 }
