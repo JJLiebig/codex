@@ -751,9 +751,10 @@ pub async fn run_main(cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Result
         );
     }
     let require_daybreak = require_daybreak && initial_account_id.is_some();
-    let daybreak_override = (require_daybreak
-        || cli_kv_overrides.iter().any(|(key, _)| key == "daybreak"))
-    .then_some(config.daybreak_enabled);
+    let daybreak_override = cli_kv_overrides
+        .iter()
+        .any(|(key, _)| key == "daybreak")
+        .then_some(config.daybreak_enabled);
 
     #[allow(clippy::print_stderr)]
     match check_execpolicy_for_warnings(&config.config_layer_stack).await {
@@ -1475,6 +1476,8 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<()> {
         } => {
             // Automatic turns don't inherit the requested output schema.
             follow_goals = !resumed_in_plan_mode && output_schema.is_none();
+            let confirm_daybreak =
+                require_daybreak && daybreak_enabled && cyber_access_program.is_none();
             let cyber_access_program = match cyber_access_program {
                 Some(program) => Some(program),
                 None if config.features.enabled(Feature::CliDaybreak) => {
@@ -1489,7 +1492,7 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<()> {
                 }
                 None => None,
             };
-            if require_daybreak && daybreak_enabled {
+            if confirm_daybreak {
                 use codex_app_server_protocol::CyberAccessProgram;
                 anyhow::ensure!(
                     matches!(

@@ -205,35 +205,36 @@ async fn daybreak_startup_ranks_enrolled_accounts_and_respects_model_support() -
             .mount(&server)
             .await;
     }
-    let command = |model: &str| {
+    let command = || {
         let mut cmd = exec_command(&test, &server);
         cmd.arg("-c")
             .arg(format!("openai_base_url='{}/backend-api'", server.uri()))
-            .args(["-c", "features.cli_daybreak=true", "-m", model]);
+            .args(["-c", "features.cli_daybreak=true"]);
         cmd
     };
-    for (model, args, saved, expected) in [
+    for (args, saved, expected) in [
+        (vec!["--auto-account=daybreak"], "disabled", "standard"),
+        (vec![], "daybreak", "standard"),
         (
-            "limited",
-            vec!["--auto-account=daybreak"],
-            "disabled",
-            "standard",
-        ),
-        ("compatible", vec![], "enabled", "daybreak_blue"),
-        ("limited", vec![], "daybreak", "standard"),
-        (
-            "compatible",
-            vec!["-c", "daybreak=false"],
+            vec!["-m", "compatible", "-c", "daybreak=false"],
             "daybreak",
             "standard",
         ),
+        (
+            vec!["-m", "compatible", "--cyber-access-program", "standard"],
+            "daybreak",
+            "standard",
+        ),
+        (vec!["-m", "compatible"], "enabled", "daybreak_blue"),
+        // The resumed thread uses its saved model and preference, even with a standard-only default.
+        (vec!["resume", "--last"], "daybreak", "daybreak_blue"),
     ] {
         std::fs::write(
             test.home_path().join("config.toml"),
-            format!("automatic_account_selection = '{saved}'"),
+            format!("automatic_account_selection = '{saved}'\nmodel = 'limited'"),
         )?;
         let response = responses::mount_sse_once(&server, completed_response()).await;
-        command(model).args(args).arg("hello").assert().success();
+        command().args(args).arg("hello").assert().success();
         let request = response.single_request();
         assert_eq!(
             request.header("authorization"),
@@ -251,7 +252,7 @@ async fn daybreak_startup_ranks_enrolled_accounts_and_respects_model_support() -
         .find(|profile| profile.label == "included")
         .unwrap();
     store.set_automation_enabled(&enrolled.id, /*automation_enabled*/ false)?;
-    command("limited")
+    command()
         .arg("hello")
         .assert()
         .failure()
@@ -266,7 +267,7 @@ async fn daybreak_startup_ranks_enrolled_accounts_and_respects_model_support() -
             .iter()
             .filter(|r| r.method.as_str() == "POST" && r.url.path().ends_with("/responses"))
             .count(),
-        4
+        6
     );
     Ok(())
 }
