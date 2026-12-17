@@ -190,8 +190,10 @@ async fn api_key_subagent_inherits_prompt_cache_key_policy(policy: PromptCacheKe
     Ok(())
 }
 
+#[test_case::test_case(true; "ephemeral")]
+#[test_case::test_case(false; "saved")]
 #[tokio::test]
-async fn ephemeral_fork_shares_cache_routing_but_keeps_session_identity() -> Result<()> {
+async fn fork_shares_cache_routing_but_keeps_session_identity(ephemeral: bool) -> Result<()> {
     use codex_core::ForkSnapshot;
     use core_test_support::responses::mount_sse_sequence;
 
@@ -209,7 +211,7 @@ async fn ephemeral_fork_shares_cache_routing_but_keeps_session_identity() -> Res
     test.codex.flush_rollout().await?;
     let parent_session = test.session_configured.session_id.to_string();
     let mut config = test.config.clone();
-    config.ephemeral = true;
+    config.ephemeral = ephemeral;
     let fork = test
         .thread_manager
         .fork_legacy_thread(
