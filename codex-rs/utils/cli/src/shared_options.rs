@@ -23,7 +23,7 @@ pub struct SharedCliOptions {
     pub images: Vec<PathBuf>,
 
     /// Immediately select the recommended eligible account and skip the startup picker.
-    /// Pass =daybreak to require Daybreak access for the requested model.
+    /// Pass =daybreak to require a Daybreak-enrolled account.
     #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "any",
           value_parser = ["any", "daybreak"], value_name = "MODE")]
     pub auto_account: Option<String>,

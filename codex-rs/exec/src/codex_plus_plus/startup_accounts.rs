@@ -67,16 +67,19 @@ where
                 return Ok((config, bundle, None));
             }
         };
-    if strict {
+    let enrollment = if strict {
         let daybreak = config
             .account_daybreak(accounts.iter().map(|a| &a.candidate.id))
             .await;
         accounts.retain(|account| {
             daybreak
                 .get(&account.candidate.id)
-                .is_some_and(|status| status.program().is_some())
+                .is_some_and(|status| status.enrollment.available())
         });
-    }
+        Some(daybreak)
+    } else {
+        None
+    };
     if !accounts
         .iter()
         .any(|account| account.candidate.automation_enabled && account.has_usable_capacity())
@@ -133,10 +136,12 @@ where
     };
     let mut config = rebuild_config(selected_bundle.clone()).await?;
     network_policy.activate(&mut config);
-    if strict {
-        config.daybreak_enabled = true;
-    } else if let Some(status) = config.account_daybreak([account_id]).await.get(account_id)
-        && let Some(enabled) = config.startup_daybreak(*status)
+    let daybreak = match enrollment {
+        Some(statuses) => statuses,
+        None => config.account_daybreak([account_id]).await,
+    };
+    if let Some(status) = daybreak.get(account_id)
+        && let Some(enabled) = config.startup_daybreak(status.selected_model)
     {
         config.daybreak_enabled = enabled;
     }

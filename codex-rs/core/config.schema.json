@@ -493,7 +493,7 @@
           "type": "string"
         },
         {
-          "description": "Only select accounts with Daybreak access for the requested model.",
+          "description": "Only select Daybreak-enrolled accounts.",
           "enum": [
             "daybreak"
           ],

@@ -163,8 +163,9 @@ async fn explicit_auto_account_requires_a_usable_pick_even_with_automation_off()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn daybreak_startup_checks_the_requested_model_before_ranking() -> anyhow::Result<()> {
-    let (test, server, _) = imported_accounts(Some(2), /*credits_available*/ true).await?;
+async fn daybreak_startup_ranks_enrolled_accounts_and_respects_model_support() -> anyhow::Result<()>
+{
+    let (test, server, store) = imported_accounts(Some(2), /*credits_available*/ true).await?;
     let workspaces = ["workspace", "included", "credits", "current"].map(|id| {
         json!({
             "id": id, "workspace_backend_origin": "https://chatgpt.com",
@@ -188,61 +189,75 @@ async fn daybreak_startup_checks_the_requested_model_before_ranking() -> anyhow:
                 "shell_type": "disabled", "visibility": "list", "supported_in_api": true,
                 "priority": 0, "support_verbosity": false, "experimental_supported_tools": [],
                 "truncation_policy": {"mode": "tokens", "limit": 10000},
-                "available_access_programs": {"cyber": programs}
+                "available_access_programs": {
+                    "cyber": programs,
+                    "daybreak_availability": if supported { "available" } else { "unavailable_for_model" }
+                }
             })
         };
         Mock::given(method("GET"))
             .and(path("/backend-api/models"))
             .and(header("authorization", format!("Bearer {account}")))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({"models": [
-                model("limited", account == "credits"), model("both", true), model("neither", false)
+                model("limited", false), model("compatible", account == "included")
             ]})))
             .with_priority(1)
             .mount(&server)
             .await;
     }
-    let command = |model: &str| {
+    let command = || {
         let mut cmd = exec_command(&test, &server);
         cmd.arg("-c")
             .arg(format!("openai_base_url='{}/backend-api'", server.uri()))
-            .args(["-c", "features.cli_daybreak=true", "-m", model]);
+            .args(["-c", "features.cli_daybreak=true"]);
         cmd
     };
-    for (model, args, saved, expected) in [
+    for (args, saved, expected) in [
+        (vec!["--auto-account=daybreak"], "disabled", "standard"),
+        (vec![], "daybreak", "standard"),
         (
-            "limited",
-            vec!["--auto-account=daybreak"],
-            "disabled",
-            "credits",
+            vec!["-m", "compatible", "-c", "daybreak=false"],
+            "daybreak",
+            "standard",
         ),
-        ("both", vec![], "enabled", "included"),
+        (
+            vec!["-m", "compatible", "--cyber-access-program", "standard"],
+            "daybreak",
+            "standard",
+        ),
+        (vec!["-m", "compatible"], "enabled", "daybreak_blue"),
+        // The resumed thread uses its saved model and preference, even with a standard-only default.
+        (vec!["resume", "--last"], "daybreak", "daybreak_blue"),
     ] {
         std::fs::write(
             test.home_path().join("config.toml"),
-            format!("automatic_account_selection = '{saved}'"),
+            format!("automatic_account_selection = '{saved}'\nmodel = 'limited'"),
         )?;
         let response = responses::mount_sse_once(&server, completed_response()).await;
-        command(model).args(args).arg("hello").assert().success();
+        command().args(args).arg("hello").assert().success();
         let request = response.single_request();
         assert_eq!(
             request.header("authorization"),
-            Some(format!("Bearer {expected}"))
+            Some("Bearer included".to_string())
         );
         assert_eq!(
             request.body_json()["access_programs"],
-            json!({"cyber": "daybreak_blue"})
+            json!({"cyber": expected})
         );
     }
-    std::fs::write(
-        test.home_path().join("config.toml"),
-        "automatic_account_selection = 'daybreak'",
-    )?;
-    command("neither")
+    // Only the standard-only account still has usable capacity and automation enabled.
+    let enrolled = store
+        .list()?
+        .into_iter()
+        .find(|profile| profile.label == "included")
+        .unwrap();
+    store.set_automation_enabled(&enrolled.id, /*automation_enabled*/ false)?;
+    command()
         .arg("hello")
         .assert()
         .failure()
         .stderr(predicates::str::contains(
-            "No eligible Daybreak account is available for neither",
+            "No eligible Daybreak-enrolled account",
         ));
     assert_eq!(
         server
@@ -252,7 +267,7 @@ async fn daybreak_startup_checks_the_requested_model_before_ranking() -> anyhow:
             .iter()
             .filter(|r| r.method.as_str() == "POST" && r.url.path().ends_with("/responses"))
             .count(),
-        2
+        6
     );
     Ok(())
 }

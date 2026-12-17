@@ -12,7 +12,7 @@ Codex++ is a lean fork of upstream [OpenAI Codex](https://github.com/openai/code
   - Add ChatGPT accounts with `codex account add`.
   - Chooses a suitable account on startup based on remaining usage and whether another Codex++ session is already using it. Or chose an account yourself!
   - Automatically switches accounts without interruption when the active account reaches a usage limit.
-  - The picker shows Daybreak access for the selected model. `Blue` and `Red` turn it on automatically, a dash means unavailable, and `?` means unknown.
+  - The picker shows Daybreak enrollment across models (`Blue` before `Red`, `—` for standard-only accounts, `?` when unknown) and enables Daybreak automatically only for compatible models.
   - Use `codex --auto-account=daybreak` or `codex exec --auto-account=daybreak` to start with a matching account. Set `automatic_account_selection = "daybreak"` in `config.toml` to make this the default. Later quota switches are unchanged.
   - Use `/accounts` to enable or disable accounts and their automation.
   - Can automatically start unused weekly usage windows and redeem banked usage resets shortly before expiry or when weekly usage is exhausted.

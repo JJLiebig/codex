@@ -49,6 +49,7 @@ pub use codex_model_provider_info::AMAZON_BEDROCK_RUNTIME_PROVIDER_ID;
 pub use codex_model_provider_info::CHATGPT_CODEX_BASE_URL;
 pub use codex_model_provider_info::GCP_PROVIDER_ID;
 pub use codex_model_provider_info::RemoteCompactionSupport;
+pub use codex_plus_plus::AccountDaybreak;
 pub use codex_plus_plus::DaybreakStatus;
 pub use codex_plus_plus::WeeklyWindowPingOutcome;
 pub use codex_plus_plus::WeeklyWindowPingRequest;
