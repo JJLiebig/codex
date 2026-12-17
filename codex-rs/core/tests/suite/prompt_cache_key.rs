@@ -6,6 +6,9 @@ use codex_core::StartThreadOptions;
 use codex_features::Feature;
 use codex_login::CodexAuth;
 use codex_protocol::protocol::TurnEnvironmentSelection;
+use codex_thread_store::ForkBoundary;
+use codex_thread_store::InheritedHistoryVisibility;
+use codex_thread_store::PrepareForkParams;
 use core_test_support::responses::ev_assistant_message;
 use core_test_support::responses::ev_completed;
 use core_test_support::responses::ev_function_call_with_namespace;
@@ -153,15 +156,22 @@ async fn api_key_subagent_inherits_prompt_cache_key_policy(
     if saved_fork {
         test.submit_text_turn("parent").await?;
         test.codex.flush_rollout().await?;
+        let prepared = test
+            .thread_store
+            .prepare_fork(PrepareForkParams {
+                thread_id: test.session_configured.thread_id,
+                boundary: ForkBoundary::Latest,
+            })
+            .await?;
         let fork = test
             .thread_manager
-            .fork_legacy_thread(
-                usize::MAX,
+            .fork_prepared_thread(
                 StartThreadOptions {
                     prompt_cache_key: policy,
                     ..test.start_thread_options().await
                 },
-                test.codex.rollout_path().expect("parent rollout"),
+                prepared,
+                InheritedHistoryVisibility::Full,
             )
             .await?;
         assert_ne!(
