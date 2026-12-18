@@ -52,6 +52,8 @@ impl ChatWidget {
     ) {
         self.bottom_pane.show_selection_view(SelectionViewParams {
             title: Some("Archive this session?".to_string()),
+            view_id: Some(crate::bottom_pane::ARCHIVE_CONFIRMATION_VIEW_ID),
+            require_full_confirmation: true,
             subtitle: Some(warning),
             footer_hint: Some(standard_popup_hint_line()),
             items: vec![
@@ -64,12 +66,12 @@ impl ChatWidget {
                 SelectionItem {
                     name: "Yes, archive".to_string(),
                     description: Some("Archive this session now".to_string()),
-                    actions: vec![Box::new(move |tx| {
+                    on_accept_key: Some(Box::new(move |tx, key| {
                         tx.send(match side_thread_id {
-                            Some(thread_id) => AppEvent::ArchiveSideThread(thread_id),
+                            Some(thread_id) => AppEvent::ArchiveSideThread { thread_id, key },
                             None => AppEvent::ArchiveCurrentThread,
                         });
-                    })],
+                    })),
                     dismiss_on_select: true,
                     ..Default::default()
                 },
@@ -494,7 +496,10 @@ impl ChatWidget {
             }
             SlashCommand::Dot => self
                 .app_event_tx
-                .send(AppEvent::Dot(crate::dot::Event::Open(None))),
+                .send(AppEvent::Dot(crate::dot::Event::Open(
+                    /*target*/ None,
+                    crate::dot::OpenOrigin::Conversation,
+                ))),
             SlashCommand::Agents => {
                 self.app_event_tx.send(AppEvent::OpenAgentsOverview);
             }
@@ -1073,19 +1078,8 @@ impl ChatWidget {
                     mention_bindings,
                     source,
                 );
-                if !plan_available
-                    || !self.is_session_configured()
-                    || self.current_model().trim().is_empty()
-                    || (!self.current_model_supports_images()
-                        && (!user_message.local_images.is_empty()
-                            || !user_message.remote_image_urls.is_empty()))
-                {
-                    const PLAN_PREFIX: &str = "/plan ";
-                    user_message.text.insert_str(0, PLAN_PREFIX);
-                    for element in &mut user_message.text_elements {
-                        element.byte_range.start += PLAN_PREFIX.len();
-                        element.byte_range.end += PLAN_PREFIX.len();
-                    }
+                if !plan_available || !self.is_session_configured() {
+                    user_message.prepend_prefix("/plan ");
                 }
                 if !plan_available {
                     self.restore_user_message_to_composer(user_message);
@@ -1096,10 +1090,17 @@ impl ChatWidget {
                     self.reasoning_header = None;
                     self.reasoning_summary_parts.clear();
                     self.set_status_header(String::from("Working"));
-                    self.submit_user_message_with_shell_escape_policy(
-                        user_message,
-                        ShellEscapePolicy::Disallow,
-                    );
+                    let (accepted, _) = self
+                        .submit_user_message_with_history_and_shell_escape_policy(
+                            user_message,
+                            UserMessageHistoryRecord::UserMessageText,
+                            ShellEscapePolicy::Disallow,
+                            UserMessageSource::InlinePlan,
+                        );
+                    if !accepted {
+                        // Leave the recovered draft's bindings and attachments intact.
+                        return;
+                    }
                 } else {
                     self.queue_user_message_with_options(
                         user_message,

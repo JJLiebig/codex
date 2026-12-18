@@ -7,7 +7,6 @@ use std::sync::atomic::Ordering;
 use tokio::sync::Mutex;
 use tokio::sync::Notify;
 use tokio::sync::broadcast;
-use tokio::sync::oneshot::error::TryRecvError;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::Duration;
@@ -23,9 +22,8 @@ use codex_exec_server::WriteStatus;
 use codex_protocol::exec_output::ExecToolCallOutput;
 use codex_protocol::exec_output::StreamOutput;
 use codex_protocol::protocol::TruncationPolicy;
+use codex_sandboxing::SandboxDenial;
 use codex_sandboxing::SandboxType;
-use codex_sandboxing::is_likely_sandbox_denied;
-use codex_sandboxing::record_filesystem_sandbox_violation;
 use codex_utils_head_tail_buffer::HeadTailBuffer;
 use codex_utils_output_truncation::formatted_truncate_text;
 use codex_utils_pty::ExecCommandSession;
@@ -107,6 +105,7 @@ pub(crate) struct UnifiedExecProcess {
     state_rx: watch::Receiver<ProcessState>,
     output_task: Option<JoinHandle<()>>,
     sandbox_type: Option<SandboxType>,
+    pub(crate) executor_environment_id: Option<String>,
     timed_out: AtomicBool,
     /// Explicit termination overrides retention of remote output after exit.
     pub(super) termination_requested: AtomicBool,
@@ -153,6 +152,7 @@ impl UnifiedExecProcess {
             state_rx,
             output_task: None,
             sandbox_type,
+            executor_environment_id: None,
             timed_out: AtomicBool::new(false),
             termination_requested: AtomicBool::new(false),
             _shell_snapshot: None,
@@ -370,6 +370,17 @@ impl UnifiedExecProcess {
         self.state_rx.borrow().failure_message.clone()
     }
 
+    /// Give the sandbox a bounded window to report an immediate denial.
+    pub(crate) async fn check_for_early_sandbox_denial(self) -> Result<Self, UnifiedExecError> {
+        if tokio::time::timeout(EARLY_EXIT_GRACE_PERIOD, self.wait_for_exit())
+            .await
+            .is_ok()
+        {
+            self.check_for_sandbox_denial().await?;
+        }
+        Ok(self)
+    }
+
     pub(super) async fn check_for_sandbox_denial(&self) -> Result<(), UnifiedExecError> {
         tokio::select! {
             _ = self.output.output_closed.cancelled() => {}
@@ -406,10 +417,9 @@ impl UnifiedExecProcess {
             aggregated_output: StreamOutput::new(text.to_string()),
             ..Default::default()
         };
-        let likely_sandbox_denial = is_likely_sandbox_denied(sandbox_type, &exec_output);
-        if likely_sandbox_denial {
-            record_filesystem_sandbox_violation(sandbox_type, &exec_output);
-        }
+        let likely_sandbox_denial = SandboxDenial::detect(sandbox_type, &exec_output)
+            .inspect(SandboxDenial::record)
+            .is_some();
         if executor_reported_denial || likely_sandbox_denial {
             let snippet = formatted_truncate_text(
                 text,
@@ -425,15 +435,12 @@ impl UnifiedExecProcess {
         Ok(())
     }
 
-    pub(super) async fn from_spawned(
-        spawned: SpawnedPty,
-        sandbox_type: SandboxType,
-    ) -> Result<Self, UnifiedExecError> {
+    pub(super) fn from_spawned(spawned: SpawnedPty, sandbox_type: SandboxType) -> Self {
         let SpawnedPty {
             session: process_handle,
             stdout_rx,
             stderr_rx,
-            mut exit_rx,
+            exit_rx,
         } = spawned;
         let mut managed = Self::new(
             ProcessHandle::Local(Box::new(process_handle)),
@@ -447,26 +454,6 @@ impl UnifiedExecProcess {
             managed.output_tx.clone(),
         ));
 
-        match exit_rx.try_recv() {
-            Ok(exit_code) => {
-                managed.signal_exit(Some(exit_code));
-                managed.check_for_sandbox_denial().await?;
-                return Ok(managed);
-            }
-            Err(TryRecvError::Closed) => {
-                managed.signal_exit(/*exit_code*/ None);
-                managed.check_for_sandbox_denial().await?;
-                return Ok(managed);
-            }
-            Err(TryRecvError::Empty) => {}
-        }
-
-        if let Ok(exit_result) = tokio::time::timeout(EARLY_EXIT_GRACE_PERIOD, &mut exit_rx).await {
-            managed.signal_exit(exit_result.ok());
-            managed.check_for_sandbox_denial().await?;
-            return Ok(managed);
-        }
-
         tokio::spawn({
             let state_tx = managed.state_tx.clone();
             let cancellation_token = managed.output.cancellation_token.clone();
@@ -477,13 +464,13 @@ impl UnifiedExecProcess {
             }
         });
 
-        Ok(managed)
+        managed
     }
 
-    pub(super) async fn from_exec_server_started(
+    pub(super) fn from_exec_server_started(
         started: StartedExecProcess,
         output_drain_policy: OutputDrainPolicy,
-    ) -> Result<Self, UnifiedExecError> {
+    ) -> Self {
         let process_handle = ProcessHandle::ExecServer(Arc::clone(&started.process));
         // Older peers do not report this field. In that case, skip local
         // classification rather than attributing a violation to a guessed backend.
@@ -499,14 +486,7 @@ impl UnifiedExecProcess {
             managed.interaction_lock(),
         ));
 
-        if tokio::time::timeout(EARLY_EXIT_GRACE_PERIOD, managed.wait_for_exit())
-            .await
-            .is_ok()
-        {
-            managed.check_for_sandbox_denial().await?;
-        }
-
-        Ok(managed)
+        managed
     }
 
     fn spawn_exec_server_output_task(
@@ -722,11 +702,6 @@ impl UnifiedExecProcess {
                 }
             }
         })
-    }
-
-    fn signal_exit(&self, exit_code: Option<i32>) {
-        self.state_tx.send_modify(|state| state.exited(exit_code));
-        self.output.cancellation_token.cancel();
     }
 }
 

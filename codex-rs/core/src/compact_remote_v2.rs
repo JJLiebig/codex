@@ -2,7 +2,6 @@ use codex_login::AuthOwner;
 use std::collections::BTreeMap;
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::sync::OnceLock;
 
 use crate::compact_retained_tool_outputs::is_retained_tool_output;
 use crate::session::FileAudioDurations;
@@ -10,6 +9,7 @@ use crate::session::FileAudioDurations;
 use crate::Prompt;
 use crate::client::ModelClientSession;
 use crate::client::ResponsesHttpExecutor;
+use crate::client::ResponsesTurnState;
 use crate::client::SamplingOptions;
 use crate::client_common::ResponseEvent;
 use crate::client_common::SamplingEvent;
@@ -333,10 +333,10 @@ async fn run_remote_compaction_request_v2(
                 .await;
             let trace = InferenceTraceContext::disabled();
             // Replay the routing token without letting this request change foreground routing.
-            let turn_state = Arc::new(turn_state.clone().map(OnceLock::from).unwrap_or_default());
-            let http_executor = ResponsesHttpExecutor::new(&sess.services.model_client);
+            let mut turn_state = ResponsesTurnState::new(auth_owner.clone(), turn_state.clone());
+            let mut http_executor = ResponsesHttpExecutor::new(&sess.services.model_client);
             let send = http_executor.stream_responses_http(
-                &turn_state,
+                &mut turn_state,
                 auth_owner.clone(),
                 /*event_sender*/ None,
                 prompt,

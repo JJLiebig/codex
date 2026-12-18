@@ -828,6 +828,7 @@ impl ChatWidget {
             pending_pastes.extend(message_pastes);
             to_merge.push(message);
         }
+        self.input_queue.recovered_queue &= self.input_queue.has_queued_follow_up_messages();
         if to_merge.is_empty() {
             return None;
         }
@@ -863,6 +864,18 @@ impl ChatWidget {
 
     pub(crate) fn restore_user_message_to_composer(&mut self, user_message: UserMessage) {
         self.restore_composer_state(self.composer_state_with_user_message(user_message));
+    }
+
+    pub(super) fn restore_user_message_with_shell_policy(
+        &mut self,
+        user_message: UserMessage,
+        shell_escape_policy: ShellEscapePolicy,
+    ) {
+        let mut composer = self.composer_state_with_user_message(user_message);
+        if shell_escape_policy == ShellEscapePolicy::Disallow {
+            composer.command_prefix = CommandPrefixHandling::NO_SHELL;
+        }
+        self.restore_composer_state(composer);
     }
 
     pub(super) fn composer_state_with_user_message(
@@ -973,7 +986,10 @@ impl ChatWidget {
                 .map(crate::bottom_pane::AsyncQuestions::capture),
             pending_thread_settings: None,
             initial_user_message: self.initial_user_message.clone(),
-            startup_submission: queue.startup_submission,
+            // Task confirmations belong to the resident editor and its login only.
+            startup_submission: queue
+                .startup_submission
+                .filter(|_| !self.has_cloud_task_submission()),
             composer: composer.has_content().then_some(composer),
             safety_buffering_prompt: prompt,
             safety_buffering_source: self.safety_buffering_source,
@@ -1027,6 +1043,10 @@ impl ChatWidget {
             .as_ref()
             .and_then(|state| state.provider_error.clone());
         self.offline_herdr_pastes.clear();
+        let queued = self
+            .has_cloud_task_submission()
+            .then(|| self.input_queue.startup_submission.take())
+            .flatten();
         let preserve_in_flight_turn = restore_mode.preserve_in_flight_turn;
         let restored_task_running = preserve_in_flight_turn
             && (self.bottom_pane.is_task_running()
@@ -1156,6 +1176,10 @@ impl ChatWidget {
         if restored_task_running && !self.bottom_pane.is_task_running() {
             self.bottom_pane.set_task_running(/*running*/ true);
             self.refresh_status_surfaces();
+        }
+        if let Some(queued) = queued {
+            self.input_queue.startup_submission = Some(queued);
+            self.show_startup_submission_hint();
         }
         if let Some(error) = provider_error {
             self.show_provider_error(error, /*rejected_message_id*/ None);

@@ -12,6 +12,7 @@ mod permissions;
 #[path = "codex_plus_plus/pre_tool_use.rs"]
 mod pre_tool_use;
 mod prompt;
+pub(crate) use input_budget::AdmittedReviewInputs;
 pub(crate) use input_budget::PendingReviewContext;
 pub(crate) use input_budget::check_pending as check_pending_guardian_input;
 pub(crate) use input_budget::finalize as finalize_guardian_input;
