@@ -269,6 +269,7 @@ fn classify_error(error: &ApiError) -> WeeklyWindowPingOutcome {
         | ApiError::InvalidPrompt { .. }
         | ApiError::InvalidRequest { .. }
         | ApiError::AccessProgramNotEnabled { .. }
+        | ApiError::StrongSessionRequired { .. }
         | ApiError::InferenceHookDenied { .. }
         | ApiError::ContentPolicyViolation { .. }
         | ApiError::CyberPolicy { .. }

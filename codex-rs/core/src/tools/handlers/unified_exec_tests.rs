@@ -575,7 +575,6 @@ async fn exec_command_pre_tool_use_payload_resolves_remote_target() -> anyhow::R
         handler.pre_tool_use_payload(&ToolInvocation {
             session: session.into(),
             step_context,
-            turn,
             cancellation_token: tokio_util::sync::CancellationToken::new(),
             tracker: Arc::new(Mutex::new(TurnDiffTracker::new())),
             call_id: "call-43".into(),
@@ -641,7 +640,6 @@ async fn exec_command_pre_tool_use_payload_resolves_local_shell_identity() -> an
             .pre_tool_use_payload(&ToolInvocation {
                 session: session.into(),
                 step_context,
-                turn,
                 cancellation_token: tokio_util::sync::CancellationToken::new(),
                 tracker: Arc::new(Mutex::new(TurnDiffTracker::new())),
                 call_id: format!("call-{shell_name}").into(),
