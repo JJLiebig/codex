@@ -2126,7 +2126,7 @@ async fn responses_websocket_capacity_retry_does_not_fallback_to_http() {
             config.model_provider.request_max_retries = Some(0);
             config.model_provider.stream_max_retries = Some(1);
         })
-        .build_with_websocket_server(&server)
+        .build_with_prewarmed_websocket(&server)
         .await
         .expect("build websocket codex");
 
@@ -2241,7 +2241,7 @@ async fn blocked_account_selection_does_not_replay_websocket_request() {
             config.model_provider.request_max_retries = Some(0);
             config.model_provider.stream_max_retries = Some(0);
         })
-        .build_with_websocket_server(&server)
+        .build_with_prewarmed_websocket(&server)
         .await
         .expect("build websocket codex");
 
