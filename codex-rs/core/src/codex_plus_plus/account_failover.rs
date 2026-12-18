@@ -22,6 +22,45 @@ pub(crate) struct UsageLimitFailoverTracking {
     pub(crate) selected_account_ids: Vec<AccountId>,
 }
 
+#[derive(Default)]
+pub(crate) struct ForegroundAccount {
+    pub(crate) request_account_id: Option<AccountId>,
+    pub(crate) tracking: UsageLimitFailoverTracking,
+}
+
+impl ForegroundAccount {
+    pub(crate) async fn switch_on_limit(
+        &mut self,
+        manager: &AuthManager,
+        usage_limit: &UsageLimitReachedError,
+    ) -> bool {
+        if let Some(account_id) = &self.request_account_id {
+            if let Some(resets_at) = usage_limit.resets_at.as_ref()
+                && let Err(err) = manager.record_imported_account_usage_limit_resets_at(
+                    account_id,
+                    resets_at.timestamp(),
+                )
+            {
+                tracing::warn!("failed to record account usage limit reset: {err}");
+            }
+            self.tracking
+                .attempted_account_ids
+                .insert(account_id.to_string());
+        }
+        if manager
+            .switch_to_next_imported_account(&self.tracking.attempted_account_ids)
+            .await
+            != ImportedAccountSwitchOutcome::ReadyToRetry
+        {
+            return false;
+        }
+        if let Some(account_id) = manager.active_account_id() {
+            self.tracking.selected_account_ids.push(account_id);
+        }
+        true
+    }
+}
+
 pub(crate) enum UsageLimitFailoverOutcome {
     Retried,
     Unavailable,

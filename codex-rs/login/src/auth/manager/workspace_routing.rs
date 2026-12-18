@@ -26,8 +26,10 @@ pub struct WorkspaceRouting {
 /// The account owner refreshes global settings without discarding session overrides.
 pub struct WorkspaceRoutingSession {
     pub cwd: PathBuf,
-    pub config_layer_stack: ConfigLayerStack,
     pub model_provider_id: String,
+    pub model_provider: codex_model_provider_info::ModelProviderInfo,
+    pub chatgpt_base_url: String,
+    pub config_layer_stack: ConfigLayerStack,
 }
 
 impl std::fmt::Debug for WorkspaceRoutingSession {
