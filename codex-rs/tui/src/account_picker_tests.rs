@@ -77,6 +77,8 @@ fn account_picker_snapshot() {
     rows[0].daybreak = Some(DaybreakStatus::Blue);
     rows[1].daybreak = Some(DaybreakStatus::Red);
     rows[2].daybreak = Some(DaybreakStatus::Unknown);
+    rows[2].plan_type = Some(codex_protocol::account::PlanType::Unknown);
+    rows[1].available_resets = Some(12);
     rows[1].weekly_usage_left_percent = None;
     let mut weekly_only = rows[1].clone();
     weekly_only.daybreak = Some(DaybreakStatus::Unavailable);
@@ -101,7 +103,7 @@ fn account_picker_snapshot() {
         /*seconds_remaining*/ Some(15),
     );
     let mut terminal =
-        Terminal::new(VT100Backend::new(/*width*/ 120, /*height*/ 11)).expect("terminal");
+        Terminal::new(VT100Backend::new(/*width*/ 114, /*height*/ 10)).expect("terminal");
     terminal
         .draw(|frame| view.render(frame.area(), frame.buffer_mut()))
         .expect("render account picker");
@@ -110,9 +112,9 @@ fn account_picker_snapshot() {
         .backend()
         .vt100()
         .screen()
-        .cell(/*row*/ 3, /*col*/ 39)
+        .cell(/*row*/ 3, /*col*/ 33)
         .expect("first usage description");
-    assert_eq!(usage.contents(), "R");
+    assert_eq!(usage.contents(), "P");
     assert!(!usage.dim());
     insta::assert_snapshot!("account_picker_startup", terminal.backend());
 
@@ -129,7 +131,7 @@ fn account_picker_snapshot() {
     insta::assert_snapshot!("account_picker_manual", terminal.backend());
 
     let mut terminal =
-        Terminal::new(VT100Backend::new(/*width*/ 80, /*height*/ 11)).expect("terminal");
+        Terminal::new(VT100Backend::new(/*width*/ 80, /*height*/ 10)).expect("terminal");
     terminal
         .draw(|frame| view.render(frame.area(), frame.buffer_mut()))
         .expect("render narrow account picker");
@@ -263,28 +265,60 @@ async fn manual_modes_wait_for_selection() {
 }
 
 #[test]
-fn row_description_uses_one_unknown_for_missing_usage_data() {
-    for plan_type in [None, Some(codex_protocol::account::PlanType::Unknown)] {
-        let mut candidate = candidates()[2].clone();
-        candidate.plan_type = plan_type;
-        let item = selection_item(&candidate);
-        assert_eq!(
-            item.description.as_deref(),
-            Some("Resets: -  Usage unknown")
-        );
+fn weekly_only_accounts_fit_at_88_columns() {
+    use codex_model_provider::DaybreakStatus;
+    let mut rows = candidates();
+    for row in &mut rows {
+        row.five_hour_usage_left_percent = None;
+        row.five_hour_reset = None;
+        row.weekly_usage_left_percent = Some(100);
+        row.weekly_reset = Some("Dec 26 23:01".to_owned());
+        row.daybreak = Some(DaybreakStatus::Blue);
+        row.plan_type = Some(codex_protocol::account::PlanType::ProMax);
     }
+    rows[0].email = "account-number-1@sub.example.com".to_owned();
+    rows[2].email = "account-number-2@sub.example.com".to_owned();
+    rows[2].daybreak = Some(DaybreakStatus::Unavailable);
+    let view = new_view(
+        &rows,
+        /*selected_idx*/ 1,
+        StartupAccountPickerMode::Timed,
+        /*seconds_remaining*/ Some(15),
+    );
+    let mut terminal =
+        Terminal::new(VT100Backend::new(/*width*/ 88, /*height*/ 8)).expect("terminal");
+    terminal
+        .draw(|frame| view.render(frame.area(), frame.buffer_mut()))
+        .expect("render weekly accounts");
+    insta::assert_snapshot!("account_picker_weekly", terminal.backend());
 }
 
 #[test]
-fn row_description_uses_window_label_and_generic_blocked_reset() {
-    let mut candidate = candidates()[2].clone();
-    candidate.primary_window_label = "daily".to_string();
-    candidate.five_hour_usage_left_percent = Some(42);
-    candidate.blocked_until = Some("Jul 14 08:00".to_string());
-    let item = selection_item(&candidate);
-
-    assert_eq!(
-        item.description.as_deref(),
-        Some("Resets: -  daily  42%    Unavailable until Jul 14 08:00")
+fn mixed_windows_and_offscreen_status() {
+    let mut rows = candidates();
+    rows[0].email = "日本@example.com".to_owned();
+    rows[1].primary_window_label = "daily".to_owned();
+    rows.extend(candidates());
+    rows[4].is_default = false;
+    let last = rows.last_mut().expect("last row");
+    last.blocked_until = Some("Jul 14 08:00".to_owned());
+    last.in_use = true;
+    last.email = "longest-account@example.com".to_owned();
+    let mut view = new_view(
+        &rows,
+        /*selected_idx*/ 1,
+        StartupAccountPickerMode::Manual,
+        /*seconds_remaining*/ None,
     );
+    let mut terminal =
+        Terminal::new(VT100Backend::new(/*width*/ 138, /*height*/ 7)).expect("terminal");
+    terminal
+        .draw(|frame| view.render(frame.area(), frame.buffer_mut()))
+        .expect("render mixed windows");
+    insta::assert_snapshot!("account_picker_above", terminal.backend());
+    view.handle_key_event(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
+    terminal
+        .draw(|frame| view.render(frame.area(), frame.buffer_mut()))
+        .expect("render unavailable account");
+    insta::assert_snapshot!("account_picker_below", terminal.backend());
 }

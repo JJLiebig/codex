@@ -1,0 +1,12 @@
+---
+source: tui/src/account_picker_tests.rs
+expression: terminal.backend()
+---
+  Choose account
+
+     Account                          Plan    Resets Weekly Renews       Daybreak Status
+  1. account-number-1@sub.example.com Pro 500      0   100% Dec 26 23:01 Blue     In use
+› 2. best@example.com (default)       Pro 500      2   100% Dec 26 23:01 Blue           
+  3. account-number-2@sub.example.com Pro 500      -   100% Dec 26 23:01 —
+
+  Auto-selects in 15s

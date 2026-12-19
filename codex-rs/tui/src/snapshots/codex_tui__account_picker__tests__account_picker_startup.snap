@@ -1,16 +1,14 @@
 ---
 source: tui/src/account_picker_tests.rs
-assertion_line: 116
 expression: terminal.backend()
 ---
   Choose account
 
-
-  1. first@example.com           Plus  Resets: 0  Daybreak: Blue  5h   0% (Jul 10 17:00)  Weekly  12% (Jul 14)    In use
-› 2. best@example.com (default)  Pro 200  Resets: 2  Daybreak: Red  5h  72% (Jul 10 18:00)                              
-  3. unknown@example.com         Resets: -  Daybreak: ?  Usage unknown
-  4. weekly@example.com          Pro 100  Resets: 2  Daybreak: —  Weekly  84% (Jul 15 12:00)
-  5. max@example.com             Pro 500  Resets: 2  Daybreak: Red  5h  72% (Jul 10 18:00)
-
+     Account                     Plan     Resets  5h left                  Weekly  Renews        Daybreak  Status
+  1. first@example.com           Plus          0       0%  (Jul 10 17:00)     12%  Jul 14        Blue      In use
+› 2. best@example.com (default)  Pro 200      12      72%  (Jul 10 18:00)                        Red              
+  3. unknown@example.com                       -                                ?                ?
+  4. weekly@example.com          Pro 100      12                              84%  Jul 15 12:00  —
+  5. max@example.com             Pro 500      12      72%  (Jul 10 18:00)                        Red
 
   Auto-selects in 15s

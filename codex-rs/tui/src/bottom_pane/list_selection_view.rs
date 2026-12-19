@@ -118,11 +118,15 @@ pub(crate) fn side_by_side_layout_widths(
     (list_width >= MIN_LIST_WIDTH_FOR_SIDE).then_some((list_width, side_width))
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[path = "codex_plus_plus/account_table.rs"]
+mod account_table;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) enum SelectionRowDisplay {
     #[default]
     Wrapped,
     SingleLine,
+    AccountTable(Vec<crate::account_picker::AccountPickerCandidate>),
 }
 
 /// One selectable item in the generic selection list.
@@ -1666,7 +1670,7 @@ impl Renderable for ListSelectionView {
                 effective_rows_width,
                 column_width,
             ),
-            SelectionRowDisplay::SingleLine => {
+            SelectionRowDisplay::SingleLine | SelectionRowDisplay::AccountTable(_) => {
                 rows.len().clamp(/*min*/ 1, self.max_visible_rows) as u16
             }
         };
@@ -1731,7 +1735,7 @@ impl Renderable for ListSelectionView {
         } else {
             area.width
         };
-        let rows = self.build_rows();
+        let mut rows = self.build_rows();
         let column_width = ColumnWidthConfig::new(self.col_width_mode, self.name_column_width)
             .with_description_layout(self.description_layout);
         let show_selected_description = should_show_selected_description_below(
@@ -1756,7 +1760,7 @@ impl Renderable for ListSelectionView {
                 effective_rows_width,
                 column_width,
             ),
-            SelectionRowDisplay::SingleLine => {
+            SelectionRowDisplay::SingleLine | SelectionRowDisplay::AccountTable(_) => {
                 rows.len().clamp(/*min*/ 1, self.max_visible_rows) as u16
             }
         };
@@ -1922,6 +1926,9 @@ impl Renderable for ListSelectionView {
                 width: effective_rows_width.max(1),
                 height: list_area.height,
             };
+            if let SelectionRowDisplay::AccountTable(candidates) = &self.row_display {
+                account_table::render(candidates, &mut rows, render_area, above_area, buf);
+            }
             let rendered_rows = match self.row_display {
                 SelectionRowDisplay::Wrapped => render_rows_with_col_width_mode(
                     render_area,
@@ -1932,15 +1939,17 @@ impl Renderable for ListSelectionView {
                     "no matches",
                     column_width,
                 ),
-                SelectionRowDisplay::SingleLine => render_rows_single_line_with_col_width_mode(
-                    render_area,
-                    buf,
-                    &rows,
-                    &self.state,
-                    render_area.height as usize,
-                    "no matches",
-                    column_width,
-                ),
+                SelectionRowDisplay::SingleLine | SelectionRowDisplay::AccountTable(_) => {
+                    render_rows_single_line_with_col_width_mode(
+                        render_area,
+                        buf,
+                        &rows,
+                        &self.state,
+                        render_area.height as usize,
+                        "no matches",
+                        column_width,
+                    )
+                }
             };
             self.rendered_item_count.set(rendered_rows.items);
             if above_area.height > 0 && below_area.height > 0 {
