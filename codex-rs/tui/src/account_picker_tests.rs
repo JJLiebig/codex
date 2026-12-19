@@ -343,4 +343,11 @@ fn narrow_accounts_with_similar_domains_remain_distinct() {
         .draw(|frame| view.render(frame.area(), frame.buffer_mut()))
         .expect("render similar domains");
     insta::assert_snapshot!("account_picker_domains", terminal.backend());
+
+    let mut terminal =
+        Terminal::new(VT100Backend::new(/*width*/ 48, /*height*/ 7)).expect("terminal");
+    terminal
+        .draw(|frame| view.render(frame.area(), frame.buffer_mut()))
+        .expect("render similar domains beside usage and status");
+    insta::assert_snapshot!("account_picker_domains_compact", terminal.backend());
 }

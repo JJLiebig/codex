@@ -5,6 +5,7 @@ use super::GenericDisplayRow;
 use crate::account_picker::AccountPickerCandidate;
 use crate::line_truncation::middle_label;
 use crate::line_truncation::span_width;
+use crate::live_wrap::take_prefix_by_width;
 use crate::subscription::SubscriptionDisplay;
 use crate::width::display_width;
 use codex_model_provider::DaybreakStatus;
@@ -145,7 +146,28 @@ fn columns(accounts: &[AccountPickerCandidate], available: usize) -> (Vec<Column
         columns.retain(|c| c.field != optional);
     }
     let rest = columns.iter().skip(1).map(|c| c.width + 1).sum::<usize>();
-    columns[0].try_shorten(available.saturating_sub(rest).max(12));
+    let width = available.saturating_sub(rest).max(12);
+    let account = &mut columns[0];
+    if !account.try_shorten(width) {
+        // No optional columns remain. Keep the domain prefix as well as the local part.
+        account.width = width;
+        for (label, candidate) in account.cells[1..].iter_mut().zip(accounts) {
+            if display_width(label) > width
+                && let Some((local, domain)) = candidate.email.rsplit_once('@')
+            {
+                let suffix = if candidate.is_default {
+                    " (default)"
+                } else {
+                    ""
+                };
+                let room = width - suffix.len() - 1;
+                let (domain, tail, used) = take_prefix_by_width(domain, room / 2);
+                let end = if tail.is_empty() { "" } else { "…" };
+                let local = middle_label(local, room - used - display_width(end));
+                *label = format!("{local}@{domain}{end}{suffix}");
+            }
+        }
+    }
     (columns, " ")
 }
 
