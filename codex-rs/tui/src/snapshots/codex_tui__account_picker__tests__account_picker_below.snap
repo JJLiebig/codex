@@ -1,0 +1,10 @@
+---
+source: tui/src/account_picker_tests.rs
+expression: terminal.backend()
+---
+  Choose account
+
+↑    Account                      Plan     Resets    Primary                  Weekly  Renews  Status
+  4. first@example.com            Plus          0      5h 0%  (Jul 10 17:00)     12%  Jul 14  In use
+  5. best@example.com             Pro 200       2     5h 72%  (Jul 10 18:00)     84%                                                      
+› 6. longest-account@example.com                -                                  ?          Unavailable until Jul 14 08:00, In use

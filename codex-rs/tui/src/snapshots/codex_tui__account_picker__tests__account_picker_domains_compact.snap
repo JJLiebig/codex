@@ -1,0 +1,10 @@
+---
+source: tui/src/account_picker_tests.rs
+expression: terminal.backend()
+---
+  Choose account
+
+     Account               5h left Weekly Status
+  1. alex…mith@company-a.…      0%    12% In use
+› 2. best@examp… (default)     72%    84%       
+  3. alex…mith@company-b.…              ?

@@ -1,0 +1,11 @@
+---
+source: tui/src/account_picker_tests.rs
+expression: terminal.backend()
+---
+  Choose account
+
+     Account                      Plan     Resets    Primary                  Weekly  Renews  Status
+  1. 日本@example.com             Plus          0      5h 0%  (Jul 10 17:00)     12%  Jul 14  In use
+› 2. best@example.com (default)   Pro 200       2  daily 72%  (Jul 10 18:00)     84%                                                      
+  3. unknown@example.com                        -                                  ?
+↓

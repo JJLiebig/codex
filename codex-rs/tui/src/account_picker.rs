@@ -4,7 +4,6 @@ use std::time::Duration;
 use crate::app_event::AppEvent;
 use crate::app_event_sender::AppEventSender;
 use crate::bottom_pane::BottomPaneView;
-use crate::bottom_pane::ColumnWidthMode;
 use crate::bottom_pane::ListSelectionView;
 use crate::bottom_pane::SelectionItem;
 use crate::bottom_pane::SelectionRowDisplay;
@@ -17,7 +16,6 @@ use color_eyre::Result;
 use crossterm::event::KeyCode;
 use crossterm::event::KeyEventKind;
 use crossterm::event::KeyModifiers;
-use ratatui::style::Style;
 use ratatui::style::Stylize as _;
 use ratatui::text::Line;
 use tokio::sync::mpsc;
@@ -245,89 +243,26 @@ fn selection_params(
                 "s".dim(),
             ])
         }),
-        items: candidates.iter().map(selection_item).collect(),
+        items: candidates
+            .iter()
+            .map(|candidate| SelectionItem {
+                name: candidate.email.clone(),
+                dismiss_on_select: true,
+                ..Default::default()
+            })
+            .collect(),
         initial_selected_idx: Some(selected_idx.min(candidates.len().saturating_sub(1))),
         is_searchable: false,
-        col_width_mode: ColumnWidthMode::AutoAllRows,
-        row_display: SelectionRowDisplay::SingleLine,
+        row_display: SelectionRowDisplay::AccountTable(candidates.to_vec()),
         ..Default::default()
-    }
-}
-
-fn selection_item(candidate: &AccountPickerCandidate) -> SelectionItem {
-    let tier = candidate
-        .plan_type
-        .filter(|plan| *plan != codex_protocol::account::PlanType::Unknown)
-        .map_or_else(String::new, |plan| {
-            format!(
-                "{}  ",
-                crate::subscription::SubscriptionDisplay::Status.label(plan)
-            )
-        });
-    let resets = candidate
-        .available_resets
-        .map_or_else(|| "-".to_string(), |count| count.to_string());
-    let daybreak = candidate.daybreak.as_ref().map_or("", |status| {
-        use codex_model_provider::DaybreakStatus;
-        match status {
-            DaybreakStatus::Blue => "Daybreak: Blue  ",
-            DaybreakStatus::Red => "Daybreak: Red  ",
-            DaybreakStatus::Unavailable => "Daybreak: —  ",
-            DaybreakStatus::Unknown => "Daybreak: ?  ",
-        }
-    });
-    let in_use = if candidate.in_use { "    In use" } else { "" };
-    let blocked_until = candidate
-        .blocked_until
-        .as_ref()
-        .map_or_else(String::new, |reset| {
-            format!("    Unavailable until {reset}")
-        });
-    let mut usage = Vec::with_capacity(2);
-    if let Some(percent) = candidate.five_hour_usage_left_percent {
-        usage.push(format!(
-            "{} {}",
-            candidate.primary_window_label,
-            usage_window(percent, candidate.five_hour_reset.as_deref()),
-        ));
-    }
-    if let Some(percent) = candidate.weekly_usage_left_percent {
-        usage.push(format!(
-            "Weekly {}",
-            usage_window(percent, candidate.weekly_reset.as_deref()),
-        ));
-    }
-    let usage = if usage.is_empty() {
-        "Usage unknown".to_string()
-    } else {
-        usage.join("  ")
-    };
-    SelectionItem {
-        name: if candidate.is_default {
-            format!("{} (default)", candidate.email)
-        } else {
-            candidate.email.clone()
-        },
-        description: Some(format!(
-            "{tier}Resets: {resets}  {daybreak}{usage}{blocked_until}{in_use}"
-        )),
-        description_style: Some(Style::default()),
-        dismiss_on_select: true,
-        search_value: Some(candidate.email.clone()),
-        ..Default::default()
-    }
-}
-
-fn usage_window(percent: u8, reset: Option<&str>) -> String {
-    match reset {
-        Some(reset) => format!("{percent:>3}% ({reset})"),
-        None => format!("{percent:>3}%"),
     }
 }
 
 fn draw_view(tui: &mut Tui, view: &ListSelectionView) -> Result<()> {
     tui.draw(u16::MAX, |frame| {
-        view.render(frame.area(), frame.buffer_mut());
+        let mut area = frame.area();
+        area.height = area.height.min(view.desired_height(area.width));
+        view.render(area, frame.buffer_mut());
     })?;
     Ok(())
 }
