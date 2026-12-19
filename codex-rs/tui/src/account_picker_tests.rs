@@ -322,3 +322,25 @@ fn mixed_windows_and_offscreen_status() {
         .expect("render unavailable account");
     insta::assert_snapshot!("account_picker_below", terminal.backend());
 }
+
+#[test]
+fn narrow_accounts_with_similar_domains_remain_distinct() {
+    let mut rows = candidates();
+    rows[0].email = "alexander.smith@company-a.example.com".to_owned();
+    rows[2].email = "alexander.smith@company-b.example.com".to_owned();
+    for row in &mut rows {
+        row.daybreak = Some(codex_model_provider::DaybreakStatus::Blue);
+    }
+    let view = new_view(
+        &rows,
+        /*selected_idx*/ 1,
+        StartupAccountPickerMode::Manual,
+        /*seconds_remaining*/ None,
+    );
+    let mut terminal =
+        Terminal::new(VT100Backend::new(/*width*/ 80, /*height*/ 7)).expect("terminal");
+    terminal
+        .draw(|frame| view.render(frame.area(), frame.buffer_mut()))
+        .expect("render similar domains");
+    insta::assert_snapshot!("account_picker_domains", terminal.backend());
+}

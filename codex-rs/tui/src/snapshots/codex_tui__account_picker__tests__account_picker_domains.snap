@@ -1,0 +1,10 @@
+---
+source: tui/src/account_picker_tests.rs
+expression: terminal.backend()
+---
+  Choose account
+
+     Account                               Resets 5h left Weekly Daybreak Status
+  1. alexander.smith@company-a.example.com      0      0%    12% Blue     In use
+› 2. best@example.com (default)                 2     72%    84% Blue           
+  3. alexander.smith@company-b.example.com      -              ? Blue

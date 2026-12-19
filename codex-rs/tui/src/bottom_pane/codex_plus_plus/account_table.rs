@@ -1,4 +1,6 @@
 //! Lay out the unfiltered account list before the picker slices its viewport.
+use std::collections::HashMap;
+
 use super::GenericDisplayRow;
 use crate::account_picker::AccountPickerCandidate;
 use crate::line_truncation::middle_label;
@@ -134,18 +136,36 @@ fn columns(accounts: &[AccountPickerCandidate], available: usize) -> (Vec<Column
             return (columns, " ");
         }
         let remaining = available.saturating_sub(width - columns[0].width + columns.len() - 1);
-        if remaining >= 22 && matches!(optional, Plan | Resets | Daybreak) {
-            columns[0].width = remaining;
+        if remaining >= 22
+            && matches!(optional, Plan | Resets | Daybreak)
+            && columns[0].try_shorten(remaining)
+        {
             return (columns, " ");
         }
         columns.retain(|c| c.field != optional);
     }
     let rest = columns.iter().skip(1).map(|c| c.width + 1).sum::<usize>();
-    columns[0].width = columns[0].width.min(available.saturating_sub(rest).max(12));
+    columns[0].try_shorten(available.saturating_sub(rest).max(12));
     (columns, " ")
 }
 
 impl Column {
+    // If different accounts would look identical, reclaim another column instead.
+    fn try_shorten(&mut self, width: usize) -> bool {
+        let original = self.width;
+        self.width = original.min(width);
+        let mut labels = HashMap::new();
+        for (i, value) in self.cells.iter().enumerate().skip(1) {
+            if let Some(previous) = labels.insert(self.cell(i), value)
+                && previous != value
+            {
+                self.width = original;
+                return false;
+            }
+        }
+        true
+    }
+
     fn cell(&self, index: usize) -> String {
         let value = &self.cells[index];
         let text = if self.field == Field::Account && display_width(value) > self.width {
