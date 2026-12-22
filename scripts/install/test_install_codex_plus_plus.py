@@ -2,6 +2,7 @@
 
 from collections.abc import Iterator
 from contextlib import contextmanager, ExitStack
+import hashlib
 import os
 from pathlib import Path
 from queue import Empty, SimpleQueue
@@ -19,6 +20,37 @@ SHIM_WATCHDOG_SECONDS = 10
 
 @unittest.skipUnless(os.name == "nt", "Windows installer test")
 class InstallCodexPlusPlusTest(unittest.TestCase):
+    def test_cmd_upgrade_does_not_relaunch_a_running_command(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp_dir:
+            root = Path(temp_dir)
+            shim_dir = root / "bin"
+            home = root / "home"
+            package = create_package(root / "package")
+            run_installer(package, shim_dir, home)
+            previous = Path(__file__).with_name("codex-fork2.cmd").read_text()
+            (root / "probe.cmd").write_text(
+                "@echo ready\n@pause >nul\n@exit /b 17\n", encoding="ascii"
+            )
+            for newline in ("\n", "\r\n"):
+                with self.subTest(newline=newline):
+                    old = previous.rstrip().replace("\n", newline).encode("ascii")
+                    shim = shim_dir / "codex.cmd"
+                    shim.write_bytes(old)
+                    (shim_dir / ".codex-plus-plus-shim").write_text(
+                        hashlib.sha256(old).hexdigest().upper(), encoding="ascii"
+                    )
+                    with subprocess.Popen(
+                        ["cmd.exe", "/d", "/c", str(shim), "/d", "/c", "probe.cmd"],
+                        cwd=root,
+                        stdin=subprocess.PIPE,
+                        stdout=subprocess.PIPE,
+                    ) as process:
+                        self.assertEqual(read_shim_line(process), b"ready")
+                        run_installer(package, shim_dir, home)
+                        output, _ = process.communicate(b"\n", timeout=SHIM_WATCHDOG_SECONDS)
+                        self.assertEqual(output, b"")
+                        self.assertEqual(process.returncode, 17)
+
     def test_concurrent_cmd_launches_lease_their_own_processes(self) -> None:
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp_dir:
             root = Path(temp_dir)
