@@ -404,9 +404,10 @@ if ($ShimDir.Equals($releasesRoot, [System.StringComparison]::OrdinalIgnoreCase)
     Write-Error "Codex++ shim and release directories must not overlap."
     exit 1
 }
-# cmd resumes a running batch file at its original byte offset after codex.exe exits.
-# Cover fork.2 offsets 2183 (LF) and 2216 (CRLF) with spaces before the exit capture.
-$cmdResumePadding = ' ' * 112
+# cmd resumes a replaced batch file at a byte offset after each child exits.
+# Spaces land fork.2 LF/CRLF sessions on fresh preparation after PowerShell
+# (709/721), or on exit capture after codex.exe (2183/2216). Emit LF consistently.
+$cmdResumePadding = ' ' * 384
 $cmdContent = @"
 @echo off
 setlocal DisableDelayedExpansion
@@ -417,19 +418,7 @@ if exist "%~dp0.codex-plus-plus-pending.json" (
   set "CODEX_PLUS_PLUS_FINISH_ONLY="
 )
 for %%I in ("%~dp0.") do set "CODEX_PLUS_PLUS_SHIM_DIR=%%~fI"
-goto codex_plus_plus_prepare
-:codex_plus_plus_lookup
-set "CODEX_PLUS_PLUS_PARENT_IDENTITY=1"
-"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -InputFormat None -ExecutionPolicy Bypass -File "%~dp0codex.ps1" >"%_cppFile%"
-if not errorlevel 1 set /p "_cppIdentity="<"%_cppFile%"
-set "CODEX_PLUS_PLUS_PARENT_IDENTITY="
-del /q "%_cppFile%" >nul 2>&1
-rmdir "%_cppDir%" >nul 2>&1
-if not defined _cppIdentity exit /b 1
-set "CODEX_PLUS_PLUS_STARTED="
-for /f "tokens=1" %%A in ("%_cppIdentity%") do set "CODEX_PLUS_PLUS_PID=%%A"
-for /f "tokens=2" %%A in ("%_cppIdentity%") do set "CODEX_PLUS_PLUS_STARTED=%%A"
-if not defined CODEX_PLUS_PLUS_STARTED exit /b 1
+${cmdResumePadding}goto codex_plus_plus_prepare
 :codex_plus_plus_retry
 set "CODEX_PLUS_PLUS_GENERATION="
 set /p "CODEX_PLUS_PLUS_GENERATION="<"%~dp0.codex-plus-plus-current"
@@ -455,18 +444,30 @@ rem Concurrent cmd processes can share a RANDOM sequence. Only mkdir grants owne
 set "CODEX_PLUS_PLUS_PREFIX=%~dp0.codex-plus-plus-identity.%RANDOM%"
 set "CODEX_PLUS_PLUS_ATTEMPT=0"
 :codex_plus_plus_claim
-set "_cppDir=%CODEX_PLUS_PLUS_PREFIX%.%CODEX_PLUS_PLUS_ATTEMPT%"
-mkdir "%_cppDir%" 2>nul && goto codex_plus_plus_claimed
+set "CODEX_PLUS_PLUS_IDENTITY_DIR=%CODEX_PLUS_PLUS_PREFIX%.%CODEX_PLUS_PLUS_ATTEMPT%"
+mkdir "%CODEX_PLUS_PLUS_IDENTITY_DIR%" 2>nul && goto codex_plus_plus_claimed
 rem Bound failures on unwritable paths. A competing owner may already have removed its directory.
 set /a CODEX_PLUS_PLUS_ATTEMPT+=1
 if %CODEX_PLUS_PLUS_ATTEMPT% lss 128 goto codex_plus_plus_claim
 echo Failed to reserve a Codex++ launcher identity directory. >&2
 exit /b 1
 :codex_plus_plus_claimed
-set "_cppFile=%_cppDir%\parent"
-set "_cppIdentity="
-goto codex_plus_plus_lookup
+set "CODEX_PLUS_PLUS_IDENTITY_FILE=%CODEX_PLUS_PLUS_IDENTITY_DIR%\parent"
+set "CODEX_PLUS_PLUS_IDENTITY="
+set "CODEX_PLUS_PLUS_PARENT_IDENTITY=1"
+"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -InputFormat None -ExecutionPolicy Bypass -File "%~dp0codex.ps1" >"%CODEX_PLUS_PLUS_IDENTITY_FILE%"
+if not errorlevel 1 set /p "CODEX_PLUS_PLUS_IDENTITY="<"%CODEX_PLUS_PLUS_IDENTITY_FILE%"
+set "CODEX_PLUS_PLUS_PARENT_IDENTITY="
+del /q "%CODEX_PLUS_PLUS_IDENTITY_FILE%" >nul 2>&1
+rmdir "%CODEX_PLUS_PLUS_IDENTITY_DIR%" >nul 2>&1
+if not defined CODEX_PLUS_PLUS_IDENTITY exit /b 1
+set "CODEX_PLUS_PLUS_STARTED="
+for /f "tokens=1" %%A in ("%CODEX_PLUS_PLUS_IDENTITY%") do set "CODEX_PLUS_PLUS_PID=%%A"
+for /f "tokens=2" %%A in ("%CODEX_PLUS_PLUS_IDENTITY%") do set "CODEX_PLUS_PLUS_STARTED=%%A"
+if not defined CODEX_PLUS_PLUS_STARTED exit /b 1
+goto codex_plus_plus_retry
 "@
+$cmdContent = $cmdContent.Replace("`r`n", "`n")
 foreach ($lockPath in $installLockPaths) {
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $lockPath) | Out-Null
 }

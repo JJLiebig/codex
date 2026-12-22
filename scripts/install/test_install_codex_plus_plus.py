@@ -35,7 +35,7 @@ class InstallCodexPlusPlusTest(unittest.TestCase):
             self.assertEqual(result.returncode, 1)
             self.assertEqual(list(shim_dir.glob(".codex-plus-plus-identity.*")), [])
 
-    def test_cmd_upgrade_does_not_relaunch_a_running_command(self) -> None:
+    def test_cmd_upgrade_runs_the_command_once(self) -> None:
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp_dir:
             root = Path(temp_dir)
             shim_dir = root / "bin"
@@ -46,25 +46,36 @@ class InstallCodexPlusPlusTest(unittest.TestCase):
             (root / "probe.cmd").write_text(
                 "@echo ready\n@pause >nul\n@exit /b 17\n", encoding="ascii"
             )
-            for newline in ("\n", "\r\n"):
-                with self.subTest(newline=newline):
-                    old = previous.rstrip().replace("\n", newline).encode("ascii")
-                    shim = shim_dir / "codex.cmd"
-                    shim.write_bytes(old)
-                    (shim_dir / ".codex-plus-plus-shim").write_text(
-                        hashlib.sha256(old).hexdigest().upper(), encoding="ascii"
-                    )
-                    with subprocess.Popen(
-                        ["cmd.exe", "/d", "/c", str(shim), "/d", "/c", "probe.cmd"],
-                        cwd=root,
-                        stdin=subprocess.PIPE,
-                        stdout=subprocess.PIPE,
-                    ) as process:
-                        self.assertEqual(read_shim_line(process), b"ready")
-                        run_installer(package, shim_dir, home)
-                        output, _ = process.communicate(b"\n", timeout=SHIM_WATCHDOG_SECONDS)
-                        self.assertEqual(output, b"")
-                        self.assertEqual(process.returncode, 17)
+            for lookup in (False, True):
+                for newline in ("\n", "\r\n"):
+                    with self.subTest(newline=newline, lookup=lookup):
+                        old = previous.rstrip().replace("\n", newline).encode("ascii")
+                        shim = shim_dir / "codex.cmd"
+                        shim.write_bytes(old)
+                        (shim_dir / ".codex-plus-plus-shim").write_text(
+                            hashlib.sha256(old).hexdigest().upper(), encoding="ascii"
+                        )
+                        if lookup:
+                            (shim_dir / "codex.ps1").write_text(
+                                "[Console]::Error.WriteLine('lookup')\n"
+                                "$null = [Console]::ReadLine()\n"
+                                "[Console]::Out.WriteLine('123 456')\n",
+                                encoding="ascii",
+                            )
+                        with subprocess.Popen(
+                            ["cmd.exe", "/d", "/c", str(shim), "/d", "/c", "probe.cmd"],
+                            cwd=root,
+                            stdin=subprocess.PIPE,
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT,
+                        ) as process:
+                            self.assertEqual(
+                                read_shim_line(process), b"lookup" if lookup else b"ready"
+                            )
+                            run_installer(package, shim_dir, home)
+                            output, _ = process.communicate(b"\n", timeout=SHIM_WATCHDOG_SECONDS)
+                            self.assertEqual(output, b"ready\r\n" if lookup else b"")
+                            self.assertEqual(process.returncode, 17)
 
     def test_concurrent_cmd_launches_lease_their_own_processes(self) -> None:
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp_dir:
