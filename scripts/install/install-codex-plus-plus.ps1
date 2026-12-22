@@ -414,13 +414,29 @@ if exist "%~dp0.codex-plus-plus-pending.json" (
   set "CODEX_PLUS_PLUS_FINISH_ONLY="
 )
 for %%I in ("%~dp0.") do set "CODEX_PLUS_PLUS_SHIM_DIR=%%~fI"
-set "CODEX_PLUS_PLUS_IDENTITY_FILE=%~dp0.codex-plus-plus-leases\.identity.%RANDOM%%RANDOM%%RANDOM%"
+rem Concurrent cmd processes can share a RANDOM sequence. Only mkdir grants ownership.
+set "CODEX_PLUS_PLUS_PREFIX=%~dp0.codex-plus-plus-leases\.identity.%RANDOM%"
+set "CODEX_PLUS_PLUS_ATTEMPT=0"
+:codex_plus_plus_claim
+set "CODEX_PLUS_PLUS_IDENTITY_DIR=%CODEX_PLUS_PLUS_PREFIX%.%CODEX_PLUS_PLUS_ATTEMPT%"
+mkdir "%CODEX_PLUS_PLUS_IDENTITY_DIR%" 2>nul && goto codex_plus_plus_claimed
+set /a CODEX_PLUS_PLUS_ATTEMPT+=1
+if %CODEX_PLUS_PLUS_ATTEMPT% lss 128 goto codex_plus_plus_claim
+echo Failed to reserve a Codex++ launcher identity directory. >&2
+exit /b 1
+:codex_plus_plus_claimed
+set "CODEX_PLUS_PLUS_IDENTITY_FILE=%CODEX_PLUS_PLUS_IDENTITY_DIR%\parent"
+set "CODEX_PLUS_PLUS_IDENTITY="
 set "CODEX_PLUS_PLUS_PARENT_IDENTITY=1"
 "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -InputFormat None -ExecutionPolicy Bypass -File "%~dp0codex.ps1" >"%CODEX_PLUS_PLUS_IDENTITY_FILE%"
-set "CODEX_PLUS_PLUS_PARENT_IDENTITY="
-set "CODEX_PLUS_PLUS_IDENTITY="
+if errorlevel 1 goto codex_plus_plus_cleanup
 set /p "CODEX_PLUS_PLUS_IDENTITY="<"%CODEX_PLUS_PLUS_IDENTITY_FILE%"
+:codex_plus_plus_cleanup
+set "CODEX_PLUS_PLUS_PARENT_IDENTITY="
 del /q "%CODEX_PLUS_PLUS_IDENTITY_FILE%" >nul 2>&1
+rmdir "%CODEX_PLUS_PLUS_IDENTITY_DIR%" >nul 2>&1
+if not defined CODEX_PLUS_PLUS_IDENTITY exit /b 1
+set "CODEX_PLUS_PLUS_STARTED="
 for /f "tokens=1" %%A in ("%CODEX_PLUS_PLUS_IDENTITY%") do set "CODEX_PLUS_PLUS_PID=%%A"
 for /f "tokens=2" %%A in ("%CODEX_PLUS_PLUS_IDENTITY%") do set "CODEX_PLUS_PLUS_STARTED=%%A"
 if not defined CODEX_PLUS_PLUS_STARTED exit /b 1
@@ -537,6 +553,7 @@ if (`$env:CODEX_PLUS_PLUS_PARENT_IDENTITY -ne '1') {
     if (`$env:CODEX_PLUS_PLUS_FINISH_ONLY -eq '1') { exit 0 }
 }
 if (`$env:CODEX_PLUS_PLUS_PARENT_IDENTITY -eq '1') {
+    `$ErrorActionPreference = 'Stop'
     Add-Type -TypeDefinition @'
 using System;
 using System.Diagnostics;
