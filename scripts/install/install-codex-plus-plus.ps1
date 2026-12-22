@@ -404,6 +404,9 @@ if ($ShimDir.Equals($releasesRoot, [System.StringComparison]::OrdinalIgnoreCase)
     Write-Error "Codex++ shim and release directories must not overlap."
     exit 1
 }
+# cmd resumes a running batch file at its original byte offset after codex.exe exits.
+# Cover fork.2 offsets 2183 (LF) and 2216 (CRLF) with spaces before the exit capture.
+$cmdResumePadding = ' ' * 112
 $cmdContent = @"
 @echo off
 setlocal DisableDelayedExpansion
@@ -414,31 +417,18 @@ if exist "%~dp0.codex-plus-plus-pending.json" (
   set "CODEX_PLUS_PLUS_FINISH_ONLY="
 )
 for %%I in ("%~dp0.") do set "CODEX_PLUS_PLUS_SHIM_DIR=%%~fI"
-rem Concurrent cmd processes can share a RANDOM sequence. Only mkdir grants ownership.
-set "CODEX_PLUS_PLUS_PREFIX=%~dp0.codex-plus-plus-leases\.identity.%RANDOM%"
-set "CODEX_PLUS_PLUS_ATTEMPT=0"
-:codex_plus_plus_claim
-set "CODEX_PLUS_PLUS_IDENTITY_DIR=%CODEX_PLUS_PLUS_PREFIX%.%CODEX_PLUS_PLUS_ATTEMPT%"
-mkdir "%CODEX_PLUS_PLUS_IDENTITY_DIR%" 2>nul && goto codex_plus_plus_claimed
-set /a CODEX_PLUS_PLUS_ATTEMPT+=1
-if %CODEX_PLUS_PLUS_ATTEMPT% lss 128 goto codex_plus_plus_claim
-echo Failed to reserve a Codex++ launcher identity directory. >&2
-exit /b 1
-:codex_plus_plus_claimed
-set "CODEX_PLUS_PLUS_IDENTITY_FILE=%CODEX_PLUS_PLUS_IDENTITY_DIR%\parent"
-set "CODEX_PLUS_PLUS_IDENTITY="
+goto codex_plus_plus_prepare
+:codex_plus_plus_lookup
 set "CODEX_PLUS_PLUS_PARENT_IDENTITY=1"
-"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -InputFormat None -ExecutionPolicy Bypass -File "%~dp0codex.ps1" >"%CODEX_PLUS_PLUS_IDENTITY_FILE%"
-if errorlevel 1 goto codex_plus_plus_cleanup
-set /p "CODEX_PLUS_PLUS_IDENTITY="<"%CODEX_PLUS_PLUS_IDENTITY_FILE%"
-:codex_plus_plus_cleanup
+"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -InputFormat None -ExecutionPolicy Bypass -File "%~dp0codex.ps1" >"%_cppFile%"
+if not errorlevel 1 set /p "_cppIdentity="<"%_cppFile%"
 set "CODEX_PLUS_PLUS_PARENT_IDENTITY="
-del /q "%CODEX_PLUS_PLUS_IDENTITY_FILE%" >nul 2>&1
-rmdir "%CODEX_PLUS_PLUS_IDENTITY_DIR%" >nul 2>&1
-if not defined CODEX_PLUS_PLUS_IDENTITY exit /b 1
+del /q "%_cppFile%" >nul 2>&1
+rmdir "%_cppDir%" >nul 2>&1
+if not defined _cppIdentity exit /b 1
 set "CODEX_PLUS_PLUS_STARTED="
-for /f "tokens=1" %%A in ("%CODEX_PLUS_PLUS_IDENTITY%") do set "CODEX_PLUS_PLUS_PID=%%A"
-for /f "tokens=2" %%A in ("%CODEX_PLUS_PLUS_IDENTITY%") do set "CODEX_PLUS_PLUS_STARTED=%%A"
+for /f "tokens=1" %%A in ("%_cppIdentity%") do set "CODEX_PLUS_PLUS_PID=%%A"
+for /f "tokens=2" %%A in ("%_cppIdentity%") do set "CODEX_PLUS_PLUS_STARTED=%%A"
 if not defined CODEX_PLUS_PLUS_STARTED exit /b 1
 :codex_plus_plus_retry
 set "CODEX_PLUS_PLUS_GENERATION="
@@ -454,12 +444,28 @@ if exist "%CODEX_PLUS_PLUS_LEASE_DIR%\.pruning" goto codex_plus_plus_release_and
 if exist "%~dp0.codex-plus-plus-leases\%CODEX_PLUS_PLUS_GENERATION%.pruned" goto codex_plus_plus_release_and_retry
 if not exist "%~dp0.codex-plus-plus-generations\%CODEX_PLUS_PLUS_GENERATION%\$targetFileName" goto codex_plus_plus_release_and_retry
 "%~dp0.codex-plus-plus-generations\%CODEX_PLUS_PLUS_GENERATION%\$targetFileName" %*
-set "CODEX_PLUS_PLUS_EXIT=%ERRORLEVEL%"
+${cmdResumePadding}set "CODEX_PLUS_PLUS_EXIT=%ERRORLEVEL%"
 del /q "%CODEX_PLUS_PLUS_LEASE%" >nul 2>&1
 exit /b %CODEX_PLUS_PLUS_EXIT%
 :codex_plus_plus_release_and_retry
 del /q "%CODEX_PLUS_PLUS_LEASE%" >nul 2>&1
 goto codex_plus_plus_retry
+:codex_plus_plus_prepare
+rem Concurrent cmd processes can share a RANDOM sequence. Only mkdir grants ownership.
+set "CODEX_PLUS_PLUS_PREFIX=%~dp0.codex-plus-plus-identity.%RANDOM%"
+set "CODEX_PLUS_PLUS_ATTEMPT=0"
+:codex_plus_plus_claim
+set "_cppDir=%CODEX_PLUS_PLUS_PREFIX%.%CODEX_PLUS_PLUS_ATTEMPT%"
+mkdir "%_cppDir%" 2>nul && goto codex_plus_plus_claimed
+rem Bound failures on unwritable paths. A competing owner may already have removed its directory.
+set /a CODEX_PLUS_PLUS_ATTEMPT+=1
+if %CODEX_PLUS_PLUS_ATTEMPT% lss 128 goto codex_plus_plus_claim
+echo Failed to reserve a Codex++ launcher identity directory. >&2
+exit /b 1
+:codex_plus_plus_claimed
+set "_cppFile=%_cppDir%\parent"
+set "_cppIdentity="
+goto codex_plus_plus_lookup
 "@
 foreach ($lockPath in $installLockPaths) {
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $lockPath) | Out-Null

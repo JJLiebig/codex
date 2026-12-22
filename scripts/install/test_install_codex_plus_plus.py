@@ -20,6 +20,21 @@ SHIM_WATCHDOG_SECONDS = 10
 
 @unittest.skipUnless(os.name == "nt", "Windows installer test")
 class InstallCodexPlusPlusTest(unittest.TestCase):
+    def test_failed_identity_lookup_releases_claim_without_launching(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp_dir:
+            root = Path(temp_dir)
+            shim_dir = root / "bin"
+            run_installer(create_package(root / "package"), shim_dir, root / "home")
+            (shim_dir / "codex.ps1").write_text(
+                "[Console]::Out.WriteLine('123 456')\nexit 1\n", encoding="ascii"
+            )
+            result = subprocess.run(
+                [str(shim_dir / "codex.cmd"), "/c", "exit", "17"],
+                timeout=SHIM_WATCHDOG_SECONDS,
+            )
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual(list(shim_dir.glob(".codex-plus-plus-identity.*")), [])
+
     def test_cmd_upgrade_does_not_relaunch_a_running_command(self) -> None:
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp_dir:
             root = Path(temp_dir)
@@ -27,7 +42,7 @@ class InstallCodexPlusPlusTest(unittest.TestCase):
             home = root / "home"
             package = create_package(root / "package")
             run_installer(package, shim_dir, home)
-            previous = Path(__file__).with_name("codex-fork2.cmd").read_text()
+            previous = Path(__file__).with_name("codex-fork2.cmd.txt").read_text()
             (root / "probe.cmd").write_text(
                 "@echo ready\n@pause >nul\n@exit /b 17\n", encoding="ascii"
             )
@@ -60,7 +75,7 @@ class InstallCodexPlusPlusTest(unittest.TestCase):
             leases = shim_dir / ".codex-plus-plus-leases"
             generation = leases / only_release(home).name
             # Force a collision even if the runner schedules launches across seconds.
-            occupied = leases / ".identity.42.0"
+            occupied = shim_dir / ".codex-plus-plus-identity.42.0"
             occupied.mkdir()
             sentinel = occupied / "parent"
             sentinel.write_bytes(b"123 456")
@@ -99,7 +114,7 @@ class InstallCodexPlusPlusTest(unittest.TestCase):
                     lease = generation / f"cmd.{process.pid}.{started}.lease"
                     self.assertEqual(line, lease.name.encode("ascii"))
                     self.assertTrue(lease.is_file())
-                self.assertEqual(list(leases.glob(".identity.*")), [occupied])
+                self.assertEqual(list(shim_dir.glob(".codex-plus-plus-identity.*")), [occupied])
                 self.assertEqual(sentinel.read_bytes(), b"123 456")
                 for process in processes:
                     process.communicate(b"\n", timeout=SHIM_WATCHDOG_SECONDS)
