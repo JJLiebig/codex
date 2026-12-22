@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
+import hashlib
 import os
 from pathlib import Path
 from queue import Empty, SimpleQueue
@@ -19,6 +20,118 @@ SHIM_WATCHDOG_SECONDS = 10
 
 @unittest.skipUnless(os.name == "nt", "Windows installer test")
 class InstallCodexPlusPlusTest(unittest.TestCase):
+    def test_failed_identity_lookup_releases_claim_without_launching(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp_dir:
+            root = Path(temp_dir)
+            shim_dir = root / "bin"
+            run_installer(create_package(root / "package"), shim_dir, root / "home")
+            (shim_dir / "codex.ps1").write_text(
+                "[Console]::Out.WriteLine('123 456')\nexit 1\n", encoding="ascii"
+            )
+            result = subprocess.run(
+                [str(shim_dir / "codex.cmd"), "/c", "exit", "17"],
+                timeout=SHIM_WATCHDOG_SECONDS,
+            )
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual(list(shim_dir.glob(".codex-plus-plus-identity.*")), [])
+
+    def test_cmd_upgrade_runs_the_command_once(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp_dir:
+            root = Path(temp_dir)
+            shim_dir = root / "bin"
+            home = root / "home"
+            package = create_package(root / "package")
+            run_installer(package, shim_dir, home)
+            previous = Path(__file__).with_name("codex-fork2.cmd.txt").read_text()
+            (root / "probe.cmd").write_text(
+                "@echo ready\n@pause >nul\n@exit /b 17\n", encoding="ascii"
+            )
+            for lookup in (False, True):
+                for newline in ("\n", "\r\n"):
+                    with self.subTest(newline=newline, lookup=lookup):
+                        old = previous.rstrip().replace("\n", newline).encode("ascii")
+                        shim = shim_dir / "codex.cmd"
+                        shim.write_bytes(old)
+                        (shim_dir / ".codex-plus-plus-shim").write_text(
+                            hashlib.sha256(old).hexdigest().upper(), encoding="ascii"
+                        )
+                        if lookup:
+                            (shim_dir / "codex.ps1").write_text(
+                                "[Console]::Error.WriteLine('lookup')\n"
+                                "$null = [Console]::ReadLine()\n"
+                                "[Console]::Out.WriteLine('123 456')\n",
+                                encoding="ascii",
+                            )
+                        with subprocess.Popen(
+                            ["cmd.exe", "/d", "/c", str(shim), "/d", "/c", "probe.cmd"],
+                            cwd=root,
+                            stdin=subprocess.PIPE,
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT,
+                        ) as process:
+                            self.assertEqual(
+                                read_shim_line(process), b"lookup" if lookup else b"ready"
+                            )
+                            run_installer(package, shim_dir, home)
+                            output, _ = process.communicate(b"\n", timeout=SHIM_WATCHDOG_SECONDS)
+                            self.assertEqual(output, b"ready\r\n" if lookup else b"")
+                            self.assertEqual(process.returncode, 17)
+
+    def test_concurrent_cmd_launches_lease_their_own_processes(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp_dir:
+            root = Path(temp_dir)
+            shim_dir = root / "bin"
+            home = root / "home"
+            run_installer(create_package(root / "package"), shim_dir, home)
+            leases = shim_dir / ".codex-plus-plus-leases"
+            generation = leases / only_release(home).name
+            # Force a collision even if the runner schedules launches across seconds.
+            occupied = shim_dir / ".codex-plus-plus-identity.42.0"
+            occupied.mkdir()
+            sentinel = occupied / "parent"
+            sentinel.write_bytes(b"123 456")
+            (root / "probe.cmd").write_text(
+                '@for %%L in ("%CODEX_PLUS_PLUS_LEASE%") do @echo %%~nxL\n'
+                "@pause >nul\n",
+                encoding="ascii",
+            )
+            with ExitStack() as stack:
+                processes = [
+                    stack.enter_context(
+                        subprocess.Popen(
+                            [
+                                "cmd.exe", "/d", "/c", str(shim_dir / "codex.cmd"),
+                                "/d", "/c", "probe.cmd",
+                            ],
+                            cwd=root,
+                            env=dict(os.environ, RANDOM="42"),
+                            stdin=subprocess.PIPE,
+                            stdout=subprocess.PIPE,
+                        )
+                    )
+                    for _ in range(10)
+                ]
+                reported = [read_shim_line(process) for process in processes]
+                ids = ",".join(str(process.pid) for process in processes)
+                ticks = subprocess.check_output(
+                    [
+                        "powershell.exe", "-NoProfile", "-Command",
+                        f"{ids} | ForEach-Object {{ "
+                        "(Get-Process -Id $_).StartTime.ToUniversalTime().Ticks }",
+                    ],
+                    text=True,
+                ).splitlines()
+                for process, started, line in zip(processes, ticks, reported, strict=True):
+                    lease = generation / f"cmd.{process.pid}.{started}.lease"
+                    self.assertEqual(line, lease.name.encode("ascii"))
+                    self.assertTrue(lease.is_file())
+                self.assertEqual(list(shim_dir.glob(".codex-plus-plus-identity.*")), [occupied])
+                self.assertEqual(sentinel.read_bytes(), b"123 456")
+                for process in processes:
+                    process.communicate(b"\n", timeout=SHIM_WATCHDOG_SECONDS)
+                    self.assertEqual(process.returncode, 0)
+            self.assertEqual(list(generation.glob("cmd.*.lease")), [])
+
     def test_concurrent_installs_leave_the_pointer_on_an_existing_release(self) -> None:
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp_dir:
             root = Path(temp_dir)
@@ -425,22 +538,27 @@ class InstallCodexPlusPlusShellTest(unittest.TestCase):
             self.assertNotIn(first_release, releases)
 
 
+def read_shim_line(process: subprocess.Popen[bytes]) -> bytes:
+    stdout = process.stdout
+    assert stdout is not None
+    ready: SimpleQueue[bytes] = SimpleQueue()
+    # A reader thread also supports Windows anonymous pipes.
+    Thread(target=lambda: ready.put(stdout.readline()), daemon=True).start()
+    try:
+        return ready.get(timeout=SHIM_WATCHDOG_SECONDS).rstrip(b"\r\n")
+    except Empty as exc:
+        raise AssertionError("shim child did not report readiness") from exc
+
+
 @contextmanager
 def running_shim(command: list[str]) -> Iterator[None]:
     with subprocess.Popen(
         command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0
     ) as process:
         assert process.stdin is not None and process.stdout is not None
-        stdout = process.stdout
-        ready: SimpleQueue[bytes] = SimpleQueue()
-        # A reader thread also supports Windows anonymous pipes.
-        Thread(target=lambda: ready.put(stdout.readline()), daemon=True).start()
         try:
-            try:
-                line = ready.get(timeout=SHIM_WATCHDOG_SECONDS)
-            except Empty as exc:
-                raise AssertionError("shim child did not report readiness") from exc
-            if line.rstrip(b"\r\n") != b"ready":
+            line = read_shim_line(process)
+            if line != b"ready":
                 raise AssertionError(f"unexpected shim child output: {line!r}")
             yield
         finally:

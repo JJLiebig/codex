@@ -404,6 +404,10 @@ if ($ShimDir.Equals($releasesRoot, [System.StringComparison]::OrdinalIgnoreCase)
     Write-Error "Codex++ shim and release directories must not overlap."
     exit 1
 }
+# cmd resumes a replaced batch file at a byte offset after each child exits.
+# Spaces land fork.2 LF/CRLF sessions on fresh preparation after PowerShell
+# (709/721), or on exit capture after codex.exe (2183/2216). Emit LF consistently.
+$cmdResumePadding = ' ' * 384
 $cmdContent = @"
 @echo off
 setlocal DisableDelayedExpansion
@@ -414,16 +418,7 @@ if exist "%~dp0.codex-plus-plus-pending.json" (
   set "CODEX_PLUS_PLUS_FINISH_ONLY="
 )
 for %%I in ("%~dp0.") do set "CODEX_PLUS_PLUS_SHIM_DIR=%%~fI"
-set "CODEX_PLUS_PLUS_IDENTITY_FILE=%~dp0.codex-plus-plus-leases\.identity.%RANDOM%%RANDOM%%RANDOM%"
-set "CODEX_PLUS_PLUS_PARENT_IDENTITY=1"
-"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -InputFormat None -ExecutionPolicy Bypass -File "%~dp0codex.ps1" >"%CODEX_PLUS_PLUS_IDENTITY_FILE%"
-set "CODEX_PLUS_PLUS_PARENT_IDENTITY="
-set "CODEX_PLUS_PLUS_IDENTITY="
-set /p "CODEX_PLUS_PLUS_IDENTITY="<"%CODEX_PLUS_PLUS_IDENTITY_FILE%"
-del /q "%CODEX_PLUS_PLUS_IDENTITY_FILE%" >nul 2>&1
-for /f "tokens=1" %%A in ("%CODEX_PLUS_PLUS_IDENTITY%") do set "CODEX_PLUS_PLUS_PID=%%A"
-for /f "tokens=2" %%A in ("%CODEX_PLUS_PLUS_IDENTITY%") do set "CODEX_PLUS_PLUS_STARTED=%%A"
-if not defined CODEX_PLUS_PLUS_STARTED exit /b 1
+${cmdResumePadding}goto codex_plus_plus_prepare
 :codex_plus_plus_retry
 set "CODEX_PLUS_PLUS_GENERATION="
 set /p "CODEX_PLUS_PLUS_GENERATION="<"%~dp0.codex-plus-plus-current"
@@ -438,13 +433,41 @@ if exist "%CODEX_PLUS_PLUS_LEASE_DIR%\.pruning" goto codex_plus_plus_release_and
 if exist "%~dp0.codex-plus-plus-leases\%CODEX_PLUS_PLUS_GENERATION%.pruned" goto codex_plus_plus_release_and_retry
 if not exist "%~dp0.codex-plus-plus-generations\%CODEX_PLUS_PLUS_GENERATION%\$targetFileName" goto codex_plus_plus_release_and_retry
 "%~dp0.codex-plus-plus-generations\%CODEX_PLUS_PLUS_GENERATION%\$targetFileName" %*
-set "CODEX_PLUS_PLUS_EXIT=%ERRORLEVEL%"
+${cmdResumePadding}set "CODEX_PLUS_PLUS_EXIT=%ERRORLEVEL%"
 del /q "%CODEX_PLUS_PLUS_LEASE%" >nul 2>&1
 exit /b %CODEX_PLUS_PLUS_EXIT%
 :codex_plus_plus_release_and_retry
 del /q "%CODEX_PLUS_PLUS_LEASE%" >nul 2>&1
 goto codex_plus_plus_retry
+:codex_plus_plus_prepare
+rem Concurrent cmd processes can share a RANDOM sequence. Only mkdir grants ownership.
+set "CODEX_PLUS_PLUS_PREFIX=%~dp0.codex-plus-plus-identity.%RANDOM%"
+set "CODEX_PLUS_PLUS_ATTEMPT=0"
+:codex_plus_plus_claim
+set "CODEX_PLUS_PLUS_IDENTITY_DIR=%CODEX_PLUS_PLUS_PREFIX%.%CODEX_PLUS_PLUS_ATTEMPT%"
+mkdir "%CODEX_PLUS_PLUS_IDENTITY_DIR%" 2>nul && goto codex_plus_plus_claimed
+rem Bound failures on unwritable paths. A competing owner may already have removed its directory.
+set /a CODEX_PLUS_PLUS_ATTEMPT+=1
+if %CODEX_PLUS_PLUS_ATTEMPT% lss 128 goto codex_plus_plus_claim
+echo Failed to reserve a Codex++ launcher identity directory. >&2
+exit /b 1
+:codex_plus_plus_claimed
+set "CODEX_PLUS_PLUS_IDENTITY_FILE=%CODEX_PLUS_PLUS_IDENTITY_DIR%\parent"
+set "CODEX_PLUS_PLUS_IDENTITY="
+set "CODEX_PLUS_PLUS_PARENT_IDENTITY=1"
+"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -InputFormat None -ExecutionPolicy Bypass -File "%~dp0codex.ps1" >"%CODEX_PLUS_PLUS_IDENTITY_FILE%"
+if not errorlevel 1 set /p "CODEX_PLUS_PLUS_IDENTITY="<"%CODEX_PLUS_PLUS_IDENTITY_FILE%"
+set "CODEX_PLUS_PLUS_PARENT_IDENTITY="
+del /q "%CODEX_PLUS_PLUS_IDENTITY_FILE%" >nul 2>&1
+rmdir "%CODEX_PLUS_PLUS_IDENTITY_DIR%" >nul 2>&1
+if not defined CODEX_PLUS_PLUS_IDENTITY exit /b 1
+set "CODEX_PLUS_PLUS_STARTED="
+for /f "tokens=1" %%A in ("%CODEX_PLUS_PLUS_IDENTITY%") do set "CODEX_PLUS_PLUS_PID=%%A"
+for /f "tokens=2" %%A in ("%CODEX_PLUS_PLUS_IDENTITY%") do set "CODEX_PLUS_PLUS_STARTED=%%A"
+if not defined CODEX_PLUS_PLUS_STARTED exit /b 1
+goto codex_plus_plus_retry
 "@
+$cmdContent = $cmdContent.Replace("`r`n", "`n")
 foreach ($lockPath in $installLockPaths) {
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $lockPath) | Out-Null
 }
@@ -537,6 +560,7 @@ if (`$env:CODEX_PLUS_PLUS_PARENT_IDENTITY -ne '1') {
     if (`$env:CODEX_PLUS_PLUS_FINISH_ONLY -eq '1') { exit 0 }
 }
 if (`$env:CODEX_PLUS_PLUS_PARENT_IDENTITY -eq '1') {
+    `$ErrorActionPreference = 'Stop'
     Add-Type -TypeDefinition @'
 using System;
 using System.Diagnostics;
