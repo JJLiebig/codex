@@ -21,6 +21,7 @@ use crate::tools::context::ToolInvocation;
 use crate::tools::context::ToolOutput;
 use crate::tools::context::ToolPayload;
 use crate::tools::context::boxed_tool_output;
+use crate::tools::context::mcp_output_mode;
 use crate::tools::flat_tool_name;
 use crate::tools::hook_names::HookToolName;
 use crate::tools::lifecycle::notify_tool_start;
@@ -278,7 +279,7 @@ impl McpHandler {
                     .get(call.server_name()),
             )
         });
-        notify_tool_start(&invocation, mcp_tool.as_ref()).await;
+        let conversation_history = notify_tool_start(&invocation, mcp_tool.as_ref()).await;
 
         let originating_call = invocation.originating_call().await;
         let ToolInvocation {
@@ -368,6 +369,7 @@ impl McpHandler {
             originating_call,
             &self.definition.tool_info,
             prepared_mcp_call,
+            conversation_history,
             self.hook_tool_name(),
             tool_name,
             &source,
@@ -391,6 +393,7 @@ impl McpHandler {
         };
         Ok(boxed_tool_output(McpToolOutput {
             result,
+            output_mode: mcp_output_mode(&step_context.turn.config.features),
             tool_input,
             result_metadata_capture_allowed,
             result_capture,
@@ -469,7 +472,9 @@ impl CoreToolRuntime for McpHandler {
             .services
             .executed_tool_calls
             .record_accepted_result(&invocation.source, &invocation.call_id, result);
-        let evidence_mode = node_repl_review_evidence_mode(&invocation.step_context.turn);
+        let features = &invocation.step_context.turn.config.features;
+        let model_info = &invocation.step_context.settings.model_info;
+        let evidence_mode = node_repl_review_evidence_mode(features, model_info);
         let cell_id = match &invocation.source {
             ToolCallSource::CodeMode { cell_id, .. } => Some(cell_id.as_str()),
             ToolCallSource::Direct if evidence_mode == NodeReplReviewEvidenceMode::Multimodal => {
@@ -502,7 +507,7 @@ impl CoreToolRuntime for McpHandler {
                 if direct
                     && structured_content.is_some()
                     && output
-                        .as_function_call_output_payload()
+                        .as_function_call_output_payload(mcp_output_mode(features))
                         .content_items()
                         .is_none()
                 {
@@ -536,11 +541,7 @@ impl CoreToolRuntime for McpHandler {
                 .and_then(Value::as_bool)
                 == Some(true)
         };
-        let model_info = &invocation.step_context.settings.model_info;
-        let mode = ImagePreparationMode::for_model(
-            &invocation.step_context.turn.config.features,
-            model_info,
-        );
+        let mode = ImagePreparationMode::for_model(features, model_info);
         let mut captured_image_bytes = 0_usize;
         let mut items = content
             .iter()
@@ -608,7 +609,9 @@ impl CoreToolRuntime for McpHandler {
                         }
                         captured_image_bytes = next_image_bytes;
                         Some(UserInput::Image {
-                            image: codex_protocol::models::ImageReference::Inline { image_url },
+                            image: codex_protocol::models::ImageReference::Inline {
+                                image_url: Arc::from(image_url),
+                            },
                             detail,
                         })
                     }
@@ -949,6 +952,7 @@ mod tests {
             arguments: json!({ "path": "/tmp/notes.txt" }).to_string(),
         };
         let output = McpToolOutput {
+            output_mode: Default::default(),
             result: codex_protocol::mcp::CallToolResult {
                 content: vec![json!({
                     "type": "text",

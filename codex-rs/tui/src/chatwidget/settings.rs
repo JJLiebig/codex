@@ -294,8 +294,6 @@ impl ChatWidget {
         self.invalidate_connector_scope();
         self.plugin_account_generation = self.connector_scope_generation();
         self.pending_plugin_mentions_refresh = None;
-        self.pending_cloud_skills_refresh = None;
-        self.set_cloud_account_skills(Vec::new());
         self.on_plugin_mentions_loaded(Ok(None));
         self.plugins_cache = PluginsCacheState::Uninitialized;
         self.plugins_fetch_state = PluginListFetchState::default();
@@ -324,6 +322,7 @@ impl ChatWidget {
         self.permission_discovery = None;
         self.invalidate_plugin_inventory();
         self.clear_pending_rate_limit_reset_requests();
+        self.rate_limit_snapshots_by_limit_id.clear();
         self.clear_backend_banner();
         self.luna_reserve_notice_account_id = None;
         self.automatic_model_switch_state = backend_banners::AutomaticModelSwitchState::default();
@@ -372,8 +371,7 @@ impl ChatWidget {
         self.bottom_pane
             .set_connectors_enabled(self.connectors_enabled());
         self.refresh_connector_mentions(/*force_refresh*/ false);
-        self.bottom_pane
-            .set_token_activity_command_enabled(has_codex_backend_auth);
+        self.sync_usage_command_enabled();
         self.refresh_status_surfaces();
     }
 

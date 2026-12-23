@@ -457,10 +457,6 @@ fn restore_common(
     {
         first_error.get_or_insert(err);
     }
-    #[cfg(windows)]
-    if let Err(err) = windows_console::restore_input_mode() {
-        first_error.get_or_insert(err);
-    }
     let mut out = stdout().lock();
     if custom_terminal::STDOUT_CURSOR_STYLED.load(Ordering::Relaxed)
         && let Err(err) = crossterm::queue!(out, SetCursorStyle::DefaultUserShape)
@@ -527,6 +523,10 @@ pub(super) fn restore_after_exit_with_events(events: Option<&EventBroker>) -> Re
         TerminalHandoff::Restore,
     )
     .err();
+    #[cfg(windows)]
+    if let Err(err) = windows_console::restore_input_mode(/*handoff*/ None) {
+        first_error.get_or_insert(err);
+    }
     if let Err(err) = terminal_stderr::finish() {
         first_error.get_or_insert(err);
     }
@@ -1288,6 +1288,12 @@ impl Tui {
             }
             restore_keep_raw(TerminalHandoff::Restore)
         };
+        // Both screens share console input on Windows. Restore it once
+        // after the last screen transition, which can itself change the input mode.
+        #[cfg(windows)]
+        if let Err(err) = windows_console::restore_input_mode(Some(handoff)) {
+            tracing::warn!(%err, "failed to restore Windows console input");
+        }
         if let Err(err) = restore_result {
             tracing::warn!("failed to restore terminal modes before external program: {err}");
         }

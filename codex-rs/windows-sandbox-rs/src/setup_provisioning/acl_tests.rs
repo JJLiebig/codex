@@ -172,6 +172,7 @@ fn lock_sandbox_dir_blocks_inherited_write_for_runner_files() {
             otel: None,
             real_user,
             user_profile: None,
+            allow_profile_listing: false,
             mode: setup_mode,
             runtime: SetupRuntime::Legacy,
             refresh_only: false,

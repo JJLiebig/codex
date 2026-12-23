@@ -15,6 +15,7 @@ use codex_app_server_protocol::ThreadItemPayload;
 
 impl App {
     pub(super) fn disconnect_backend(&mut self, owner: BackendId) {
+        self.cloud_account_access_lost(owner);
         self.backend_registry.disconnect(owner);
         self.agents_overview
             .pending_pin_change
@@ -41,7 +42,7 @@ impl App {
         // Owned side channels survive navigation, even if the editor was dropped.
         for (id, channel) in &mut self.threads.thread_event_channels {
             if channel.backend_id == Some(owner) && self.threads.side_threads.contains_key(id) {
-                channel.history_may_be_incomplete = true;
+                channel.mark_history_gap();
                 self.thread_views
                     .retire_passive_subscription(owner.thread(*id));
             }

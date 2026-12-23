@@ -1,5 +1,6 @@
 use super::*;
 use crate::context::codex_plus_plus::BackgroundCompletion;
+use codex_protocol::openai_models::ModelInfo;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TurnStop {
@@ -83,7 +84,7 @@ pub(super) async fn record_cancelled_input(
         &turn_context.capture_current_model_info(),
         initial_input,
         pending_input,
-        PersistContext::Standard,
+        Recording::Live(PersistContext::Standard),
         completion_claim,
     )
     .await;
@@ -191,7 +192,7 @@ pub(super) async fn record_pending_injections(
     record_injections(sess, turn_context, model_info, injection_items).await;
 }
 
-pub(super) async fn record_claimed_completion(
+pub(in crate::session) async fn record_claimed_completion(
     sess: &Arc<Session>,
     turn_context: &Arc<TurnContext>,
     model_info: &ModelInfo,
@@ -248,7 +249,7 @@ pub(crate) async fn record_claimed_input(
         &turn_context.capture_current_model_info(),
         /*initial_input*/ None,
         input,
-        PersistContext::Standard,
+        Recording::Live(PersistContext::Standard),
         completion_claim,
     )
     .await?;

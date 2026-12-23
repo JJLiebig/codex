@@ -131,6 +131,9 @@ impl App {
             && !matches!(
                 &event,
                 AppEvent::RetryReconnect
+                    | AppEvent::CloudAccountAccessLost { .. }
+                    | AppEvent::CloudAccountLoginChecked { .. }
+                    | AppEvent::CloudAccountSkillsLoaded { .. }
                     | AppEvent::ExitFromReconnect
                     | AppEvent::OpenDaemonMenu
                     | AppEvent::OpenWarnings
@@ -1316,10 +1319,17 @@ impl App {
                     && self.conversation_focus_available(tui)
                 {
                     let size = tui.prepare_draw_size()?;
-                    if side_pane::layout(self, tui, size.into()).is_some_and(|panes| panes.passive_thread == peer) {
+                    if let Some(panes) = side_pane::layout(self, tui, size.into()).filter(|panes| panes.passive_thread == peer) {
                         if let Some(cursor) = draft_cursor {
                             // The editor can reflow during the slide. Keep the original text position.
                             self.chat_widget.set_composer_cursor(cursor);
+                        } else if panes.focused == area && self.transcript_view.press_uses_painted_rows(press, /*focusing*/ true) {
+                            if press.modifiers.is_empty() && self.transcript_view.disclosure_hover_area((press.column, press.row).into()).is_some() {
+                                self.sync_owned_transcript(area.width);
+                            }
+                            if self.handle_passive_transcript_event(tui, app_server, thread_id, &TuiEvent::Mouse(press)) {
+                                return Ok(AppRunControl::Continue);
+                            }
                         }
                         self.refresh_owned_transcript(tui)?;
                         if draft_cursor.is_some() {
@@ -1329,7 +1339,15 @@ impl App {
                         } else if !self.conversation_frame.side_pane().is_some_and(|panes| panes.focused == area) {
                             return Ok(AppRunControl::Continue);
                         }
-                        self.handle_owned_transcript_event(tui, app_server, &TuiEvent::Mouse(press))?;
+                        // Document clicks finish in the original pane. If restoring the composer
+                        // moved a file under a plain press, the press can still start a selection.
+                        if self.transcript_view.has_document_link_at((press.column, press.row).into()) {
+                            let current = self.thread_views.current_mut();
+                            current.transcript_view.handle_selection_mouse(press, &current.transcript_cells, /*patch_approval*/ None);
+                            tui.frame_requester().schedule_frame();
+                        } else {
+                            self.handle_owned_transcript_event(tui, app_server, &TuiEvent::Mouse(press))?;
+                        }
                     }
                 }
             }
@@ -1512,10 +1530,14 @@ impl App {
                 self.chat_widget.on_images_prepared(id);
             }
             AppEvent::CodexOp(AppCommand::ListSkills { .. }) if self.active_thread_id().is_none() => {}
-            AppEvent::CodexOp(AppCommand::ListSkills { .. })
+            AppEvent::CodexOp(AppCommand::ListSkills { force_reload, .. })
                 if app_server.thread_params_mode() == crate::ThreadParamsMode::Cloud =>
             {
-                self.refresh_cloud_account_skills(app_server);
+                if force_reload {
+                    self.refresh_cloud_account_skills(app_server);
+                } else {
+                    self.preload_cloud_account_skills(app_server);
+                }
             }
             AppEvent::CodexOp(AppCommand::ListSkills { cwd, force_reload: true })
                 if self.awaiting_side_replay(tui)
@@ -1765,6 +1787,15 @@ impl App {
             AppEvent::SidebarDiffLoaded { request, text } => {
                 self.finish_sidebar_diff(tui, app_server.backend_id(), request, text).await;
             }
+            AppEvent::OpenOrganizationAnnouncement { body } => {
+                tui.enter_alt_screen()?;
+                self.overlay = Some(Overlay::new_static_with_lines(
+                    body.lines().map(|line| ratatui::text::Line::from(line.to_owned())).collect(),
+                    "Organization announcement".to_string(),
+                    self.keymap.pager.clone(),
+                ));
+                tui.frame_requester().schedule_frame();
+            }
             AppEvent::DiffResult { thread_id, cwd, text } => {
                 if thread_id != self.chat_widget.thread_id() || &cwd != self.chat_widget.session_cwd() {
                     return Ok(AppRunControl::Continue);
@@ -1806,10 +1837,11 @@ impl App {
                         elicitation_target: None,
                     });
             }
-            AppEvent::AccountEmailLoaded { request_id, email, workspace, plan_type } => {
+            AppEvent::AccountEmailLoaded { request_id, email, workspace, plan_type, chatgpt_identity } => {
                 if let Some(request) = self.account_email_request_id.take_if(|r| r.id == request_id)
                     && request.backend_id == app_server.backend_id()
                 {
+                    app_server.chatgpt_identity = chatgpt_identity;
                     let selected = self.thread_views.current_key();
                     for (key, widget) in self.displayed_backend_editors(request.backend_id) {
                         if widget.quota_provider_id() == request.provider_id
@@ -2269,21 +2301,14 @@ impl App {
                     }
                 }
             }
+            AppEvent::CloudAccountLoginChecked { backend, check_id, current } => {
+                self.finish_cloud_login_check(backend, check_id, current);
+            }
+            AppEvent::CloudAccountAccessLost { backend } => {
+                self.cloud_account_access_lost(backend);
+            }
             AppEvent::CloudAccountSkillsLoaded { backend, request_id, result } => {
-                if app_server.thread_params_mode() == crate::ThreadParamsMode::Cloud
-                    && backend == app_server.backend_id()
-                    && self.chat_widget.pending_cloud_skills_refresh == Some(request_id)
-                {
-                    self.chat_widget.pending_cloud_skills_refresh = None;
-                    match result {
-                        Ok(Some(skills)) => self.chat_widget.set_cloud_account_skills(skills),
-                        Ok(None) => {}
-                        Err(error) => {
-                            self.chat_widget.set_cloud_account_skills(Vec::new());
-                            tracing::warn!("{error}");
-                        }
-                    }
-                }
+                self.finish_cloud_account_skills(backend, request_id, result);
             }
             AppEvent::SkillsListLoaded { result, .. } => {
                 self.handle_skills_list_result(
@@ -2807,11 +2832,15 @@ impl App {
                             if app_server.thread_params_mode() == crate::ThreadParamsMode::Cloud =>
                         {
                             // ICE must start before Cloud can join the existing media call.
-                            owner.accept_realtime_call(call.answer_sdp);
+                            owner.accept_realtime_call(
+                                call.answer_sdp,
+                            );
                             let registration = owner.begin_cloud_realtime_attachment();
                             let mut server = app_server.request_view();
                             self.dispatch_cloud_voice_request(async move {
-                                let start = server.thread_realtime_start(thread_id, call.call_id, call.voice_session_id);
+                                let start = server.thread_realtime_start(
+                                    thread_id, call.call_id, call.voice_session_id,
+                                );
                                 let result = futures::future::Abortable::new(start, registration)
                                     .await
                                     .ok()?;
@@ -2821,9 +2850,13 @@ impl App {
                             Ok(())
                         }
                         Ok(call) => {
-                            owner.accept_realtime_call(call.answer_sdp);
+                            owner.accept_realtime_call(
+                                call.answer_sdp,
+                            );
                             app_server
-                                .thread_realtime_start(thread_id, call.call_id, call.voice_session_id)
+                                .thread_realtime_start(
+                                    thread_id, call.call_id, call.voice_session_id,
+                                )
                                 .await
                         }
                         Err(error) => Err(error),
@@ -3120,20 +3153,25 @@ impl App {
             AppEvent::ApplyPermissionShortcut { thread_id, selection } => {
                 self.apply_permission_shortcut(app_server, thread_id, selection).await;
             }
-            AppEvent::OpenFeedback => self.chat_widget.open_feedback(app_server.thread_params_mode()),
+            AppEvent::OpenFeedback => {
+                let share = self.feedback_share_target(app_server).await;
+                self.chat_widget.open_feedback(app_server.thread_params_mode(), share);
+            }
             AppEvent::OpenFeedbackNote {
                 category,
                 consent,
+                share,
             } => {
                 self.thread_views.current_mut().chat_widget.open_feedback_note(
                     category,
                     consent,
+                    share,
                     self.feedback_audience,
                     !app_server.uses_remote_workspace(),
                 );
             }
-            AppEvent::OpenFeedbackConsent { category } => {
-                self.chat_widget.open_feedback_consent(category, app_server.thread_params_mode());
+            AppEvent::OpenFeedbackConsent { category, share } => {
+                self.chat_widget.open_feedback_consent(share, category, app_server.thread_params_mode());
             }
             AppEvent::SubmitFeedback {
                 category,
@@ -4155,10 +4193,12 @@ impl App {
                     }
                 }
             }
-            AppEvent::OpenSidebarDocument { backend_id, source, link } => {
+            AppEvent::OpenSidebarDocument { fallback_for, backend_id, source, focused_thread, link } => {
                 if app_server.backend_id() == backend_id
-                    && self.current_displayed_thread_id() == Some(source)
-                    && self.document_preview_available(tui, app_server)
+                    && fallback_for.is_none_or(|id| self.sidebar()
+                        .and_then(|pane| pane.desktop_click.as_ref())
+                        .is_some_and(|task| task.abort_handle().id() == id))
+                    && self.document_request_is_current(tui, app_server, focused_thread, source)
                 {
                     Box::pin(self.open_document(tui, app_server, source, link)).await?;
                 }
@@ -4174,7 +4214,7 @@ impl App {
                 pending.push_back(document);
                 tui.frame_requester().schedule_frame();
             }
-            AppEvent::SidebarDocumentResolved { backend_id, parent, source, request, original_path, path, location, } => {
+            AppEvent::SidebarDocumentResolved { backend_id, parent, source, focused_thread, request, original_path, path, location, } => {
                 let requested = self.threads.sidebars.get_mut(&Some(parent))
                     .and_then(|pane| pane.focus_document_request.take_if(|id| *id == request))
                     .is_some();
@@ -4187,11 +4227,14 @@ impl App {
                 {
                     // Late opens can add their tabs without taking back the user's focus.
                     let focus = requested
-                        && self.current_displayed_thread_id() == Some(source)
-                        && self.document_preview_available(tui, app_server);
+                        && self.document_request_is_current(tui, app_server, focused_thread, source);
                     match path {
                         Ok(path) => Box::pin(self.open_resolved_document(tui, app_server, source, original_path, path, location, focus)).await?,
-                        Err(error) if focus => self.chat_widget.add_error_message(format!("Could not open {original_path}: {error}")),
+                        Err(error) if focus => {
+                            if let Some(view) = self.view_for_thread_mut(source) {
+                                view.chat_widget.add_error_message(format!("Could not open {original_path}: {error}"));
+                            }
+                        }
                         Err(_) => {}
                     }
                 }

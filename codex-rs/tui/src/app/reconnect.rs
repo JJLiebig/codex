@@ -470,8 +470,7 @@ impl App {
         app_server: &AppServerSession,
         search_dir: PathBuf,
     ) {
-        self.chat_widget.pending_cloud_skills_refresh = None;
-        self.chat_widget.set_cloud_account_skills(Vec::new());
+        self.bind_cloud_account_skills(app_server.backend_id());
         self.chat_widget.snapshot_local_images = self.app_server_target.uses_remote_workspace();
         self.chat_widget.thread_params_mode = app_server.thread_params_mode();
         self.chat_widget.app_server_path_convention = app_server.path_convention();
@@ -588,6 +587,7 @@ impl App {
         self.retain_unconfirmed_dot_sends();
         self.backtrack.revert_queued = false;
         for (parent, pane) in &mut self.threads.sidebars {
+            pane.desktop_click = None;
             pane.focus_document_request = None;
             pane.agents.pending_link = None;
             if let Some(tab) = pane.diff_tab() {

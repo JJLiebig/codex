@@ -233,6 +233,9 @@ mod guardian_async_elastic;
 #[path = "scenarios_guardian_sender_context.rs"]
 mod guardian_sender_context;
 
+#[path = "scenarios_guardian_shadow.rs"]
+mod guardian_shadow;
+
 #[path = "scenarios_guardian_direct_review.rs"]
 pub(super) mod guardian_direct_review;
 
@@ -924,6 +927,199 @@ async fn hook_failure_blocks_completion_until_recovery() -> Result<()> {
             &ContextSnapshotOptions::default().rewrite_known_segments(),
         )
     );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn persistent_cost_budget_includes_native_workers_and_renews() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    let server = start_mock_server().await;
+    let test = super::current_time_reminder::with_sleep_clock(test_codex())
+        .with_config(|config| {
+            configure_scenario_catalog(config);
+            config
+                .features
+                .enable(Feature::Collab)
+                .expect("enable agents");
+            config
+                .features
+                .enable(Feature::MultiAgentV2)
+                .expect("enable native V2");
+            config.model_reasoning_effort = None;
+            let model = config
+                .model_catalog
+                .as_mut()
+                .expect("catalog")
+                .models
+                .iter_mut()
+                .find(|model| Some(&model.slug) == config.model.as_ref())
+                .expect("test model");
+            model.default_reasoning_level = Some(ReasoningEffort::Persistent);
+            model.tool_mode = Some(ToolMode::Direct);
+            let messages = model.model_messages.get_or_insert_default();
+            messages.persistent_instructions = Some("Check the balance.".into());
+            messages.persistent_cost_budget = Some(
+                serde_json::from_value(json!({
+                    "initial_budget": 100_000,
+                    "cost_per_second": 0.5,
+                    "cost_per_prefill_token": 0.1,
+                    "cost_per_decode_token": 0.2,
+                    "refresh_interval_seconds": 43_200,
+                }))
+                .expect("cost budget"),
+            );
+        })
+        .build_with_auto_env(&server)
+        .await?;
+    let mut root = ev_completed_with_tokens("root", /*total_tokens*/ 1_010);
+    root["response"]["usage"]["input_tokens"] = json!(1_000);
+    root["response"]["usage"]["output_tokens"] = json!(10);
+    let mut worker = ev_completed_with_tokens("worker", /*total_tokens*/ 90);
+    worker["response"]["usage"]["input_tokens"] = json!(40);
+    worker["response"]["usage"]["output_tokens"] = json!(50);
+    let mut check = ev_completed_with_tokens("check", /*total_tokens*/ 100);
+    check["response"]["usage"]["input_tokens_details"] = json!({"cached_tokens": 25});
+    let sleep = |id: &str, seconds: u64, usage| {
+        let args = json!({"duration_ms": seconds * 1000});
+        sse(vec![
+            ev_function_call_with_namespace(id, "clock", "sleep", &args.to_string()),
+            usage,
+        ])
+    };
+    let requests = mount_sse_sequence(
+        &server,
+        vec![
+            sleep("root", /*seconds*/ 60, root),
+            sse(vec![
+                ev_function_call_with_namespace(
+                    "spawn",
+                    "collaboration",
+                    "spawn_agent",
+                    r#"{"task_name":"worker","fork_turns":"none","message":"Check the report."}"#,
+                ),
+                ev_function_call_with_namespace("wait", "collaboration", "wait_agent", "{}"),
+                ev_completed("spawn"),
+            ]),
+            sleep("worker", /*seconds*/ 60, worker),
+            sse(vec![ev_assistant_message("report", "Done."), check]),
+            sleep("renew", 43_200 - 120, ev_completed("renew")),
+            sse(vec![ev_completed("done")]),
+            sse(vec![ev_completed("late")]),
+        ],
+    )
+    .await;
+    let mut children = test.thread_manager.subscribe_thread_created();
+    test.submit_text_turn(
+        "Wait a minute, delegate the report check, then wait until twelve hours have elapsed.",
+    )
+    .await?;
+    // A delayed assignment from an older root turn must not pick up the latest balance.
+    let worker_id = children.recv().await?;
+    let worker = test.thread_manager.get_thread(worker_id).await?;
+    wait_for_event(&worker, |event| matches!(event, EventMsg::TurnComplete(_))).await;
+    let late = TurnInputRequest::user_input(vec![text("Finish the earlier task.")]).on_start(
+        codex_core::TurnStartOptions {
+            parent_turn_id: Some("previous-parent".into()),
+            root_turn_id: Some("previous-root".into()),
+            ..Default::default()
+        },
+    );
+    worker.start_or_steer_turn(late).await?;
+    wait_for_event(&worker, |event| matches!(event, EventMsg::TurnComplete(_))).await;
+    let mut requests = requests.requests();
+    let root_id = test.session_configured.thread_id.to_string();
+    requests
+        .sort_by_key(|request| request.header("thread-id").as_deref() != Some(root_id.as_str()));
+    // Two minutes cost 60 for time, 12 for 60 decoded tokens and 7.5 for 75 uncached input tokens.
+    insta::assert_snapshot!(context_snapshot::format_request_history_snapshot(
+        "Root and worker share one balance and each gets a free opening prompt. The root renews after twelve hours.",
+        &requests,
+        &ContextSnapshotOptions::default().rewrite_known_segments(),
+    ), @r#"
+    Scenario: Root and worker share one balance and each gets a free opening prompt. The root renews after twelve hours.
+
+    ## Window 1
+    -- request 1 (turn) --
+    00:message/developer:
+        <MODEL_INSTRUCTIONS>
+    01:message/developer[3]:
+        [01] <PERMISSIONS_INSTRUCTIONS>
+        [02] <persistent_mode>
+            Check the balance.
+            </persistent_mode>
+        [03] <tools>
+            Deferred tool namespaces:
+            - message_user: Ask the user questions.
+            </tools>
+    02:message/developer:
+        <MULTI_AGENT_ROLE>
+    03:message/developer:
+        <MULTI_AGENT_MODE>
+    04:message/user:
+        Wait a minute, delegate the report check, then wait until twelve hours have elapsed.
+    05:message/developer[2]:
+        [01] <current_time_reminder>It is 2026-06-17 17:34:15 UTC.</current_time_reminder>
+        [02] <budget_reminder>100000.000 cost units remaining in budget.</budget_reminder>
+    -- request 2 (turn) --
+    06:function_call/clock.sleep:{"duration_ms":60000}
+    07:function_call_output:Wall time: <DURATION> seconds
+        Sleep completed.
+    08:message/developer[2]:
+        [01] <current_time_reminder>It is 2026-06-17 17:35:15 UTC.</current_time_reminder>
+        [02] <budget_reminder>99968.000 cost units remaining in budget.</budget_reminder>
+    -- request 3 (turn) --
+    09:function_call/collaboration.spawn_agent:{"fork_turns":"none","message":"Check the report.","task_name":"worker"}
+    10:function_call/collaboration.wait_agent:{}
+    11:function_call_output:{"task_name":"/root/worker"}
+    12:function_call_output:{"message":"Wait completed.","timed_out":false}
+    13:agent_message
+    14:message/developer[2]:
+        [01] <current_time_reminder>It is 2026-06-17 17:36:15 UTC.</current_time_reminder>
+        [02] <budget_reminder>99920.500 cost units remaining in budget.</budget_reminder>
+    -- request 4 (turn) --
+    15:function_call/clock.sleep:{"duration_ms":43080000}
+    16:function_call_output:Wall time: <DURATION> seconds
+        Sleep completed.
+    17:message/developer[2]:
+        [01] <current_time_reminder>It is 2026-06-18 05:34:15 UTC.</current_time_reminder>
+        [02] <budget_reminder>100000.000 cost units remaining in budget.</budget_reminder>
+
+    ## Window 2 (after request 4: input diverged at item 02, settings changed (tools))
+    -- request 5 (turn) --
+    00:message/developer:
+        <MODEL_INSTRUCTIONS>
+    01:message/developer[3]:
+        [01] <PERMISSIONS_INSTRUCTIONS>
+        [02] <persistent_mode>
+            Check the balance.
+            </persistent_mode>
+        [03] <tools>
+            Deferred tool namespaces:
+            - message_user: Ask the user questions.
+            </tools>
+    02:message/developer:
+        <MULTI_AGENT_ROLE>
+    03:message/developer:
+        <MULTI_AGENT_MODE>
+    04:agent_message
+    05:message/developer[2]:
+        [01] <current_time_reminder>It is 2026-06-17 17:35:15 UTC.</current_time_reminder>
+        [02] <budget_reminder>99968.000 cost units remaining in budget.</budget_reminder>
+    -- request 6 (turn) --
+    06:function_call/clock.sleep:{"duration_ms":60000}
+    07:function_call_output:Wall time: <DURATION> seconds
+        Sleep completed.
+    08:message/developer[2]:
+        [01] <current_time_reminder>It is 2026-06-17 17:36:15 UTC.</current_time_reminder>
+        [02] <budget_reminder>99928.000 cost units remaining in budget.</budget_reminder>
+    -- request 7 (turn) --
+    09:message/assistant:
+        Done.
+    10:message/user:
+        Finish the earlier task.
+    11:message/developer:
+        <current_time_reminder>It is 2026-06-18 05:34:15 UTC.</current_time_reminder>
+    "#);
     Ok(())
 }
 
@@ -1817,7 +2013,7 @@ async fn astra_kickoff_with_skills_plugins_and_remote_compaction() -> Result<()>
             text("Check the final kickoff brief and attached sketch with $final-check and $calendar:agenda."),
             UserInput::Image {
                 image: ImageReference::Inline {
-                    image_url: format!("data:image/png;base64,{ONE_PIXEL_PNG_BASE64}"),
+                    image_url: Arc::from(format!("data:image/png;base64,{ONE_PIXEL_PNG_BASE64}")),
                 },
                 detail: None,
             },
@@ -5138,6 +5334,7 @@ async fn astra_async_compaction_keeps_work_added_after_its_snapshot(
                         item,
                         annotations: codex_protocol::turn_input::ResponseItemAnnotations {
                             retain: true,
+                            kind: None,
                         },
                     },
                 )
@@ -5632,6 +5829,53 @@ async fn astra_async_compaction_preserves_exec_catalog(change: ExecCatalogRefres
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn async_compaction_does_not_summarize_twice_for_oversized_input() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    let server = start_mock_server().await;
+    let requests = mount_sse_sequence(
+        &server,
+        vec![
+            sse(vec![
+                ev_assistant_message("seed", "seed"),
+                ev_completed_with_tokens("seed", /*total_tokens*/ 2_000),
+            ]),
+            sse(vec![compaction_output("ASYNC"), ev_completed("background")]),
+            sse(vec![
+                ev_assistant_message("answer", "Finished."),
+                ev_completed_with_tokens("answer", /*total_tokens*/ 100),
+            ]),
+        ],
+    )
+    .await;
+    let (_config_server, test) = async_compaction_test(
+        test_codex(),
+        &server.uri(),
+        vec![],
+        test_env().await?,
+        |config| {
+            config.async_compaction_threshold_percent = 1;
+            config.model_auto_compact_token_limit = Some(30_000);
+        },
+    )
+    .await?;
+    test.submit_text_turn("first").await?;
+    test.codex.wait_for_background_compaction_for_test().await;
+    // 40k tokens exceed the soft threshold even with no history.
+    let follow_up = "follow up ".repeat(16_000);
+    test.submit_text_turn(&follow_up).await?;
+    let requests = requests.requests();
+    assert_eq!(requests.len(), 3);
+    assert!(
+        requests[2]
+            .input()
+            .iter()
+            .any(|item| item["encrypted_content"] == "ASYNC")
+    );
+    assert!(requests[2].message_input_texts("user").contains(&follow_up));
+    Ok(())
+}
+
 #[derive(PartialEq)]
 enum PendingCompactionOutcome {
     Absent,
@@ -5641,6 +5885,7 @@ enum PendingCompactionOutcome {
     Failure,
     ReadyFailure,
     Interrupted,
+    InterruptedBeforeInput,
 }
 
 #[test_case::test_case(PendingCompactionOutcome::Success, CompactionTrigger::Auto; "auto uses pending result")]
@@ -5648,6 +5893,7 @@ enum PendingCompactionOutcome {
 #[test_case::test_case(PendingCompactionOutcome::ReadyFailure, CompactionTrigger::Auto; "auto falls back after failure before checkpoint")]
 #[test_case::test_case(PendingCompactionOutcome::StaleSuccess, CompactionTrigger::Auto; "auto falls back after account changes")]
 #[test_case::test_case(PendingCompactionOutcome::Interrupted, CompactionTrigger::Auto; "auto can be interrupted")]
+#[test_case::test_case(PendingCompactionOutcome::InterruptedBeforeInput, CompactionTrigger::Auto; "interrupt before sampling preserves prompt")]
 #[test_case::test_case(PendingCompactionOutcome::Absent, CompactionTrigger::Manual; "manual without background")]
 #[test_case::test_case(PendingCompactionOutcome::Success, CompactionTrigger::Manual; "manual uses pending result")]
 #[test_case::test_case(PendingCompactionOutcome::Failure, CompactionTrigger::Manual; "manual falls back after failure")]
@@ -5670,6 +5916,7 @@ async fn async_compaction_reuses_pending_work(
     };
     let retained_output = format!("LATE_OUTPUT {}", "x ".repeat(12_000));
     let manual = matches!(trigger, CompactionTrigger::Manual);
+    let before_input = outcome == PendingCompactionOutcome::InterruptedBeforeInput;
     let has_background = outcome != PendingCompactionOutcome::Absent;
     let seed_tokens = if over_budget {
         2_000
@@ -5712,7 +5959,7 @@ async fn async_compaction_reuses_pending_work(
             ),
         )]);
     }
-    if !manual {
+    if !manual && !before_input {
         responses.push(immediate(response(
             "second",
             ev_function_call_with_namespace("team", "collaboration", "list_agents", "{}"),
@@ -5794,7 +6041,7 @@ async fn async_compaction_reuses_pending_work(
         builder = builder.with_extensions(Arc::new(extensions.build()));
     }
     let env = test_env().await?;
-    let (_config_server, test) = async_compaction_test(
+    let (config_server, test) = async_compaction_test(
         builder,
         streaming.uri(),
         if over_budget {
@@ -5815,6 +6062,9 @@ async fn async_compaction_reuses_pending_work(
             if over_budget {
                 config.async_compaction_threshold_percent = 1;
                 config.model_auto_compact_token_limit = Some(5_000);
+            } else if before_input {
+                // Only the two tokens of "newer" bring the turn to the limit.
+                config.model_auto_compact_token_limit = Some(seed_tokens + 2);
             }
         },
     )
@@ -5844,7 +6094,7 @@ async fn async_compaction_reuses_pending_work(
         test.codex.start_or_steer_turn(TurnInputRequest::new(TurnInput::AnnotatedResponseItem(
             codex_protocol::turn_input::AnnotatedResponseItem {
                 item: serde_json::from_value(json!({"type": "function_call_output", "name": "send_message_to_thread", "namespace": "codex_app", "output": retained_output}))?,
-                annotations: codex_protocol::turn_input::ResponseItemAnnotations { retain: true },
+                annotations: codex_protocol::turn_input::ResponseItemAnnotations { retain: true, kind: None },
             },
         ))).await?;
     } else {
@@ -5857,10 +6107,18 @@ async fn async_compaction_reuses_pending_work(
             if matches!(event.item, TurnItem::ContextCompaction(_)))
     })
     .await;
+    let expected_requests = if manual || before_input { 2 } else { 3 };
     if has_background && outcome != PendingCompactionOutcome::ReadyFailure {
-        assert_eq!(streaming.requests().await.len(), if manual { 2 } else { 3 });
+        assert_eq!(streaming.requests().await.len(), expected_requests);
     }
-    if outcome == PendingCompactionOutcome::Interrupted {
+    if outcome == PendingCompactionOutcome::Interrupted || before_input {
+        if before_input {
+            let steer = TurnInputRequest::user_input(vec![text("pending steer")]);
+            assert!(matches!(
+                test.codex.start_or_steer_turn(steer).await?,
+                codex_core::TurnInputSubmission::Steered { .. }
+            ));
+        }
         test.codex.submit(Op::Interrupt).await?;
         wait_for_event(&test.codex, |event| {
             matches!(event, EventMsg::TurnAborted(_))
@@ -5871,8 +6129,21 @@ async fn async_compaction_reuses_pending_work(
             .send(())
             .expect("release unused result");
         completions.remove(1).await?;
-        test.codex.shutdown_and_wait().await?;
-        assert_eq!(streaming.requests().await.len(), if manual { 2 } else { 3 });
+        if before_input {
+            let response = mount_sse_once(&config_server, sse(vec![ev_completed("resumed")])).await;
+            let resumed = test_codex()
+                .with_model("gpt-6-astra")
+                .restart_with_auto_env(&config_server, &test)
+                .await?;
+            resumed.submit_text_turn("after restart").await?;
+            let messages = response.single_request().message_input_texts("user");
+            assert_eq!(messages.iter().filter(|text| *text == "newer").count(), 1);
+            // The client retries unacknowledged steers after the interrupt.
+            assert!(!messages.iter().any(|text| text == "pending steer"));
+        } else {
+            test.codex.shutdown_and_wait().await?;
+        }
+        assert_eq!(streaming.requests().await.len(), expected_requests);
         return Ok(());
     }
     if outcome == PendingCompactionOutcome::StaleSuccess {

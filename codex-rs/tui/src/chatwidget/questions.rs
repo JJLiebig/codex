@@ -143,7 +143,13 @@ impl ChatWidget {
             {
                 let history = queue.queued_user_message_history_records.remove(index);
                 if !answered {
-                    drafts.push(user_message_preview_text(&message, history.as_ref()));
+                    drafts.push(
+                        user_message_for_restore(
+                            message.into_user_message(),
+                            &history.unwrap_or(UserMessageHistoryRecord::UserMessageText),
+                        )
+                        .text,
+                    );
                 }
             }
         }
@@ -158,7 +164,13 @@ impl ChatWidget {
                 let history = queue.rejected_steer_history_records.remove(index);
                 queue.rejected_steer_sources.remove(index);
                 if !answered {
-                    drafts.push(user_message_preview_text(&message, history.as_ref()));
+                    drafts.push(
+                        user_message_for_restore(
+                            message,
+                            &history.unwrap_or(UserMessageHistoryRecord::UserMessageText),
+                        )
+                        .text,
+                    );
                 }
             }
         }

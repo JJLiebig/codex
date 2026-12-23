@@ -520,6 +520,24 @@ impl ChatWidget {
         &self.current_cwd
     }
 
+    /// The thread's single server-local environment. The server itself may be remote.
+    pub(crate) fn server_local_workspace(&self) -> Option<PathUri> {
+        self.default_environment_cwd
+            .as_ref()
+            .filter(|cwd| cwd.is_server_local)?
+            .path
+            .to_inferred_path_uri()
+    }
+
+    pub(crate) fn has_preview_workspace(&self) -> bool {
+        self.server_local_workspace().is_some_and(|path| {
+            path.infer_path_convention().is_some_and(|style| {
+                style == codex_utils_path_uri::PathConvention::Posix
+                    || style == codex_utils_path_uri::PathConvention::native()
+            })
+        })
+    }
+
     pub(crate) fn session_workspace_roots(&self) -> &[PathUri] {
         &self.current_workspace_roots
     }

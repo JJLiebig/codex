@@ -35,6 +35,12 @@ impl ChatWidget {
         }
 
         self.transcript.active_cell.as_deref().and_then(|cell| {
+            if let Some(group) = cell
+                .as_any()
+                .downcast_ref::<crate::history_cell::ActiveMcpCalls>()
+            {
+                return group.compact_status(transient_status);
+            }
             (cell
                 .as_any()
                 .downcast_ref::<ExecCell>()

@@ -892,11 +892,10 @@ async fn model_default_saves_report_server_outcomes_and_target_server_profile() 
             /*strict_config*/ false,
             codex_config::CloudConfigBundleLoader::default(),
             codex_feedback::CodexFeedback::new(),
-            /*log_db*/ None,
-            /*state_db*/ None,
             Arc::new(codex_exec_server::EnvironmentManager::default_for_tests()),
             /*initial_account_id*/ None,
             Default::default(),
+            &mut codex_app_server_client::EmbeddedStorage::default(),
         )
         .await?;
         let mut server = AppServerSession::new(

@@ -4624,6 +4624,30 @@
             },
             "method": {
               "enum": [
+                "account/organizationMessages/dismiss"
+              ],
+              "title": "Account/organizationMessages/dismissRequestMethod",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/definitions/DismissOrganizationMessageParams"
+            }
+          },
+          "required": [
+            "id",
+            "method",
+            "params"
+          ],
+          "title": "Account/organizationMessages/dismissRequest",
+          "type": "object"
+        },
+        {
+          "properties": {
+            "id": {
+              "$ref": "#/definitions/RequestId"
+            },
+            "method": {
+              "enum": [
                 "account/sendAddCreditsNudgeEmail"
               ],
               "title": "Account/sendAddCreditsNudgeEmailRequestMethod",
@@ -6545,6 +6569,13 @@
             "null"
           ]
         },
+        "excludeOrigins": {
+          "description": "Return an empty `origins` map when only the configuration values are needed.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "includeLayers": {
           "type": "boolean"
         }
@@ -7567,6 +7598,28 @@
       ],
       "type": "string"
     },
+    "DismissOrganizationMessageParams": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "properties": {
+        "messageId": {
+          "type": "string"
+        },
+        "scopeId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "messageId",
+        "scopeId"
+      ],
+      "title": "DismissOrganizationMessageParams",
+      "type": "object"
+    },
+    "DismissOrganizationMessageResponse": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "title": "DismissOrganizationMessageResponse",
+      "type": "object"
+    },
     "DynamicToolCallOutputContentItem": {
       "oneOf": [
         {
@@ -7888,6 +7941,13 @@
     "ExperimentalFeatureListParams": {
       "$schema": "http://json-schema.org/draft-07/schema#",
       "properties": {
+        "compact": {
+          "description": "Return this page in `states` instead of `data`, keeping any display text.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "cursor": {
           "description": "Opaque pagination cursor returned by a previous call.",
           "type": [
@@ -7904,6 +7964,17 @@
             "null"
           ]
         },
+        "names": {
+          "description": "Restrict the catalog to these names before pagination. Unknown names are ignored.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ],
+          "uniqueItems": true
+        },
         "threadId": {
           "description": "Optional loaded thread id. Pass this when showing feature state for an existing thread so enablement is computed from that thread's refreshed config, including project-local config for the thread's cwd.",
           "type": [
@@ -7919,6 +7990,7 @@
       "$schema": "http://json-schema.org/draft-07/schema#",
       "properties": {
         "data": {
+          "description": "Full feature records, empty in compact mode.",
           "items": {
             "$ref": "#/definitions/ExperimentalFeature"
           },
@@ -7930,6 +8002,13 @@
             "string",
             "null"
           ]
+        },
+        "states": {
+          "description": "Compact rows in catalog order. Omitted for a regular or empty page.",
+          "items": {
+            "$ref": "#/definitions/ExperimentalFeatureState"
+          },
+          "type": "array"
         }
       },
       "required": [
@@ -7976,6 +8055,33 @@
           "type": "string"
         }
       ]
+    },
+    "ExperimentalFeatureState": {
+      "anyOf": [
+        {
+          "items": [
+            {
+              "type": "string"
+            },
+            {
+              "$ref": "#/definitions/ExperimentalFeatureStage"
+            },
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "boolean"
+            }
+          ],
+          "maxItems": 4,
+          "minItems": 4,
+          "type": "array"
+        },
+        {
+          "$ref": "#/definitions/ExperimentalFeature"
+        }
+      ],
+      "description": "`[name, stage, enabled, defaultEnabled]` when all display fields are null, otherwise the complete feature record."
     },
     "ExternalAgentConfigDetectParams": {
       "$schema": "http://json-schema.org/draft-07/schema#",
@@ -9499,6 +9605,15 @@
         }
       ]
     },
+    "FunctionCallOutputKind": {
+      "description": "How the sender classifies a tool output for display. This grants no authority.",
+      "enum": [
+        "toolResult",
+        "delegation",
+        "automation"
+      ],
+      "type": "string"
+    },
     "FuzzyFileSearchMatchType": {
       "enum": [
         "file",
@@ -9864,6 +9979,23 @@
         }
       ]
     },
+    "GatewayOrganizationMessageState": {
+      "properties": {
+        "dismissedMessageId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "scopeId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "scopeId"
+      ],
+      "type": "object"
+    },
     "GcpProviderId": {
       "enum": [
         "gcp"
@@ -10058,6 +10190,18 @@
         "featureEnabled": {
           "description": "Whether the workspace-message backend route is available for this client.",
           "type": "boolean"
+        },
+        "gateway": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/GatewayOrganizationMessageState"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Present only for enrolled gateway delivery; dismissal is local to CODEX_HOME."
         },
         "messages": {
           "description": "Active workspace messages returned by the backend.",
@@ -12795,6 +12939,38 @@
       ],
       "type": "string"
     },
+    "MessageFileEnvironment": {
+      "description": "Environment selected for resolving file links when an assistant message was written. These paths describe the originating computer and confer no access to its files.",
+      "properties": {
+        "cwd": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/LegacyAppPathString"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Working directory of the originating step, used to resolve relative links. Earlier messages may contain only workspace roots."
+        },
+        "environmentId": {
+          "type": "string"
+        },
+        "workspaceRoots": {
+          "description": "Absolute workspace roots in the originating computer's native path format.",
+          "items": {
+            "$ref": "#/definitions/LegacyAppPathString"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "environmentId",
+        "workspaceRoots"
+      ],
+      "type": "object"
+    },
     "MessagePhase": {
       "description": "Classifies assistant text as commentary, a partial answer, or a terminal answer.\n\nProviders do not emit this consistently, so callers must treat `None` as \"phase unknown\" and keep compatibility behavior for legacy models.",
       "oneOf": [
@@ -13983,6 +14159,15 @@
             {
               "type": "null"
             }
+          ]
+        },
+        "resource_attributes": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": [
+            "object",
+            "null"
           ]
         },
         "span_attributes": {
@@ -22455,6 +22640,18 @@
               ],
               "default": null
             },
+            "fileEnvironment": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/MessageFileEnvironment"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "File location captured with this message. Older history may lack this information."
+            },
             "id": {
               "type": "string"
             },
@@ -22524,6 +22721,21 @@
           "properties": {
             "id": {
               "type": "string"
+            },
+            "isSteer": {
+              "description": "A delivery to an active turn can be a prompt, but cannot open its summary.",
+              "type": "boolean"
+            },
+            "kind": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/FunctionCallOutputKind"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Sender-provided classification. Absent or null for unclassified outputs."
             },
             "name": {
               "type": "string"
@@ -28286,6 +28498,17 @@
     },
     "TurnToolOutput": {
       "properties": {
+        "kind": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/FunctionCallOutputKind"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Delegation and automation prompts require string output. Only an opening prompt can appear in a turn summary. Omit or pass null for legacy detection."
+        },
         "name": {
           "type": "string"
         },

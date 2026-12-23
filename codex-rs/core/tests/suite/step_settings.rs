@@ -377,7 +377,7 @@ async fn tool_result_history_keeps_originating_model_across_switch_and_replay() 
     let content_items = vec![
         DynamicToolCallOutputContentItem::InputText { text: text.clone() },
         DynamicToolCallOutputContentItem::InputImage {
-            image_url: data_url_from_bytes("image/png", &png.into_inner()),
+            image_url: Arc::from(data_url_from_bytes("image/png", &png.into_inner())),
         },
     ];
     let response = DynamicToolResponse {
@@ -1161,6 +1161,8 @@ async fn active_model_switch_updates_core_context_from_captured_settings(
                     (initial_model || destination_has_guidance).then(|| ModelTokenBudgetConfig {
                     enabled: false,
                     use_history_notes_extension: false,
+                    history_notes_tools_in_code_mode: false,
+                    history_notes_api_version: None,
                     reminder_threshold_tokens: if initial_model { 8_000 } else { 2_000 },
                     reminder_message_template: format!(
                         "Reminder for {slug}: {{n_remaining}} tokens remain."
@@ -3109,7 +3111,7 @@ impl ToolLifecycleContributor for SettingsEcho {
                 && input.tool_name.name == "extension_settings"
             {
                 *self.sampling_model.lock().expect("sampling model lock") =
-                    Some(input.sampling_model.to_owned());
+                    Some(input.sampling_model.slug.clone());
             }
         })
     }
