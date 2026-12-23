@@ -164,6 +164,8 @@ impl App {
                     self.chat_widget.hold_cloud_input();
                     self.ensure_thread_channel(id).mark_replay_only();
                     self.chat_widget.pause_unavailable_thread();
+                    self.chat_widget.pending_cloud_status =
+                        Some(PendingCloudStatus::RecoveryFailed);
                     self.chat_widget.add_error_message(error.to_string());
                 }
             }
@@ -218,8 +220,10 @@ impl App {
                 );
                 self.chat_widget.finish_mcp_startup_after_lag();
                 let owner = app_server_client.backend_id();
-                self.backend_registry.rex_links.backend_changed(owner);
                 self.note_backend_stream_gap(owner);
+                if owner == self.selected_backend_id() {
+                    self.chat_widget.request_redraw();
+                }
                 self.cancel_agents_overview_refresh(owner);
                 self.reset_agents_overview_discovery(owner);
                 let registry = &self.backend_registry;
@@ -301,7 +305,11 @@ impl App {
                     {
                         return;
                     }
-                    channel.history_may_be_incomplete = !channel.recovered_cloud_history;
+                    if channel.recovered_cloud_history {
+                        channel.history_may_be_incomplete = false;
+                    } else {
+                        channel.mark_history_gap();
+                    }
                     let store = channel.store.clone();
                     self.drain_outgoing_thread_events(/*reattached*/ None).await;
                     self.chat_widget.review_recovered_question_answers();
@@ -387,22 +395,9 @@ impl App {
         app_server_client: &AppServerSession,
         mut notification: ServerNotification,
     ) {
-        if let ServerNotification::ThreadSettingsUpdated(settings) = &notification
-            && let Ok(id) = ThreadId::from_string(&settings.thread_id)
-        {
-            let owner = app_server_client.backend_id().thread(id);
-            self.backend_registry.rex_links.retire(|key| key == owner);
-        }
         if let ServerNotification::FsChanged(change) = &notification
             && let Ok(request) = uuid::Uuid::parse_str(&change.watch_id)
         {
-            if self
-                .backend_registry
-                .rex_links
-                .invalidate(request, &change.changed_paths)
-            {
-                self.chat_widget.request_redraw();
-            }
             for doc in self
                 .threads
                 .sidebars
@@ -568,6 +563,10 @@ impl App {
             && let Ok(thread_id) = ThreadId::from_string(&settings.thread_id)
         {
             let key = app_server_client.backend_id().thread(thread_id);
+            // Observe at receipt. Replaying queued settings may paint an older cwd.
+            if let Some(channel) = self.threads.thread_event_channels.get_mut(&thread_id) {
+                channel.observe_live_workspace(key.backend_id, &settings.thread_settings);
+            }
             self.update_retained_blank_settings(key, settings).await;
         }
         if startup_restored
@@ -608,9 +607,9 @@ impl App {
                     .threads
                     .pending_app_server_requests
                     .resolve_notification(&notification.thread_id, &notification.request_id)
-                    // A background permission prompt can be visible in the foreground.
-                    // Its overlay checks both the owning thread and the RPC ID.
-                    && (matches!(resolved.request, ResolvedAppServerRequest::PermissionsApproval { .. })
+                    // A parent can display a subagent's permission or sign-in prompt.
+                    // These views also check the owning thread before dismissing.
+                    && (matches!(resolved.request, ResolvedAppServerRequest::PermissionsApproval { .. } | ResolvedAppServerRequest::AppSignIn { .. })
                         || self.chat_widget.thread_id().map(|id| id.to_string()) == Some(resolved.thread_id))
                 {
                     self.chat_widget
@@ -812,7 +811,10 @@ impl App {
                                 .get_mut(&app_server_client.backend_id().thread(thread_id)),
                         )
                     {
-                        if input
+                        if app_server_client.thread_params_mode() == crate::ThreadParamsMode::Cloud
+                        {
+                            input.reconcile_confirmed_messages(std::slice::from_ref(client_id));
+                        } else if input
                             .pending_steers
                             .front()
                             .is_some_and(|pending| pending.client_id == *client_id)

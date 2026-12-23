@@ -820,6 +820,25 @@ impl ModelClient {
         self
     }
 
+    fn request_access_programs(
+        &self,
+        prompt: &Prompt,
+        setup: &CurrentClientSetup,
+    ) -> Result<Option<codex_api::AccessPrograms>> {
+        if let Some(saved) = &prompt.saved_program
+            && setup.auth_owner.as_ref() != Some(saved.validate()?)
+        {
+            return Err(CodexErr::TurnAborted);
+        }
+        let programs = cyber_access_program::for_auth(
+            setup.auth.as_ref(),
+            prompt.cyber_access_program,
+            self.api_key_cyber_access_programs,
+        )?;
+        self.validate_required_cyber_access_program(programs)?;
+        Ok(programs)
+    }
+
     pub(crate) fn validate_required_cyber_access_program(
         &self,
         programs: Option<codex_api::AccessPrograms>,
@@ -2425,13 +2444,7 @@ impl ResponsesHttpExecutor<'_> {
                     .extra_headers
                     .insert(X_CODEX_ROUTING_HINT_HEADER, header_value);
             }
-            request.access_programs = cyber_access_program::for_auth(
-                client_setup.auth.as_ref(),
-                prompt.cyber_access_program,
-                self.client.api_key_cyber_access_programs,
-            )?;
-            self.client
-                .validate_required_cyber_access_program(request.access_programs)?;
+            request.access_programs = self.client.request_access_programs(prompt, &client_setup)?;
             let history_ids = inference_trace.stripped_output_ids(&request.input);
             self.client
                 .prepare_response_items_for_request(&mut request.input);
@@ -2656,13 +2669,7 @@ impl ModelClientSession {
             if is_guardian_reviewer(&responses_headers) {
                 request.service_tier = None;
             }
-            request.access_programs = cyber_access_program::for_auth(
-                client_setup.auth.as_ref(),
-                prompt.cyber_access_program,
-                self.client.api_key_cyber_access_programs,
-            )?;
-            self.client
-                .validate_required_cyber_access_program(request.access_programs)?;
+            request.access_programs = self.client.request_access_programs(prompt, &client_setup)?;
             let mut websocket_metadata = responses_metadata.clone();
             websocket_metadata.routing_hint = self.client.build_routing_hint_header(
                 client_setup.auth.as_ref(),
@@ -3491,7 +3498,6 @@ where
             };
             let event = match event {
                 Ok(ResponseEvent::OutputItemDone(mut item)) => {
-                    provider.normalize_completed_output_item(&mut item);
                     // Assign IDs after interceptors, which may replace provider items.
                     // Reuse the added event's ID so tracing and the harness agree.
                     if item.id().is_none_or(|id| id.is_empty()) {
@@ -3508,6 +3514,7 @@ where
                     Ok(ResponseEvent::OutputItemDone(item))
                 }
                 Ok(ResponseEvent::Completed {
+                    interrupted,
                     response_id,
                     token_usage,
                     usage_metadata,
@@ -3533,6 +3540,7 @@ where
                     }
                     items_added = Vec::new();
                     Ok(ResponseEvent::Completed {
+                        interrupted,
                         response_id,
                         token_usage,
                         usage_metadata,

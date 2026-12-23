@@ -276,6 +276,10 @@ impl App {
                 &cwd,
                 crate::onboarding::DirectoryTrustOptions {
                     resumed_thread: resumed.as_ref(),
+                    defer_resume: (picker
+                        && same_backend
+                        && self.chat_widget.is_agent_turn_running())
+                    .then_some(id),
                     ..Default::default()
                 },
                 /*startup_draft*/ None,
@@ -325,6 +329,8 @@ impl App {
                 tui.frame_requester().schedule_frame();
                 return None;
             }
+            self.revalidate_cloud_account_skills(server).await;
+            self.preload_cloud_account_skills(server);
         }
         if !self.docked_task_opening(tui) {
             tui.defer_thread_switch_clear();

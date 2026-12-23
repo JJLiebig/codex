@@ -27,7 +27,7 @@ pub(crate) fn review(
         let request = Arc::new(ReviewAction::from(request));
         let turn = context.turn();
         let decision = codex_guardian_reviewer::ReviewRequest {
-            sampling_model: &context.model_info.slug,
+            model: Arc::clone(&context.model_info),
             turn_id: &turn.sub_id,
             host: ReviewRuntime {
                 attached_reviewer: None,
@@ -68,7 +68,6 @@ pub(crate) fn review(
                     turn.config.guardian_review_timeout,
                 )
             }),
-            model: turn.model_info(),
             telemetry: &session.services.session_telemetry,
             log_assessments: turn.config.otel.guardian_assessment_logging_enabled(),
             analytics: &session.services.analytics_events_client,

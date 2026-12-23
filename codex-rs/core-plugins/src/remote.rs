@@ -100,6 +100,7 @@ mod remote_installed_plugin_sync;
 mod search;
 
 pub use account_skills::AccountSkill;
+pub use account_skills::AccountSkillCatalog;
 pub use account_skills::fetch_cloud_account_skills;
 pub use account_skills::fetch_cloud_builtin_skill_files;
 pub use account_skills::is_cloud_skill_uri;
@@ -1362,7 +1363,7 @@ fn remove_remote_plugin_cache(
             )
         })?;
     let plugin_cache_root = store.plugin_base_root(&plugin_id);
-    store.uninstall(&plugin_id).map_err(|err| {
+    store.uninstall_remote(&plugin_id).map_err(|err| {
         format!(
             "failed to remove remote plugin cache entry {}: {err}",
             plugin_cache_root.display()

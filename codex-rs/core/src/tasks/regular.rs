@@ -15,8 +15,9 @@ use crate::session::session::Session;
 use crate::session::startup_prewarm::SessionStartupPrewarmResolution;
 use crate::session::turn::McpStartupRequirements;
 use crate::session::turn::TurnRunState;
-use crate::session::turn::run_hooks_and_record_input_entries;
 use crate::session::turn_context::TurnContext;
+use crate::session::turn_recording::Recording;
+use crate::session::turn_recording::run_hooks_and_record_input_entries;
 use crate::state::TaskKind;
 use codex_thread_store::PersistContext;
 use tracing::Instrument;
@@ -58,13 +59,7 @@ impl SessionTask for RegularTask {
         "session_task.turn"
     }
 
-    async fn run(
-        self: Arc<Self>,
-        sess: Arc<Session>,
-        ctx: Arc<TurnContext>,
-        input: Vec<TurnInput>,
-        cancellation_token: CancellationToken,
-    ) -> SessionTaskResult {
+    fn on_admitted(&self, ctx: &TurnContext) {
         if ctx
             .config
             .features
@@ -77,10 +72,16 @@ impl SessionTask for RegularTask {
         {
             ctx.turn_timing_state.enable_critical_path();
         }
-        // Regular turns emit `TurnStarted` inline so first-turn lifecycle does
-        // not wait on startup prewarm resolution.
+    }
+
+    async fn run(
+        self,
+        sess: Arc<Session>,
+        ctx: Arc<TurnContext>,
+        input: Vec<TurnInput>,
+        cancellation_token: CancellationToken,
+    ) -> SessionTaskResult {
         let prewarmed_client_session = async {
-            sess.emit_turn_started(&ctx, TaskKind::Regular).await;
             sess.start_deferred_mcp_reprojection();
             // Regular-start contributors run once, after the task is visible and interruptible.
             let preparation = sess
@@ -107,7 +108,7 @@ impl SessionTask for RegularTask {
                     &ctx.capture_current_model_info(),
                     Some(&input),
                     /*pending_input*/ &[],
-                    PersistContext::Standard,
+                    Recording::Live(PersistContext::Standard),
                 )
                 .await;
                 return Ok(None);
@@ -126,7 +127,7 @@ impl SessionTask for RegularTask {
                 &ctx.capture_current_model_info(),
                 Some(&input),
                 /*pending_input*/ &[],
-                PersistContext::Standard,
+                Recording::Live(PersistContext::Standard),
             )
             .await;
             return Err(error);
@@ -138,8 +139,8 @@ impl SessionTask for RegularTask {
 }
 
 impl RegularTask {
-    /// Runs model requests retaining explicit MCP requirements across steers.
-    pub(super) fn run_turns(
+    /// Runs model requests for a regular turn, retaining explicit MCP requirements across steers.
+    pub(super) fn sample(
         sess: Arc<Session>,
         ctx: Arc<TurnContext>,
         input: Vec<TurnInput>,

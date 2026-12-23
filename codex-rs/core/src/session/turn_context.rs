@@ -1222,10 +1222,14 @@ impl Session {
             use_model_token_budget_defaults,
             model_info,
         );
-        if per_turn_config
+        let persistent = per_turn_config
             .features
-            .persistent_execution_enabled(step_settings.reasoning_effort())
-        {
+            .persistent_execution_enabled(step_settings.reasoning_effort());
+        let cost_defaults = per_turn_config.current_time_reminder.is_none()
+            && per_turn_config.rollout_budget.is_none()
+            && !session_configuration.root_capabilities_restricted
+            && super::time_reminder::persistent_cost_budget(&step_settings).is_some();
+        if persistent || cost_defaults {
             super::time_reminder::apply_persistent_defaults(&mut per_turn_config);
         }
         per_turn_config.service_tier = step_settings.service_tier.clone();
@@ -1272,6 +1276,9 @@ impl Session {
             session_configuration.turn_extension_init.clone(),
         ));
         extension_data.insert(skills_snapshot);
+        if cost_defaults {
+            extension_data.insert(super::time_reminder::DefaultCostCadence);
+        }
         TurnContext {
             sub_id,
             history_sequence_at_start: 0,
@@ -1558,9 +1565,17 @@ impl Session {
                 snapshot: Arc::new(snapshot),
             })
         };
+        // Consecutive turns with unchanged metadata share a selection. A live switch
+        // creates a new selection even when returning to a previously used model.
+        let model_info = self
+            .services
+            .thread_extension_data
+            .get::<CatalogModel>()
+            .filter(|selected| **selected == model_info)
+            .unwrap_or_else(|| Arc::new(model_info));
         let step_settings = Arc::new(ResolvedStepSettings::new(
             Arc::clone(&session_configuration.step_settings),
-            Arc::new(model_info),
+            model_info,
             &self.features,
         ));
         let mut turn_context: TurnContext = self.make_turn_context(
@@ -1618,7 +1633,7 @@ impl Session {
         turn_context.prompt_cache_ttl = options.prompt_cache_ttl;
         turn_context.cyber_access_program =
             cyber_access_program::for_provider(&turn_context.config, options.cyber_access_program);
-        if let Some(program) = ContinuationCyberAccessProgram::capture(self, &turn_context) {
+        if let Some(program) = ContinuationCyberAccessProgram::capture(&turn_context) {
             turn_context.extension_data.insert(program);
         }
         if let Some(admission) = options.daybreak_admission {

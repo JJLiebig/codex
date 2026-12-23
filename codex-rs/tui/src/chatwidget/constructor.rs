@@ -306,7 +306,6 @@ impl ChatWidget {
             plugins_cache: PluginsCacheState::default(),
             plugin_account_generation: ConnectorScopeGeneration::default(),
             pending_plugin_mentions_refresh: None,
-            pending_cloud_skills_refresh: None,
             plugins_fetch_state: PluginListFetchState::default(),
             plugin_remote_sections_loading: false,
             plugin_remote_sections_loaded: false,
@@ -452,9 +451,7 @@ impl ChatWidget {
         widget
             .bottom_pane
             .set_connectors_enabled(widget.connectors_enabled());
-        widget
-            .bottom_pane
-            .set_token_activity_command_enabled(widget.has_codex_backend_auth);
+        widget.sync_usage_command_enabled();
         widget.refresh_status_surfaces();
 
         widget

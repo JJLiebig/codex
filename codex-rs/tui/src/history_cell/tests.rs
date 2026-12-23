@@ -26,6 +26,7 @@ use ratatui::layout::Rect;
 use serde_json::json;
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use codex_app_server_protocol::CommandExecutionSource as ExecCommandSource;
 use codex_protocol::mcp::CallToolResult;
@@ -468,7 +469,7 @@ fn structured_tool_cell_renders_raw_plain_text_without_prefix_or_style() {
 
 #[test]
 fn delegated_message_list_spacing_in_scrollback_and_transcript() {
-    let cell = DelegatedMessageCell::new(
+    let cell = DeliveredPromptCell::new(
         "other",
         "- One\n- This item has enough words to wrap\n- Three".to_string(),
     );
@@ -2331,7 +2332,7 @@ fn user_history_cell_renders_remote_image_urls() {
         message: "describe these".to_string(),
         text_elements: Vec::new(),
         local_image_paths: Vec::new(),
-        remote_image_urls: vec!["https://example.com/example.png".to_string()],
+        remote_image_urls: vec![Arc::from("https://example.com/example.png")],
     };
 
     let rendered = render_lines(&cell.display_lines(/*width*/ 80)).join("\n");
@@ -2356,8 +2357,8 @@ fn user_image_labels_follow_the_painted_prompt_surface() {
         )],
         local_image_paths: Vec::new(),
         remote_image_urls: vec![
-            "https://example.com/one.png".to_string(),
-            "https://example.com/two.png".to_string(),
+            Arc::from("https://example.com/one.png"),
+            Arc::from("https://example.com/two.png"),
         ],
     };
     let mut snapshots = Vec::new();
@@ -2388,7 +2389,7 @@ fn user_history_cell_summarizes_inline_data_urls() {
         message: "describe inline image".to_string(),
         text_elements: Vec::new(),
         local_image_paths: Vec::new(),
-        remote_image_urls: vec!["data:image/png;base64,aGVsbG8=".to_string()],
+        remote_image_urls: vec![Arc::from("data:image/png;base64,aGVsbG8=")],
     };
 
     let rendered = render_lines(&cell.display_lines(/*width*/ 80)).join("\n");
@@ -2415,8 +2416,8 @@ fn user_history_cell_numbers_multiple_remote_images() {
         text_elements: Vec::new(),
         local_image_paths: Vec::new(),
         remote_image_urls: vec![
-            "https://example.com/one.png".to_string(),
-            "https://example.com/two.png".to_string(),
+            Arc::from("https://example.com/one.png"),
+            Arc::from("https://example.com/two.png"),
         ],
     };
 
@@ -2435,8 +2436,8 @@ fn user_history_cell_height_matches_rendered_lines_with_remote_images() {
         text_elements: Vec::new(),
         local_image_paths: Vec::new(),
         remote_image_urls: vec![
-            "https://example.com/one.png".to_string(),
-            "https://example.com/two.png".to_string(),
+            Arc::from("https://example.com/one.png"),
+            Arc::from("https://example.com/two.png"),
         ],
     };
 
@@ -2457,7 +2458,7 @@ fn user_history_cell_trims_trailing_blank_message_lines() {
         message: "line one\n\n   \n\t \n".to_string(),
         text_elements: Vec::new(),
         local_image_paths: Vec::new(),
-        remote_image_urls: vec!["https://example.com/one.png".to_string()],
+        remote_image_urls: vec![Arc::from("https://example.com/one.png")],
     };
 
     let rendered = render_lines(&cell.display_lines(/*width*/ 80));
@@ -2481,7 +2482,7 @@ fn user_history_cell_trims_trailing_blank_message_lines_with_text_elements() {
             Some("tokenized".to_string()),
         )],
         local_image_paths: Vec::new(),
-        remote_image_urls: vec!["https://example.com/one.png".to_string()],
+        remote_image_urls: vec![Arc::from("https://example.com/one.png")],
     };
 
     let rendered = render_lines(&cell.display_lines(/*width*/ 80));
@@ -3093,8 +3094,6 @@ fn agent_markdown_cell_survives_insert_history_rewrap() {
 /// to verify it correctly identifies and replaces `AgentMessageCell` runs.
 #[test]
 fn consolidation_walker_replaces_agent_message_cells() {
-    use std::sync::Arc;
-
     // Build a transcript with: [UserCell, AgentMsg(head), AgentMsg(cont), AgentMsg(cont)]
     let user = Arc::new(UserHistoryCell {
         presentation: Default::default(),

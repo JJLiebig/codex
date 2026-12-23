@@ -17,6 +17,7 @@ use crate::bottom_pane::slash_commands::SlashCommandItem;
 use crate::bottom_pane::slash_commands::find_slash_command;
 use crate::goal_display::GOAL_USAGE;
 use crate::goal_files::GoalDraft;
+use std::sync::Arc;
 
 mod codex_plus_plus;
 
@@ -32,7 +33,7 @@ struct PreparedSlashCommandArgs {
     text_elements: Vec<TextElement>,
     pending_pastes: Vec<(String, String)>,
     local_images: Vec<LocalImageAttachment>,
-    remote_image_urls: Vec<String>,
+    remote_image_urls: Vec<Arc<str>>,
     mention_bindings: Vec<MentionBinding>,
     source: SlashCommandDispatchSource,
 }
@@ -236,6 +237,16 @@ impl ChatWidget {
         cmd: SlashCommand,
         source: SlashCommandDispatchSource,
     ) -> bool {
+        if matches!(cmd, SlashCommand::New | SlashCommand::Resume) {
+            // Only a started turn stays subscribed when navigating away.
+            let busy = self.turn_lifecycle.is_running_or_admitted() || self.review.is_review_mode;
+            let resumable =
+                self.is_agent_turn_running() && self.thread_id.is_some() && !self.config.ephemeral;
+            return self.has_pending_submission()
+                || self.pending_image_submission.is_some()
+                || (busy && !self.read_only_history && !resumable);
+        }
+
         if source == SlashCommandDispatchSource::Live && cmd.requires_dispatch_validation() {
             return self.is_user_turn_pending_or_running()
                 || (cmd == SlashCommand::Review
@@ -248,9 +259,7 @@ impl ChatWidget {
                 || (self.bottom_pane.is_task_running()
                     && (self.mcp_startup_status.is_none()
                         || self.input_queue.user_turn_pending_start))))
-            || (matches!(cmd, SlashCommand::Resume | SlashCommand::Cd)
-                && (self.input_queue.user_turn_pending_start
-                    || self.turn_lifecycle.agent_turn_running))
+            || (cmd == SlashCommand::Cd && self.input_queue.user_turn_pending_start)
             || (cmd == SlashCommand::Export && self.input_queue.suppress_queue_autosend)
     }
 
@@ -272,7 +281,10 @@ impl ChatWidget {
         if !self.ensure_side_command_allowed_outside_review(cmd) {
             return;
         }
-        if self.slash_command_blocked_by_active_task(cmd, source) {
+        // The full-screen picker stops polling for approvals. Named resumes skip it.
+        if self.slash_command_blocked_by_active_task(cmd, source)
+            || (cmd == SlashCommand::Resume && self.is_agent_turn_running())
+        {
             let message = format!(
                 "'/{}' is disabled while a task is in progress.",
                 cmd.command()
@@ -294,6 +306,11 @@ impl ChatWidget {
             self.bottom_pane
                 .set_composer_text(String::new(), Vec::new(), Vec::new());
             self.bottom_pane.drain_pending_submission_state();
+            if matches!(cmd, SlashCommand::New | SlashCommand::Resume)
+                && self.composer_is_vim_enabled()
+            {
+                self.bottom_pane.enable_vim_in_insert_mode();
+            }
         }
 
         match cmd {
@@ -854,7 +871,7 @@ impl ChatWidget {
         args: String,
         text_elements: Vec<TextElement>,
         mut local_images: Vec<LocalImageAttachment>,
-        mut remote_image_urls: Vec<String>,
+        mut remote_image_urls: Vec<Arc<str>>,
         mut mention_bindings: Vec<MentionBinding>,
         source: SlashCommandDispatchSource,
     ) -> UserMessage {
@@ -1241,6 +1258,13 @@ impl ChatWidget {
             SlashCommand::Resume if !trimmed.is_empty() => {
                 self.app_event_tx
                     .send(AppEvent::ResumeSessionByIdOrName(args));
+                // A canceled switch leaves the following inputs on the original view.
+                if source == SlashCommandDispatchSource::Queued
+                    && self.has_queued_follow_up_messages()
+                {
+                    let hold = self.pause_input_for_resume_handoff();
+                    self.app_event_tx.send(AppEvent::ResumeQueuedInput(hold));
+                }
             }
             SlashCommand::Pets
                 if matches!(
@@ -1397,7 +1421,7 @@ impl ChatWidget {
             collaboration_modes_enabled: self.collaboration_modes_enabled(),
             connectors_enabled: self.connectors_enabled(),
             plugins_command_enabled: self.config.features.enabled(Feature::Plugins),
-            token_activity_command_enabled: self.has_codex_backend_auth,
+            token_activity_command_enabled: self.usage_command_available(),
             goal_command_enabled: self.config.features.enabled(Feature::Goals),
             persistent_command_description: self.persistent_command_description(),
             pets_command_enabled: self.pets_enabled(),
@@ -1412,10 +1436,16 @@ impl ChatWidget {
     }
 
     fn ensure_usage_command_available(&mut self) -> bool {
-        if self.has_codex_backend_auth {
+        if self.usage_command_available() {
             return true;
         }
-        self.add_error_message(USAGE_CHATGPT_LOGIN_REQUIRED.to_string());
+        let message =
+            if self.requires_openai_auth && self.quota_source() == Some(RateLimitSource::Account) {
+                USAGE_CHATGPT_LOGIN_REQUIRED
+            } else {
+                "/usage is unavailable for this provider. Use /status to check usage."
+            };
+        self.add_error_message(message.to_string());
         false
     }
 

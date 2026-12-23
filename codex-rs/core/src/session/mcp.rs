@@ -77,7 +77,24 @@ impl ElicitationReviewer for GuardianMcpElicitationReviewer {
             let Some(session) = session.upgrade() else {
                 return Ok(None);
             };
-            review_guardian_mcp_elicitation(session, request).await
+            let deny_user_fallback = request.server_name == CODEX_APPS_MCP_SERVER_NAME
+                && session
+                    .services
+                    .thread_extension_data
+                    .get::<crate::DenyUserReviewedAppActions>()
+                    .is_some()
+                && request.elicitation.meta().is_some_and(|meta| {
+                    metadata_str(meta, MCP_ELICITATION_APPROVAL_KIND_KEY)
+                        == Some(MCP_ELICITATION_APPROVAL_KIND_MCP_TOOL_CALL)
+                        && meta.get(MCP_ELICITATION_STRICT_AUTO_REVIEW_KEY)
+                            != Some(&Value::Bool(true))
+                });
+            let response = review_guardian_mcp_elicitation(session, request).await?;
+            // None would ask the MCP router to prompt the user.
+            if deny_user_fallback && response.is_none() {
+                return Ok(Some(mcp_elicitation_decline_without_message()));
+            }
+            Ok(response)
         })
     }
 }
@@ -1232,7 +1249,7 @@ async fn review_guardian_mcp_elicitation(
         };
         return Ok(Some(mcp_elicitation_response_from_guardian_decision(
             decision,
-            turn_context.model_info(),
+            &review_context.model_info,
         )));
     }
 
@@ -1419,6 +1436,7 @@ async fn review_guardian_mcp_elicitation(
     };
     // Release the registry entry before awaiting review. The tool owns its lifetime.
     drop(approval_context);
+    let issuing_model = Arc::clone(&review_context.model_info);
     let decision = crate::guardian::decide_approval(
         session,
         review_context,
@@ -1445,7 +1463,7 @@ async fn review_guardian_mcp_elicitation(
                 "declining Guardian MCP elicitation before review");
             return mcp_elicitation_decline_without_message();
         }
-        mcp_elicitation_response_from_guardian_decision(decision, turn_context.model_info())
+        mcp_elicitation_response_from_guardian_decision(decision, &issuing_model)
     }))
 }
 

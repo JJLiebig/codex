@@ -250,7 +250,7 @@ async fn compact_history_policy_keeps_complete_transcript_and_raw_output() {
                 |_| Vec::new(),
             );
         }
-        view.render_passive(area, &mut buffer, cells);
+        view.render_passive(area, &mut buffer, cells, /*inset*/ 0);
         (area.top()..area.bottom())
             .map(|row| {
                 (area.left()..area.right())
@@ -292,4 +292,32 @@ async fn compact_history_policy_keeps_complete_transcript_and_raw_output() {
         "compact_tool_group_disclosure",
         format!("live:\n{live}\ngrouped:\n{grouped}\ndetailed:\n{detailed}")
     );
+}
+
+#[test]
+fn compact_parallel_mcp_keeps_out_of_order_failures_visible() {
+    let calls = history_cell::ActiveMcpCalls::with_presentation(
+        codex_config::ToolActivityPresentation::Compact,
+    );
+    for tool in ["pending_tool", "failed_tool"] {
+        calls.start(history_cell::new_active_mcp_tool_call(
+            tool.to_string(),
+            history_cell::McpInvocation {
+                server: "workspace".to_string(),
+                environment_id: None,
+                tool: tool.to_string(),
+                arguments: None,
+            },
+            /*animations_enabled*/ false,
+        ));
+    }
+    assert!(calls.display_lines(/*width*/ 100).is_empty());
+    assert!(calls.compact_status(transient_status).is_some());
+    calls.mark_failed("failed_tool");
+    assert!(calls.compact_status(transient_status).is_none());
+    let visible = text(calls.display_lines(/*width*/ 100));
+    assert!(visible.contains("failed_tool"));
+    assert!(!visible.contains("pending_tool"));
+    assert!(text(calls.transcript_lines(/*width*/ 100)).contains("pending_tool"));
+    assert!(text(calls.raw_lines()).contains("pending_tool"));
 }

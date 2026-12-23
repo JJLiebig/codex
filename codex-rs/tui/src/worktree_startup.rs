@@ -195,11 +195,11 @@ pub(super) async fn prepare(
             )?),
             embedded_network_policy.bind(source.http_client_factory()),
         )?;
-        let state =
-            init_state_db_for_app_server_target(&source, &AppServerTarget::Embedded).await?;
         let mut lookup_config = source.clone();
         lookup_config.analytics_enabled = Some(false);
-        let client = start_embedded_app_server(
+        let mut lookup_target = target.clone();
+        let client = Box::pin(start_app_server(
+            &mut lookup_target,
             arg0_paths.clone(),
             lookup_config,
             cli_overrides.clone(),
@@ -207,17 +207,16 @@ pub(super) async fn prepare(
             strict_config,
             source_bundle.clone(),
             codex_feedback::CodexFeedback::new(),
-            /*log_db*/ None,
-            state,
             Arc::new(environment),
             initial_account_id.map(ToString::to_string),
             embedded_network_policy.clone(),
-        )
+            &mut codex_app_server_client::EmbeddedStorage::default(),
+        ))
         .await?;
         let mut lookup = AppServerSession::new(
             crate::backend_id::BackendId::new(),
-            AppServerClient::InProcess(client),
-            crate::app_server_session::ThreadParamsMode::Embedded,
+            client,
+            lookup_target.thread_params_mode(),
         );
         let resolved = async {
             let target = lookup_session_target_with_app_server(
